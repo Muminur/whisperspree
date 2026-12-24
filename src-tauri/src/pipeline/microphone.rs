@@ -1,6 +1,10 @@
 //! Production CPAL microphone ownership for the session boundary.
 
-use crate::{audio, error::Error, pipeline::Microphone};
+use crate::{
+    audio,
+    error::Error,
+    pipeline::{session_runtime::SessionMicrophone, Microphone},
+};
 
 /// Owns the CPAL stream and its single consumer for exactly one session. The
 /// callback remains in `audio::capture`; this adapter only performs lifecycle
@@ -71,6 +75,20 @@ impl Microphone for CpalMicrophone {
         self.consumer = None;
         self.stream = None;
         Ok(())
+    }
+}
+
+impl SessionMicrophone for CpalMicrophone {
+    fn select_device(&mut self, device_id: Option<String>) {
+        self.set_requested_device_id(device_id);
+    }
+
+    fn take_processor(&mut self) -> Option<audio::CaptureProcessor> {
+        CpalMicrophone::take_processor(self)
+    }
+
+    fn has_stream_error(&self) -> bool {
+        CpalMicrophone::has_stream_error(self)
     }
 }
 

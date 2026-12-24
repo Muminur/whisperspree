@@ -611,6 +611,7 @@ fn seconds_to_ms(seconds: f64) -> u32 {
 /// tokio-tungstenite with rustls native roots. Endpoint validation mirrors the
 /// network guard policy and runs BEFORE any I/O so off-host or cleartext
 /// targets fail fast with the closed §14 code.
+#[derive(Debug, Clone)]
 pub struct TlsSocketConnector;
 
 impl Default for TlsSocketConnector {
