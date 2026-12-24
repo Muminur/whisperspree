@@ -57,23 +57,24 @@ fn check(input: &str, output: &str, allowance: Allowance) -> Result<(), Error> {
             "LLM output was empty or exceeded the runaway guard".into(),
         ));
     }
-    let placeholders = placeholder_re()
-        .find_iter(input)
-        .map(|m| m.as_str())
-        .collect::<Vec<_>>();
-    for token in placeholders {
-        if placeholder_re()
-            .find_iter(output)
-            .filter(|candidate| candidate.as_str() == token)
-            .count()
-            != 1
-        {
-            return Err(Error::LlmVerify(
-                "LLM output did not preserve snippet placeholders".into(),
-            ));
-        }
+    if placeholders(input) != placeholders(output) {
+        return Err(Error::LlmVerify(
+            "LLM output did not preserve snippet placeholders".into(),
+        ));
     }
     Ok(())
+}
+
+/// Every snippet token of `text`, sorted, one entry per occurrence. Output must
+/// match input exactly: a dropped, repeated or invented token would restore the
+/// wrong snippet text.
+fn placeholders(text: &str) -> Vec<&str> {
+    let mut tokens = placeholder_re()
+        .find_iter(text)
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>();
+    tokens.sort_unstable();
+    tokens
 }
 
 fn placeholder_re() -> &'static regex::Regex {
@@ -153,6 +154,20 @@ mod tests {
             assert!(verify_request(&req, &"x".repeat(8_000)).is_ok(), "{req:?}");
             assert!(verify_request(&req, &"x".repeat(8_001)).is_err(), "{req:?}");
         }
+    }
+
+    #[test]
+    fn fr_7_4_a_repeated_placeholder_must_be_kept_as_often_as_it_was_spoken() {
+        let input = "send ⟦S0⟧ to Bob and ⟦S0⟧ to Ann";
+        assert!(verify(input, "Send ⟦S0⟧ to Bob and ⟦S0⟧ to Ann.").is_ok());
+        assert!(verify(input, "Send ⟦S0⟧ to Bob and to Ann.").is_err());
+        assert!(verify(input, "Send ⟦S0⟧ ⟦S0⟧ ⟦S0⟧.").is_err());
+    }
+
+    #[test]
+    fn fr_7_4_rejects_placeholders_that_were_not_in_the_input() {
+        assert!(verify("insert ⟦S0⟧ here", "Insert ⟦S0⟧ here ⟦S1⟧").is_err());
+        assert!(verify("plain words only", "Plain ⟦S0⟧ words").is_err());
     }
 
     #[test]
