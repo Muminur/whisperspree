@@ -72,7 +72,10 @@ impl VadSegmenter {
             });
         }
 
-        let pcm: Vec<i16> = frame.iter().map(|&sample| f32_to_pcm16(sample)).collect();
+        let mut pcm = [0_i16; VAD_FRAME_SAMPLES];
+        for (out, &sample) in pcm.iter_mut().zip(frame) {
+            *out = f32_to_pcm16(sample);
+        }
         let is_speech = self
             .detector
             .is_voice_segment(&pcm)

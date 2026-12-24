@@ -111,16 +111,18 @@ impl StreamingResampler {
             .as_mut()
             .expect("non-16k streams have a Rubato resampler");
         let needed = resampler.input_frames_next();
-        while self.pending.len() >= needed {
-            let input = [self.pending[..needed].as_ref()];
+        let chunks = self.pending.chunks_exact(needed);
+        let consumed = self.pending.len() - chunks.remainder().len();
+        for chunk in chunks {
             let mut output_buffers = [self.output_scratch.as_mut_slice()];
             let (_, written) = resampler
-                .process_into_buffer(&input, &mut output_buffers, None)
+                .process_into_buffer(&[chunk], &mut output_buffers, None)
                 .expect("preallocated Rubato buffers match fixed configuration");
             output.extend_from_slice(&self.output_scratch[..written]);
             self.frames_out += written as u64;
-            self.pending.drain(..needed);
         }
+        // Compacted once: shifting the backlog after every chunk is quadratic.
+        self.pending.drain(..consumed);
     }
 }
 
@@ -238,6 +240,21 @@ mod tests {
             resampler.finish(&mut again);
             assert_eq!(again, output, "{rate} Hz");
         }
+    }
+
+    #[test]
+    fn fr_1_1_streaming_resampler_output_does_not_depend_on_how_input_is_split() {
+        let input = sine_440(48_000, 48_000);
+        let mut whole = Vec::new();
+        StreamingResampler::new(48_000).resample_into(&input, &mut whole);
+
+        let mut resampler = StreamingResampler::new(48_000);
+        let mut pieces = Vec::new();
+        for callback in input.chunks(441) {
+            resampler.resample_into(callback, &mut pieces);
+        }
+
+        assert_eq!(whole, pieces);
     }
 
     #[test]

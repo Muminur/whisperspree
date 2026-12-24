@@ -100,6 +100,9 @@ pub struct SessionPump<R, G> {
 
 /// 30 s of 16 kHz mono — the EC-1.1 replay ceiling.
 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 30;
+/// How far the replay buffer overshoots the ceiling before it is trimmed, so
+/// that 30 s of audio is not shifted for every 30 ms frame.
+const UTTERANCE_TRIM_SAMPLES: usize = 16_000;
 
 impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     pub fn new(recognizer: R, gate: G) -> Self {
@@ -137,11 +140,19 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             ));
         }
         self.pending_samples.extend_from_slice(samples);
-        while self.pending_samples.len() >= VAD_FRAME_SAMPLES {
-            let frame: Vec<f32> = self.pending_samples.drain(..VAD_FRAME_SAMPLES).collect();
-            self.process_frame(frame)?;
-        }
-        Ok(())
+        // Frames are read in place and the buffer is compacted once: shifting
+        // the backlog after every frame is quadratic for a long one.
+        let mut pending = std::mem::take(&mut self.pending_samples);
+        let mut consumed = 0;
+        let result = pending
+            .chunks_exact(VAD_FRAME_SAMPLES)
+            .try_for_each(|frame| {
+                consumed += frame.len();
+                self.process_frame(frame)
+            });
+        pending.drain(..consumed);
+        self.pending_samples = pending;
+        result
     }
 
     pub async fn service(&mut self) -> Result<(), Error> {
@@ -153,14 +164,14 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         self.recognizer.service().await
     }
 
-    fn process_frame(&mut self, frame: Vec<f32>) -> Result<(), Error> {
-        let decision = self.gate.classify(&frame)?;
+    fn process_frame(&mut self, frame: &[f32]) -> Result<(), Error> {
+        let decision = self.gate.classify(frame)?;
         match decision {
             VadDecision::Suppress if !self.in_speech => {
                 if self.pre_speech.len() == 3 {
                     self.pre_speech.pop_front();
                 }
-                self.pre_speech.push_back(frame);
+                self.pre_speech.push_back(frame.to_vec());
             }
             VadDecision::SpeechStarted { buffered_frames } => {
                 self.in_speech = true;
@@ -171,13 +182,13 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
                 for buffered in priming {
                     self.feed_gated(&buffered)?;
                 }
-                self.feed_gated(&frame)?;
+                self.feed_gated(frame)?;
             }
             VadDecision::Feed => {
                 self.in_speech = true;
                 self.speech_observed = true;
                 self.feed_held()?;
-                self.feed_gated(&frame)?;
+                self.feed_gated(frame)?;
             }
             VadDecision::Endpoint => {
                 self.in_speech = false;
@@ -186,7 +197,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
                 self.recognizer
                     .endpoint_silence(crate::audio::vad::ENDPOINT_SILENCE_MS)?;
             }
-            VadDecision::Suppress => self.held_non_speech.extend_from_slice(&frame),
+            VadDecision::Suppress => self.held_non_speech.extend_from_slice(frame),
         }
         Ok(())
     }
@@ -236,7 +247,8 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
 
     /// EC-1.1 replay buffer: the gated frames the current recognizer received.
     pub fn utterance_samples(&self) -> &[f32] {
-        &self.utterance
+        let start = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
+        &self.utterance[start..]
     }
 
     /// EC-1.1 seam: replace the recognizer mid-session (cloud drop -> local).
@@ -247,7 +259,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     fn retain_utterance(&mut self, frame: &[f32]) {
         self.utterance.extend_from_slice(frame);
         let excess = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
-        if excess > 0 {
+        if excess > UTTERANCE_TRIM_SAMPLES {
             self.utterance.drain(..excess);
         }
     }

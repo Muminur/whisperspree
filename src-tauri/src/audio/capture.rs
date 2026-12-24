@@ -170,7 +170,8 @@ impl CaptureQueue {
     }
 
     /// Converts interleaved input to mono and hands it to the session task.
-    /// It does not allocate, lock, log, or invoke user code.
+    /// It does not allocate, lock, log, or invoke user code. The shared indices
+    /// are read and published once per buffer, not once per frame.
     fn push_interleaved<T>(&self, input: &[T], channels: u16)
     where
         T: Sample,
@@ -179,45 +180,43 @@ impl CaptureQueue {
         let channels = usize::from(channels.max(1));
         let mask = downmix_mask(input, channels);
         let mixed = mask.map_or(channels, |mask| mask.count_ones() as usize);
-        for frame in input.chunks_exact(channels) {
+
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let frames = input.len() / channels;
+        let accepted = frames.min(self.capacity - head.wrapping_sub(tail));
+        for (offset, frame) in input.chunks_exact(channels).take(accepted).enumerate() {
             let mut sum = 0.0;
             for (index, sample) in frame.iter().enumerate() {
                 if mask.map_or(true, |mask| mask & (1 << index) != 0) {
                     sum += sample.to_sample::<f32>();
                 }
             }
-            self.push_mono(sum / mixed as f32);
+            let slot = head.wrapping_add(offset) % self.capacity;
+            // SAFETY: the SPSC contract means this producer has exclusive access
+            // to the free slots after `head` until it publishes the new head.
+            unsafe { *self.samples[slot].get() = sum / mixed as f32 };
         }
-    }
+        self.head
+            .store(head.wrapping_add(accepted), Ordering::Release);
 
-    fn push_mono(&self, sample: f32) {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= self.capacity {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+        if accepted < frames {
+            self.dropped.fetch_add(frames - accepted, Ordering::Relaxed);
         }
-
-        let index = head % self.capacity;
-        // SAFETY: the SPSC contract means this producer has exclusive access
-        // to this slot until it publishes the new head below.
-        unsafe { *self.samples[index].get() = sample };
-        self.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
     /// Moves all currently available native-rate mono samples into a buffer
     /// owned by the non-real-time session task.
     fn drain_into(&self, output: &mut Vec<f32>) {
-        let mut tail = self.tail.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
-        while tail != head {
-            let index = tail % self.capacity;
+        output.extend((0..head.wrapping_sub(tail)).map(|offset| {
+            let slot = tail.wrapping_add(offset) % self.capacity;
             // SAFETY: acquiring `head` observes the producer's write, and the
             // producer cannot reuse this slot until `tail` is published below.
-            output.push(unsafe { *self.samples[index].get() });
-            tail = tail.wrapping_add(1);
-        }
-        self.tail.store(tail, Ordering::Release);
+            unsafe { *self.samples[slot].get() }
+        }));
+        self.tail.store(head, Ordering::Release);
     }
 
     fn dropped_frames(&self) -> usize {
@@ -728,6 +727,25 @@ mod tests {
         consumer.drain_into(&mut frames);
         assert_eq!(frames, vec![0.1, 0.2]);
         assert_eq!(consumer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn fr_1_1_callback_queue_keeps_order_across_wrap_around_and_overflow() {
+        let (mut producer, mut consumer) = capture_queue(5);
+        let mut received = Vec::new();
+        for round in 0..4 {
+            let base = (round * 10) as f32;
+            producer.push_interleaved(&[base, base + 1.0, base + 2.0], 1);
+            producer.push_interleaved(&[base + 3.0, base + 4.0, base + 5.0], 1);
+            consumer.drain_into(&mut received);
+        }
+
+        // Five frames fit, so the sixth of every round is the one dropped.
+        let expected: Vec<f32> = (0..4)
+            .flat_map(|round| (0..5).map(move |frame| (round * 10 + frame) as f32))
+            .collect();
+        assert_eq!(received, expected);
+        assert_eq!(consumer.dropped_frames(), 4);
     }
 
     #[test]
