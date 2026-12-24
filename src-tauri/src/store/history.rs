@@ -205,9 +205,13 @@ pub fn list_dictations(
     Ok(out)
 }
 
-/// §9.1 `delete_dictation` / §12 P-6: delete the row (transforms cascade via
-/// FK, §8.1) and return its `audio_path` (if any) so the caller can unlink it.
-/// `None` if the id did not exist.
+/// §9.1 `delete_dictation` / §12 P-6: unlink the row's audio and delete the
+/// row (transforms cascade via FK, §8.1); see [`delete_rows_with_audio`]. If
+/// the audio cannot be removed the row is kept and this returns `DB-IO`.
+///
+/// The returned `audio_path` is informational: the file is already dealt with,
+/// so callers must not unlink it again. `None` if the row had no audio or the
+/// id did not exist.
 pub fn delete_dictation(conn: &Connection, id: &str) -> Result<Option<PathBuf>, Error> {
     let audio_path: Option<Option<String>> = conn
         .query_row(
@@ -222,30 +226,30 @@ pub fn delete_dictation(conn: &Connection, id: &str) -> Result<Option<PathBuf>, 
         return Ok(None);
     };
 
-    conn.execute("DELETE FROM dictations WHERE id = ?1", [id])
-        .map_err(|e| super::db_io("delete_dictation", e))?;
-
-    Ok(audio_path.map(PathBuf::from))
+    let mut removed = delete_rows_with_audio(conn, vec![(id.to_string(), audio_path)])?;
+    Ok(removed.pop())
 }
 
-/// §9.1 `clear_history` / §12 P-6: delete every `dictations` row (transforms
-/// cascade) and return every non-null `audio_path` for the caller to unlink.
+/// §9.1 `clear_history` / §12 P-6: unlink all dictation audio and delete every
+/// `dictations` row (transforms cascade); see [`delete_rows_with_audio`]. Rows
+/// whose audio cannot be removed are kept and this returns `DB-IO`.
+///
+/// Returns the `audio_path` of each deleted row (informational, see
+/// [`delete_dictation`]).
 pub fn clear_history(conn: &Connection) -> Result<Vec<PathBuf>, Error> {
     let mut stmt = conn
-        .prepare("SELECT audio_path FROM dictations WHERE audio_path IS NOT NULL")
+        .prepare("SELECT id, audio_path FROM dictations")
         .map_err(|e| super::db_io("clear_history select", e))?;
-    let paths: Vec<PathBuf> = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
         .map_err(|e| super::db_io("clear_history select", e))?
-        .map(|r| r.map(PathBuf::from))
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| super::db_io("clear_history select", e))?;
     drop(stmt);
 
-    conn.execute("DELETE FROM dictations", [])
-        .map_err(|e| super::db_io("clear_history delete", e))?;
-
-    Ok(paths)
+    delete_rows_with_audio(conn, rows)
 }
 
 /// Insert one `dictation_transforms` row (FR-2.6 `reprocess_dictation`
@@ -427,7 +431,7 @@ fn delete_rows_with_audio(
 /// Unlink the audio a row points at, if it is ours to unlink (see
 /// [`confine_to_audio_dir`]).
 fn remove_confined_audio(conn: &Connection, audio_path: &str) -> std::io::Result<()> {
-    match confine_to_audio_dir(conn, audio_path) {
+    match confine_to_audio_dir(conn, audio_path)? {
         Some(confined) => remove_if_present(&confined),
         None => Ok(()),
     }
@@ -446,21 +450,37 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 /// caller unlinks it. Canonicalizes BOTH the audio directory and the
 /// candidate — this resolves `..` traversal and symlinks — and returns the
 /// canonicalized candidate only if it lies under the canonicalized audio
-/// directory. Returns `None` (skip the unlink, never error) if: the
+/// directory. Returns `Ok(None)` (nothing of ours to unlink) if: the
 /// connection has no known file path, the audio directory doesn't exist, the
 /// candidate doesn't exist, or the resolved candidate escapes the audio
-/// directory. Every unlink site in this module (and any future caller that
-/// unlinks a `delete_dictation`/`clear_history`-returned `audio_path`) MUST
-/// route through this guard rather than calling `std::fs::remove_file`
-/// directly on a DB-supplied path.
-pub(crate) fn confine_to_audio_dir(conn: &Connection, candidate: &str) -> Option<PathBuf> {
-    let audio_dir = audio_dir_for(conn)?;
-    let canonical_dir = std::fs::canonicalize(audio_dir).ok()?;
-    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
-    if canonical_candidate.starts_with(&canonical_dir) {
-        Some(canonical_candidate)
-    } else {
-        None
+/// directory. Any other failure to resolve either path is `Err`: it does not
+/// show that the audio is gone. Every unlink site MUST route through this
+/// guard rather than calling `std::fs::remove_file` directly on a DB-supplied
+/// path.
+pub(crate) fn confine_to_audio_dir(
+    conn: &Connection,
+    candidate: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(audio_dir) = audio_dir_for(conn) else {
+        return Ok(None);
+    };
+    let (Some(canonical_dir), Some(canonical_candidate)) = (
+        canonicalize_if_present(&audio_dir)?,
+        canonicalize_if_present(Path::new(candidate))?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(canonical_candidate
+        .starts_with(&canonical_dir)
+        .then_some(canonical_candidate))
+}
+
+/// `canonicalize` for which a missing path is `Ok(None)`.
+fn canonicalize_if_present(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -829,8 +849,8 @@ mod tests {
     }
 
     /// AC: §9.1 `delete_dictation` / §12 P-6 — returns the deleted row's
-    /// `audio_path` so the caller can unlink it; `None` for a row with no
-    /// saved audio, and `None` (not an error) for a missing id.
+    /// `audio_path`; `None` for a row with no saved audio, and `None` (not an
+    /// error) for a missing id.
     #[test]
     fn delete_dictation_returns_audio_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -888,6 +908,92 @@ mod tests {
         assert!(list_dictations(&conn, None, 50, None)
             .expect("list after clear")
             .is_empty());
+    }
+
+    /// Insert a row whose `audio_path` is `audio`.
+    fn insert_with_audio(conn: &Connection, id: &str, audio: &Path) {
+        let mut row = sample_dictation(id, "2026-01-01T00:00:00Z");
+        row.audio_path = Some(audio.to_string_lossy().into_owned());
+        insert_dictation(conn, &row).expect("insert row with audio");
+    }
+
+    /// AC: §9.1 `delete_dictation` / §12 P-6 — the store unlinks the audio
+    /// itself instead of leaving that to whoever receives the path.
+    #[test]
+    fn delete_dictation_unlinks_audio_before_dropping_the_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        std::fs::create_dir_all(&audio_dir).expect("create audio dir");
+        let audio = audio_dir.join("mine.wav");
+        std::fs::write(&audio, b"wav").expect("write audio");
+        insert_with_audio(&conn, "dict-mine", &audio);
+
+        let removed = delete_dictation(&conn, "dict-mine").expect("delete_dictation");
+
+        assert_eq!(removed, Some(audio.clone()));
+        assert!(!audio.exists(), "delete must unlink the audio itself");
+        assert!(get_dictation(&conn, "dict-mine").expect("get").is_none());
+    }
+
+    /// AC: §12 P-6 — when the audio cannot be removed, or its path cannot even
+    /// be resolved, the row stays: a recording is never left on disk with
+    /// nothing pointing at it.
+    #[test]
+    fn delete_dictation_keeps_the_row_when_audio_cannot_be_removed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        let stuck = audio_dir.join("stuck");
+        std::fs::create_dir_all(&stuck).expect("create directory at audio path");
+        insert_with_audio(&conn, "dict-stuck", &stuck);
+        // Not a missing file: the OS refuses to resolve this path at all.
+        insert_with_audio(&conn, "dict-unresolvable", &audio_dir.join("bad\0.wav"));
+
+        for id in ["dict-stuck", "dict-unresolvable"] {
+            let err = delete_dictation(&conn, id).expect_err("unremoved audio must be reported");
+            assert_eq!(err.code(), "DB-IO");
+            assert!(
+                get_dictation(&conn, id).expect("get").is_some(),
+                "{id} must be kept for a later retry"
+            );
+        }
+    }
+
+    /// AC: §9.1 `clear_history` / §12 P-6 — audio is unlinked (never outside
+    /// `audio/`) and only the rows that could not be cleaned survive.
+    #[test]
+    fn clear_history_unlinks_audio_and_keeps_only_rows_it_could_not_clean() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        let stuck = audio_dir.join("stuck");
+        std::fs::create_dir_all(&stuck).expect("create directory at audio path");
+        let mine = audio_dir.join("mine.wav");
+        std::fs::write(&mine, b"wav").expect("write audio");
+        let outside = tmp.path().join("not_app_audio.wav");
+        std::fs::write(&outside, b"not ours").expect("write outside file");
+
+        insert_with_audio(&conn, "dict-mine", &mine);
+        insert_with_audio(&conn, "dict-stuck", &stuck);
+        insert_with_audio(&conn, "dict-outside", &outside);
+        insert_dictation(
+            &conn,
+            &sample_dictation("dict-text", "2026-01-01T00:00:00Z"),
+        )
+        .expect("insert text-only row");
+
+        let err = clear_history(&conn).expect_err("the stuck audio must be reported");
+        assert_eq!(err.code(), "DB-IO");
+
+        assert!(!mine.exists(), "clear must unlink app audio itself");
+        assert!(outside.exists(), "clear must never unlink outside audio/");
+        let left: Vec<String> = list_dictations(&conn, None, 50, None)
+            .expect("list after clear")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(left, vec!["dict-stuck".to_string()]);
     }
 
     /// AC: §9.1 `export_history` — writes exactly N JSON-lines for N rows,
