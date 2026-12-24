@@ -4,24 +4,64 @@ use crate::{
     network::guard::NetworkGuard,
 };
 use async_trait::async_trait;
+use reqwest::StatusCode;
 use std::time::{Duration, Instant};
 
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const FAST_MODEL: &str = "claude-haiku-4-5";
 const QUALITY_MODEL: &str = "claude-sonnet-4-6";
 
+/// One Messages API round trip; the only part of this module that opens a socket.
+#[async_trait]
+trait Transport: Send + Sync {
+    /// Returns the HTTP status and, for a successful status, the response body.
+    async fn post(&self, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error>;
+}
+
+struct HttpsTransport {
+    api_key: String,
+    network: NetworkGuard,
+}
+
+#[async_trait]
+impl Transport for HttpsTransport {
+    async fn post(&self, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
+        let response = self
+            .network
+            .request_method(MESSAGES_URL, reqwest::Method::POST)
+            .map_err(|e| Error::LlmTimeout(e.to_string()))?
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| Error::LlmTimeout(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok((status, Vec::new()));
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::LlmTimeout(e.to_string()))?;
+        Ok((status, body.to_vec()))
+    }
+}
+
 /// Explicit, dormant-until-called Anthropic boundary. Construction creates no
 /// socket; `process` is the sole method that can submit a request.
 pub struct AnthropicProcessor {
-    api_key: String,
-    network: NetworkGuard,
+    transport: Box<dyn Transport>,
     timeout: Duration,
 }
 impl AnthropicProcessor {
     pub fn new(api_key: impl Into<String>, timeout: Duration) -> Result<Self, Error> {
         Ok(Self {
-            api_key: api_key.into(),
-            network: NetworkGuard::new().map_err(|e| Error::LlmTimeout(e.to_string()))?,
+            transport: Box::new(HttpsTransport {
+                api_key: api_key.into(),
+                network: NetworkGuard::new().map_err(|e| Error::LlmTimeout(e.to_string()))?,
+            }),
             timeout,
         })
     }
@@ -33,16 +73,18 @@ impl TextProcessor for AnthropicProcessor {
         let prompt = prompts::assemble(&req);
         let budget = max_tokens(req.raw_text.len());
         let deadline = RetryDeadline::new(self.timeout);
-        let first = self
+        let (mut text, mut truncated) = self
             .call(&prompt, req.model_tier, budget, &deadline)
             .await?;
-        let text = if first.1 {
-            self.call(&prompt, req.model_tier, budget.saturating_mul(2), &deadline)
-                .await?
-                .0
-        } else {
-            first.0
-        };
+        if truncated {
+            (text, truncated) = self
+                .call(&prompt, req.model_tier, budget.saturating_mul(2), &deadline)
+                .await?;
+        }
+        if truncated {
+            // The tail of the dictation is missing; the raw transcript is safer.
+            return Err(Error::LlmVerify("LLM output was truncated".into()));
+        }
         verifier::verify(&req.raw_text, &text)?;
         Ok(ProcessedText { text })
     }
@@ -56,52 +98,35 @@ impl AnthropicProcessor {
         budget: u32,
         deadline: &RetryDeadline,
     ) -> Result<(String, bool), Error> {
-        let body = request_body(prompt, tier, budget);
-        for attempt in 0..2 {
-            let request = self
-                .network
-                .request_method(MESSAGES_URL, reqwest::Method::POST)
-                .map_err(|e| Error::LlmTimeout(e.to_string()))?
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&body).expect("request JSON is serializable"));
-            let response = tokio::time::timeout(deadline.remaining()?, request.send())
-                .await
-                .map_err(|_| {
-                    Error::LlmTimeout("Anthropic request exceeded postprocess.timeoutMs".into())
-                })?
-                .map_err(|e| Error::LlmTimeout(e.to_string()))?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(Error::LlmAuth("Anthropic API key was rejected".into()));
-            }
-            if (response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || response.status().is_server_error())
-                && attempt == 0
-            {
-                tokio::time::sleep(deadline.retry_backoff()?).await;
-                continue;
-            }
-            if !response.status().is_success() {
-                return Err(Error::LlmTimeout(format!(
-                    "Anthropic returned HTTP {}",
-                    response.status()
-                )));
-            }
-            let value =
-                tokio::time::timeout(deadline.remaining()?, response.json::<serde_json::Value>())
+        let body = request_body(prompt, tier, budget).to_string().into_bytes();
+        let mut retried = false;
+        let (status, response) = loop {
+            let reply =
+                tokio::time::timeout(deadline.remaining()?, self.transport.post(body.clone()))
                     .await
                     .map_err(|_| {
-                        Error::LlmTimeout(
-                            "Anthropic response parsing exceeded postprocess.timeoutMs".into(),
-                        )
-                    })?
-                    .map_err(|e| Error::LlmTimeout(e.to_string()))?;
-            let maxed =
-                value.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens");
-            return Ok((extract_text(&value)?, maxed));
+                        Error::LlmTimeout("Anthropic request exceeded postprocess.timeoutMs".into())
+                    })??;
+            let transient = reply.0 == StatusCode::TOO_MANY_REQUESTS || reply.0.is_server_error();
+            if retried || !transient {
+                break reply;
+            }
+            retried = true;
+            tokio::time::sleep(deadline.retry_backoff()?).await;
+        };
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(Error::LlmAuth("Anthropic API key was rejected".into()));
         }
-        unreachable!("retry loop returns on its final attempt")
+        if !status.is_success() {
+            return Err(Error::LlmTimeout(format!(
+                "Anthropic returned HTTP {status}"
+            )));
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&response).map_err(|e| Error::LlmTimeout(e.to_string()))?;
+        let maxed =
+            value.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens");
+        Ok((extract_text(&value)?, maxed))
     }
 }
 
@@ -173,7 +198,97 @@ fn extract_text(value: &serde_json::Value) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::prompts::AssembledPrompt;
+    use crate::llm::prompts::{AssembledPrompt, LanguageRule, RewriteBlock, StyleId};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    /// Stands in for the network socket: answers from a script, records bodies.
+    struct Scripted {
+        replies: Mutex<VecDeque<(StatusCode, serde_json::Value)>>,
+        sent: Sent,
+    }
+
+    type Sent = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    #[async_trait]
+    impl Transport for Scripted {
+        async fn post(&self, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            let (status, reply) = self.replies.lock().unwrap().pop_front().unwrap();
+            Ok((status, reply.to_string().into_bytes()))
+        }
+    }
+
+    fn scripted(replies: Vec<(StatusCode, serde_json::Value)>) -> (AnthropicProcessor, Sent) {
+        let sent = Sent::default();
+        let processor = AnthropicProcessor {
+            transport: Box::new(Scripted {
+                replies: Mutex::new(replies.into()),
+                sent: sent.clone(),
+            }),
+            timeout: Duration::from_secs(30),
+        };
+        (processor, sent)
+    }
+
+    fn reply(stop_reason: &str, text: &str) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::json!({
+            "stop_reason": stop_reason,
+            "content": [{"type": "text", "text": text}],
+        });
+        (StatusCode::OK, body)
+    }
+
+    fn request(raw_text: &str) -> ProcessRequest {
+        ProcessRequest {
+            raw_text: raw_text.into(),
+            glossary: vec![],
+            style: StyleId::Default,
+            rewrite: RewriteBlock::Clean,
+            language_rule: LanguageRule::KeepSpeaker,
+            app_name: "Notes".into(),
+            model_tier: ModelTier::Fast,
+        }
+    }
+
+    fn budgets(sent: &Sent) -> Vec<u64> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|body| body["max_tokens"].as_u64())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn section_10_1_a_truncated_reply_is_retried_once_with_double_the_budget() {
+        let (processor, sent) = scripted(vec![
+            reply("max_tokens", "Send the"),
+            reply("end_turn", "Send the whole report."),
+        ]);
+        let result = processor.process(request("send the whole report")).await;
+        assert_eq!(result.unwrap().text, "Send the whole report.");
+        assert_eq!(budgets(&sent), [1024, 2048]);
+    }
+
+    #[tokio::test]
+    async fn section_10_1_output_still_truncated_after_the_retry_is_rejected() {
+        let (processor, sent) = scripted(vec![
+            reply("max_tokens", "Send the"),
+            reply("max_tokens", "Send the whole"),
+        ]);
+        let result = processor.process(request("send the whole report")).await;
+        assert_eq!(
+            result.map(|done| done.text).map_err(|error| error.code()),
+            Err("LLM-VERIFY"),
+            "cut-off text must never be injected"
+        );
+        assert_eq!(budgets(&sent), [1024, 2048]);
+    }
 
     #[test]
     fn section_10_1_request_uses_pinned_messages_shape_and_fast_parameters() {
