@@ -58,14 +58,15 @@ pub fn insert_custom_prompt(conn: &Connection, row: &CustomPromptRow) -> Result<
     Ok(())
 }
 
-/// §9.1 `update_custom_prompt`.
+/// §9.1 `update_custom_prompt`; `DB-IO` if `row.id` matches nothing.
 pub fn update_custom_prompt(conn: &Connection, row: &CustomPromptRow) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE custom_prompts SET name = ?2, prompt_text = ?3, created_at = ?4 WHERE id = ?1",
-        rusqlite::params![row.id, row.name, row.prompt_text, row.created_at],
-    )
-    .map_err(|e| super::db_io("update_custom_prompt", e))?;
-    Ok(())
+    let changed = conn
+        .execute(
+            "UPDATE custom_prompts SET name = ?2, prompt_text = ?3, created_at = ?4 WHERE id = ?1",
+            rusqlite::params![row.id, row.name, row.prompt_text, row.created_at],
+        )
+        .map_err(|e| super::db_io("update_custom_prompt", e))?;
+    super::require_updated("update_custom_prompt", changed)
 }
 
 /// §9.1 `delete_custom_prompt`. Returns whether a row was actually deleted.
@@ -131,5 +132,18 @@ mod tests {
         let deleted_again =
             delete_custom_prompt(&conn, "prompt-1").expect("delete on a missing id must not error");
         assert!(!deleted_again);
+    }
+
+    /// AC: §9.1 — editing an id that no longer exists is reported instead of
+    /// "succeeding" while the edit is lost.
+    #[test]
+    fn update_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = update_custom_prompt(&conn, &sample("missing", "Follow-up email"))
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+        assert!(list_custom_prompts(&conn).expect("list").is_empty());
     }
 }

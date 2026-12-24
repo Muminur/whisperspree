@@ -71,23 +71,25 @@ pub fn insert_snippet(conn: &Connection, row: &SnippetRow) -> Result<(), Error> 
     Ok(())
 }
 
-/// §9.1 `update_snippet`. `row.trigger` is lowercased before binding, same as
-/// `insert_snippet` (§8.1 "stored lowercase" — no SQL CHECK enforces it).
+/// §9.1 `update_snippet`; `DB-IO` if `row.id` matches nothing. `row.trigger`
+/// is lowercased before binding, same as `insert_snippet` (§8.1 "stored
+/// lowercase" — no SQL CHECK enforces it).
 pub fn update_snippet(conn: &Connection, row: &SnippetRow) -> Result<(), Error> {
     let trigger = row.trigger.to_lowercase();
-    conn.execute(
-        "UPDATE snippets SET trigger = ?2, content = ?3, created_at = ?4, usage_count = ?5 \
-         WHERE id = ?1",
-        rusqlite::params![
-            row.id,
-            trigger,
-            row.content,
-            row.created_at,
-            row.usage_count
-        ],
-    )
-    .map_err(|e| super::db_io("update_snippet", e))?;
-    Ok(())
+    let changed = conn
+        .execute(
+            "UPDATE snippets SET trigger = ?2, content = ?3, created_at = ?4, usage_count = ?5 \
+             WHERE id = ?1",
+            rusqlite::params![
+                row.id,
+                trigger,
+                row.content,
+                row.created_at,
+                row.usage_count
+            ],
+        )
+        .map_err(|e| super::db_io("update_snippet", e))?;
+    super::require_updated("update_snippet", changed)
 }
 
 /// §9.1 `delete_snippet`. Returns whether a row was actually deleted.
@@ -214,5 +216,18 @@ mod tests {
             "update_snippet must lowercase the trigger before persisting (§8.1), \
              same as insert_snippet"
         );
+    }
+
+    /// AC: §9.1 — editing an id that no longer exists is reported instead of
+    /// "succeeding" while the edit is lost.
+    #[test]
+    fn update_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = update_snippet(&conn, &sample("missing", "sign off"))
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+        assert!(list_snippets(&conn).expect("list").is_empty());
     }
 }
