@@ -72,17 +72,22 @@ function EngineBadge({ engine }: { engine?: string }) {
 
 export function Hud({ view, quickMenuAvailable = false }: { view: HudView; quickMenuAvailable?: boolean }) {
   const [quickMenu, setQuickMenu] = useState(false);
-  const canOpenQuickMenu = view.kind === "injecting" || quickMenuAvailable;
+  // Actions for the last injection; never offered over a new dictation.
+  const actionsOffered = quickMenuAvailable && (view.kind === "injecting" || view.kind === "idle");
+  const canOpenQuickMenu = view.kind === "injecting" || actionsOffered;
 
   useEffect(() => {
     if (!canOpenQuickMenu) setQuickMenu(false);
   }, [canOpenQuickMenu]);
 
-  // FR-5.2 click-through: swallow all cursor events except while the pointer
-  // is over the quick menu, using Tauri's window API directly (no §9.1 command).
+  // FR-5.2 click-through: swallow all cursor events except while there is a
+  // quick menu to reach, using Tauri's window API directly (no §9.1 command).
+  // A window ignoring cursor events never receives mouseenter, so it has to be
+  // interactive before the pointer arrives, not only once the menu is open.
+  const interactive = actionsOffered || quickMenu;
   useEffect(() => {
-    syncHudClickThrough(!quickMenu);
-  }, [quickMenu]);
+    syncHudClickThrough(!interactive);
+  }, [interactive]);
 
   return (
     <div

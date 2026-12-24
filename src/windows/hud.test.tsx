@@ -353,6 +353,45 @@ describe("HUD native window calls (FR-5.2)", () => {
 });
 
 describe("HUD click-through (FR-5.2)", () => {
+  // A window that ignores cursor events never receives mouseenter, so it must
+  // already be interactive when the pointer arrives.
+  it("fr_5_2_stays_interactive_while_post_injection_actions_are_offered", async () => {
+    const { rerender } = render(<Hud view={{ kind: "injecting" }} quickMenuAvailable />);
+    await act(async () => {});
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(false);
+
+    rerender(<Hud view={{ kind: "idle" }} quickMenuAvailable />);
+    fireEvent.mouseEnter(screen.getByTestId("hud-pill"));
+    fireEvent.mouseLeave(screen.getByTestId("hud-pill"));
+    await act(async () => {});
+    // Leaving closes the menu but must not make it unreachable.
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(false);
+
+    rerender(<Hud view={{ kind: "idle" }} />);
+    await act(async () => {});
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(true);
+  });
+
+  it("fr_5_2_never_intercepts_the_cursor_while_dictating", async () => {
+    render(<Hud view={{ kind: "listening", level: 0, partial: "" }} quickMenuAvailable />);
+    fireEvent.mouseEnter(screen.getByTestId("hud-pill"));
+    await act(async () => {});
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(true);
+  });
+
+  it("fr_5_2_becomes_interactive_after_inject_done_until_the_actions_expire", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("inject:done", { sessionId: "s1", method: "paste" });
+      emit("session:state", { state: "idle", sessionId: "s1" });
+    });
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(false);
+    await act(async () => { vi.advanceTimersByTime(4000); });
+    expect(setIgnoreCursorEvents).toHaveBeenLastCalledWith(true);
+  });
+
   it("fr_5_2_ignores_cursor_events_by_default_and_releases_them_over_the_quick_menu", async () => {
     vi.useFakeTimers();
     const { rerender } = render(<Hud view={{ kind: "idle" }} />);
