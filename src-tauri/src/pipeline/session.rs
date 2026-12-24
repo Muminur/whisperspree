@@ -55,7 +55,7 @@ mod macos_runtime {
 
     struct ActiveSession {
         session: LocalSession,
-        events: async_mpsc::Receiver<SessionTaskEvent>,
+        events: async_mpsc::UnboundedReceiver<SessionTaskEvent>,
         session_id: String,
         engine: &'static str,
     }
@@ -290,7 +290,7 @@ mod macos_runtime {
                                                     "capture processor unavailable".into(),
                                                 )
                                             })?;
-                                        let (event_tx, event_rx) = async_mpsc::channel(32);
+                                        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
                                         let mut task =
                                             SessionTask::new(engine, local_vad_gate(), event_tx);
                                         if let Some(sink) = event_sink.as_ref().cloned() {
@@ -336,8 +336,8 @@ mod macos_runtime {
                                         if let Some(sink) = event_sink.as_ref() {
                                             warn_runtime_error(sink.emit_state(&session_id, SessionState::Finalizing, "unknown"), "finalizing state emission failed");
                                         }
-                                        current.session.begin_release();
-                                        let tail_result = collect_release_tail(&mut current.session);
+                                        let flushed = current.session.begin_release(Instant::now());
+                                        let tail_result = flushed.and_then(|()| collect_release_tail(&mut current.session));
                                         let result =
                                             tail_result.and_then(|_| executor.block_on(current.session.stop()).map(|_| ()));
                                         warn_runtime_error(microphone.close(), "microphone close after stop");
@@ -371,7 +371,7 @@ mod macos_runtime {
                                                             local.set_effective_model_persistence(Arc::new(SettingsModelPersistence { settings: Arc::clone(&settings) }));
                                                         }
                                                         let retained = current.session.utterance_samples().to_vec();
-                                                        let (event_tx, event_rx) = async_mpsc::channel(32);
+                                                        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
                                                         let mut task = SessionTask::new(engine, local_vad_gate(), event_tx);
                                                         if let Some(sink) = event_sink.as_ref().cloned() {
                                                             task.set_speech_observer(Arc::new(move || { sink.speech_observed(); }));
@@ -490,8 +490,9 @@ mod macos_runtime {
                                                     current.engine_label(),
                                                 ), "finalizing state emission failed");
                                             }
-                                            current.session.begin_release();
-                                            let result = collect_release_tail(&mut current.session)
+                                            let flushed = current.session.begin_release(Instant::now());
+                                            let result = flushed
+                                                .and_then(|()| collect_release_tail(&mut current.session))
                                                 .and_then(|_| executor.block_on(current.session.stop()).map(|_| ()));
                                             warn_runtime_error(microphone.close(), "microphone close after toggle stop");
                                             let result = if result.is_err() {
@@ -524,7 +525,7 @@ mod macos_runtime {
                                                             local.set_effective_model_persistence(Arc::new(SettingsModelPersistence { settings: Arc::clone(&settings) }));
                                                         }
                                                         let retained = current.session.utterance_samples().to_vec();
-                                                        let (event_tx, event_rx) = async_mpsc::channel(32);
+                                                        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
                                                         let mut task = SessionTask::new(engine, local_vad_gate(), event_tx);
                                                         if let Some(sink) = event_sink.as_ref().cloned() {
                                                             task.set_speech_observer(Arc::new(move || { sink.speech_observed(); }));
@@ -619,7 +620,7 @@ mod macos_runtime {
                                                         "capture processor unavailable".into(),
                                                     )
                                                 })?;
-                                            let (event_tx, event_rx) = async_mpsc::channel(32);
+                                            let (event_tx, event_rx) = async_mpsc::unbounded_channel();
                                             let mut task = SessionTask::new(
                                                 engine,
                                                 local_vad_gate(),
