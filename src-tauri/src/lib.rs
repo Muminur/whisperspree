@@ -346,10 +346,10 @@ pub fn run() {
                             })
                         }
                         "open_settings" | "open_history" | "open_onboarding" => {
-                            let _ = app
-                                .get_webview_window(id.strip_prefix("open_").unwrap_or("settings"))
-                                .map(|window| window.show());
-                            Ok(())
+                            ipc::windows::open_window(
+                                app,
+                                id.strip_prefix("open_").unwrap_or("settings"),
+                            )
                         }
                         "quit" => {
                             app.exit(0);
@@ -365,6 +365,7 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running WhisperSpree");
+        .build(tauri::generate_context!())
+        .expect("error while running WhisperSpree")
+        .run(|app, event| ipc::windows::handle_run_event(app, &event));
 }
