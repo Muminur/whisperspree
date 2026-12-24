@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use cpal::{
@@ -31,6 +32,45 @@ pub struct AudioInputDevice {
     pub id: String,
     pub name: String,
     pub default: bool,
+}
+
+/// Size of the callback queue. The queue holds native-rate mono frames, so a
+/// [`Duration`] is resolved against the device's sample rate once the device is
+/// known and buys the same headroom at 16 kHz and at 192 kHz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueCapacity {
+    /// A fixed number of native-rate frames.
+    Frames(usize),
+    /// Enough native-rate frames to hold this much audio.
+    Duration(Duration),
+}
+
+impl QueueCapacity {
+    /// Number of frames to allocate for a device running at `sample_rate_hz`
+    /// (never zero).
+    pub fn frames(self, sample_rate_hz: u32) -> usize {
+        let frames = match self {
+            Self::Frames(frames) => frames,
+            Self::Duration(duration) => {
+                let frames =
+                    (duration.as_nanos() * u128::from(sample_rate_hz)).div_ceil(1_000_000_000);
+                usize::try_from(frames).unwrap_or(usize::MAX)
+            }
+        };
+        frames.max(1)
+    }
+}
+
+impl From<usize> for QueueCapacity {
+    fn from(frames: usize) -> Self {
+        Self::Frames(frames)
+    }
+}
+
+impl From<Duration> for QueueCapacity {
+    fn from(duration: Duration) -> Self {
+        Self::Duration(duration)
+    }
 }
 
 /// Single-producer/single-consumer queue used between CPAL's real-time thread
@@ -363,10 +403,11 @@ pub fn select_input_device_id(
 
 /// Opens and starts a real CPAL input stream. The callback only normalizes to
 /// mono and copies into its [`CaptureProducer`]; it intentionally performs no
-/// resampling, allocation, locking, or logging.
+/// resampling, allocation, locking, or logging. `queue_capacity` is either a
+/// native-rate frame count or a [`Duration`] (see [`QueueCapacity`]).
 pub fn open_input_stream(
     requested_device_id: Option<&str>,
-    queue_capacity_frames: usize,
+    queue_capacity: impl Into<QueueCapacity>,
 ) -> Result<(CaptureStream, CaptureConsumer), String> {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, requested_device_id)?;
@@ -376,7 +417,7 @@ pub fn open_input_stream(
         .map_err(|error| format!("could not open {device_name}: {error}"))?;
     let sample_rate_hz = supported.sample_rate().0;
     let config: StreamConfig = supported.config();
-    let (producer, consumer) = capture_queue(queue_capacity_frames);
+    let (producer, consumer) = capture_queue(queue_capacity.into().frames(sample_rate_hz));
     let stream_error = Arc::new(AtomicBool::new(false));
 
     let stream = match supported.sample_format() {
@@ -535,6 +576,34 @@ mod tests {
         consumer.drain_into(&mut frames);
         assert_eq!(frames, vec![0.1, 0.2]);
         assert_eq!(consumer.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn fr_1_1_queue_capacity_in_time_scales_with_the_native_rate() {
+        let two_seconds = QueueCapacity::from(Duration::from_secs(2));
+        assert_eq!(two_seconds.frames(16_000), 32_000);
+        assert_eq!(two_seconds.frames(48_000), 96_000);
+        assert_eq!(two_seconds.frames(192_000), 384_000);
+        // A partial frame rounds up, and a zero duration still yields a usable queue.
+        let one_millisecond = QueueCapacity::from(Duration::from_millis(1));
+        assert_eq!(one_millisecond.frames(44_100), 45);
+        assert_eq!(QueueCapacity::from(Duration::ZERO).frames(48_000), 1);
+        // A frame count is taken as given, whatever the device rate.
+        assert_eq!(QueueCapacity::from(16_000).frames(48_000), 16_000);
+    }
+
+    #[test]
+    fn fr_1_1_queue_sized_in_time_holds_a_slow_engine_start_without_dropping() {
+        let capacity = QueueCapacity::from(Duration::from_secs(2)).frames(48_000);
+        let (mut producer, mut consumer) = capture_queue(capacity);
+
+        // One second of 48 kHz callbacks arrive before the first poll.
+        producer.push_interleaved(&vec![0.25_f32; 48_000], 1);
+
+        let mut frames = Vec::new();
+        consumer.drain_into(&mut frames);
+        assert_eq!(frames.len(), 48_000);
+        assert_eq!(consumer.dropped_frames(), 0);
     }
 
     #[test]
