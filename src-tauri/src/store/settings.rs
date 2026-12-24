@@ -335,33 +335,59 @@ fn deep_merge(base: &mut Value, patch: &Value) {
 /// safe siblings of an offending nested field remain available to future app
 /// versions.
 fn strip_secret_bearing_fields(value: &mut Value) {
+    strip_secrets(value, false);
+}
+
+/// `under_provider` is set below a provider-named field, where a bare `key`
+/// is that provider's API key.
+fn strip_secrets(value: &mut Value, under_provider: bool) {
     match value {
         Value::Object(object) => {
             object.retain(|key, child| {
-                if is_secret_bearing_key(key) || contains_secret_value(child) {
+                let provider_key =
+                    under_provider && matches!(normalize_key(key).as_str(), "key" | "keys");
+                if provider_key || is_secret_bearing_key(key) || contains_secret_value(child) {
                     return false;
                 }
-                strip_secret_bearing_fields(child);
+                strip_secrets(child, under_provider || names_provider(&normalize_key(key)));
                 true
             });
         }
         Value::Array(values) => {
             values.retain(|child| !contains_secret_value(child));
-            values.iter_mut().for_each(strip_secret_bearing_fields);
+            values
+                .iter_mut()
+                .for_each(|child| strip_secrets(child, under_provider));
         }
         _ => {}
     }
+}
+
+/// A field name reduced to lowercase ASCII letters and digits.
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether a [`normalize_key`]ed name mentions one of the §4.3 key providers.
+fn names_provider(normalized: &str) -> bool {
+    ["anthropic", "deepgram"]
+        .iter()
+        .any(|provider| normalized.contains(provider))
 }
 
 /// Match complete credential terms after normalizing conventional camelCase
 /// and snake_case spellings. This intentionally does not reject unrelated
 /// names such as `tokenizerModel`, `secretaryMode`, or `passwordlessMode`.
 fn is_secret_bearing_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
+    let normalized = normalize_key(key);
+    // `deepgramKey`, `anthropic_keys`: a provider's key is its API key.
+    if names_provider(&normalized) && (normalized.ends_with("key") || normalized.ends_with("keys"))
+    {
+        return true;
+    }
 
     let mut tokens = Vec::new();
     let chars: Vec<char> = key.chars().collect();
@@ -425,8 +451,9 @@ fn is_secret_bearing_key(key: &str) -> bool {
 }
 
 /// Reuse the one P-3 redaction predicate at the persistence boundary. A changed
-/// result means this string contains an `sk-ant-…` key or a `Token <value>`
-/// credential; ordinary text such as "token usage" remains untouched.
+/// result means this string contains a saved API key or a credential shape
+/// [`crate::error::redact`] knows; ordinary text such as "token usage" remains
+/// untouched.
 fn contains_secret_value(value: &Value) -> bool {
     let Value::String(text) = value else {
         return false;
@@ -954,5 +981,52 @@ mod tests {
             .get()
             .expect("a subsequent get() on a fresh store must still succeed — not bricked");
         assert_eq!(settings.postprocess.timeout_ms, 4242);
+    }
+
+    /// AC: §12 P-3 — provider key fields are credentials whatever their value
+    /// looks like, including a bare `key` under a provider-named parent.
+    #[test]
+    fn update_never_persists_provider_key_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        let value = "0123456789abcdef0123456789abcdef01234567";
+
+        store
+            .update(serde_json::json!({
+                "asr": { "deepgramKey": value, "language": "en" },
+                "providers": {
+                    "deepgram": { "key": value, "region": "eu" },
+                    "anthropic": [{ "key": value }],
+                    "anthropic_key": value,
+                    "deepgramkey": value
+                },
+                "sorting": { "key": "name" }
+            }))
+            .expect("secret-bearing fields are dropped, not rejected");
+
+        let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
+        assert!(!text.contains(value), "provider key persisted: {text}");
+        let on_disk: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(on_disk["asr"]["language"], "en");
+        assert_eq!(on_disk["providers"]["deepgram"]["region"], "eu");
+        assert_eq!(on_disk["sorting"]["key"], "name");
+        assert_eq!(on_disk["hotkey"]["pushToTalkKey"], "AltRight");
+    }
+
+    /// AC: §12 P-3 — a saved API key is never written to settings.json, even
+    /// under a field name that says nothing about credentials.
+    #[test]
+    fn update_never_persists_a_registered_secret() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        let value = "a3f1c9e07b524d6e8190fb2c4d5e6a7b8c9d0e1f";
+        crate::error::register_secret(value);
+
+        store
+            .update(serde_json::json!({ "asr": { "note": value } }))
+            .expect("secret-bearing values are dropped, not rejected");
+
+        let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
+        assert!(!text.contains(value), "registered secret persisted: {text}");
     }
 }

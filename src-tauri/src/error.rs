@@ -12,6 +12,8 @@
 //!   logs, or error payloads; a redaction pass strips them from tracing output.
 //! - OPEN_QUESTIONS Q6 — the pinned `recoverable` mapping (§14 has no such column).
 
+use std::sync::{PoisonError, RwLock};
+
 // ---------------------------------------------------------------------------
 // §14 — error taxonomy
 // ---------------------------------------------------------------------------
@@ -180,19 +182,65 @@ impl From<&Error> for ApiError {
 /// Strip secrets from `input` before it can reach a log line or an error payload.
 ///
 /// Contract pinned by the `redaction_*` tests:
+/// - a secret passed to [`register_secret`] becomes `[REDACTED]` wherever it
+///   appears, whatever surrounds it;
 /// - an `sk-ant-…` token becomes `[REDACTED]`
 ///   (`"key sk-ant-abc123XYZ done"` → `"key [REDACTED] done"`);
 /// - a `Token <value>` header keeps the word `Token` and masks the value
 ///   (`"Authorization: Token dg_secret_key9"` → `"Authorization: Token [REDACTED]"`);
-/// - text containing neither pattern is returned byte-identical.
+/// - a value assigned to `authorization`, `token` or `bearer` with `:` or `=`
+///   (header, URL query, JSON) is masked, keeping any scheme word;
+/// - after `token`/`bearer` in any other casing, a word is masked only if it
+///   looks like a credential, so that "token expired" stays readable;
+/// - text containing none of these is returned byte-identical.
 pub fn redact(input: &str) -> String {
+    let mut out = input.to_string();
+    for secret in SECRETS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+    {
+        out = out.replace(secret.as_str(), REDACTED);
+    }
     // Anthropic keys: drop the whole `sk-ant-…` token (prefix + value).
-    let stripped = sk_ant_re().replace_all(input, REDACTED);
+    let out = sk_ant_re().replace_all(&out, REDACTED);
+    // `token=…`, `authorization: Bearer …`: keep the name, mask the value.
+    let out = assigned_re().replace_all(&out, format!("${{1}}{REDACTED}").as_str());
     // Bearer/Deepgram tokens: keep the literal word `Token`, mask only the value.
-    token_re()
-        .replace_all(&stripped, format!("Token {REDACTED}").as_str())
+    let out = token_re().replace_all(&out, format!("Token {REDACTED}").as_str());
+    scheme_re()
+        .replace_all(&out, |found: &regex::Captures<'_>| {
+            let (whole, [scheme, word]) = found.extract();
+            if looks_like_credential(word) {
+                format!("{scheme}{REDACTED}")
+            } else {
+                whole.to_string()
+            }
+        })
         .into_owned()
 }
+
+/// Remember `secret` for the rest of the process so [`redact`] masks it
+/// verbatim: a Deepgram key has no shape to recognise.
+pub(crate) fn register_secret(secret: &str) {
+    let secret = secret.trim();
+    if secret.len() < MIN_REGISTERED_SECRET_LEN {
+        return;
+    }
+    let mut secrets = SECRETS.write().unwrap_or_else(PoisonError::into_inner);
+    if !secrets.iter().any(|known| known == secret) {
+        secrets.push(secret.to_string());
+        // Longest first, so a key containing another one is masked whole.
+        secrets.sort_by_key(|known| std::cmp::Reverse(known.len()));
+    }
+}
+
+/// Every value passed to [`register_secret`].
+static SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Shorter values are never registered: masking them would eat ordinary text.
+/// Real provider keys are far longer.
+const MIN_REGISTERED_SECRET_LEN: usize = 16;
 
 /// The marker every redacted secret collapses to (pinned by the `redaction_*` tests).
 const REDACTED: &str = "[REDACTED]";
@@ -206,7 +254,35 @@ fn sk_ant_re() -> &'static regex::Regex {
 /// `Token <value>` — the Deepgram/Bearer header shape (P-3, matches `Token ` in §12).
 fn token_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"Token \S+").expect("static regex is valid"))
+    RE.get_or_init(|| regex::Regex::new(r"Token[ \t]+\S+").expect("static regex is valid"))
+}
+
+/// `<name>:<value>` / `<name>=<value>` for credential names, tolerating JSON
+/// and `Debug` quoting. Group 1 is everything up to the value.
+fn assigned_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(\b(?:authorization|bearer|(?:(?:access|refresh|auth|id|session|api|deepgram)[_-]?)?token)\\?["']?[ \t]*[:=][ \t]*(?:Some\()?\\?["']?(?:(?:token|bearer|basic)[ \t]+)?)[^\s"'&,;\\]+"#,
+        )
+        .expect("static regex is valid")
+    })
+}
+
+/// `token <word>` / `bearer <word>` in any casing: group 1 the scheme words,
+/// group 2 the word, which [`looks_like_credential`] then judges.
+fn scheme_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b((?:(?:token|bearer)[ \t]+)+)(\S+)")
+            .expect("static regex is valid")
+    })
+}
+
+/// Long enough, with a digit: tells a credential apart from the next word of
+/// a sentence about tokens.
+fn looks_like_credential(word: &str) -> bool {
+    word.len() >= 8 && word.bytes().any(|byte| byte.is_ascii_digit())
 }
 
 /// A [`tracing_subscriber::fmt::MakeWriter`] wrapper that runs every formatted log
@@ -466,5 +542,65 @@ mod tests {
             captured.contains("[REDACTED]"),
             "tracing output missing redaction marker: {captured}"
         );
+    }
+
+    /// P-3: header, query-string and assignment shapes, in any casing and with
+    /// any spacing, lose the value.
+    #[test]
+    fn redaction_masks_other_credential_shapes() {
+        for input in [
+            "authorization: token dg_secret9",
+            "Authorization: Bearer dg_secret9",
+            r#""authorization": "Token dg_secret9""#,
+            "BEARER dg_secret9",
+            "Token  dg_secret9",
+            "Token\tdg_secret9",
+            "using token dg_secret9 now",
+            "missing bearer token dg_secret9",
+            "access_token: dg_secret9",
+            r#"{"token":"dg_secret9"}"#,
+            r#"{\"token\":\"dg_secret9\"}"#,
+            r#"Config { api_token: Some("dg_secret9") }"#,
+        ] {
+            let out = redact(input);
+            assert!(!out.contains("dg_secret9"), "{input:?} -> {out:?}");
+            assert!(out.contains("[REDACTED]"), "{input:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact("wss://host/v1/listen?token=dg_abc&model=nova"),
+            "wss://host/v1/listen?token=[REDACTED]&model=nova"
+        );
+    }
+
+    /// Text that merely talks about tokens is returned byte-identical.
+    #[test]
+    fn redaction_leaves_token_prose_unchanged() {
+        for clean in [
+            "token usage: 42",
+            "token expired, reconnecting",
+            "max_tokens=4096",
+            "tokenizer ggml-small-v3 loaded",
+            "cancellation token dropped",
+            "bearer token missing",
+            "the bearer of bad news",
+        ] {
+            assert_eq!(redact(clean), clean);
+        }
+    }
+
+    /// P-3: a Deepgram key has no prefix to recognise, so a registered secret
+    /// is masked wherever it appears. Short values are never registered: they
+    /// would mask ordinary text.
+    #[test]
+    fn redaction_masks_registered_secrets_verbatim() {
+        let bare = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c";
+        register_secret(bare);
+        assert_eq!(
+            redact(&format!("socket closed for {bare} (1008)")),
+            "socket closed for [REDACTED] (1008)"
+        );
+
+        register_secret("nova-2");
+        assert_eq!(redact("model nova-2 selected"), "model nova-2 selected");
     }
 }

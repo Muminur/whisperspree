@@ -163,7 +163,7 @@ impl KeyStore for KeyringStore {
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|e| crate::store::db_io("opening keychain entry", e))?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
+            Ok(secret) => Ok(Some(register_loaded(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(crate::store::db_io("reading keychain entry", e)),
         }
@@ -179,10 +179,19 @@ impl KeyStore for KeyringStore {
     }
 }
 
+/// Register a secret read back from the keychain with the P-3 redactor: a key
+/// saved in an earlier run never passes through [`set_api_key`] in this one.
+fn register_loaded(secret: String) -> String {
+    crate::error::register_secret(&secret);
+    secret
+}
+
 /// §9.1 `set_api_key` command logic: resolve `provider` to its account name
-/// and delegate to `ks`. The Tauri `#[tauri::command]` wrapper + registration
-/// is T0.5.
+/// and delegate to `ks`. The secret is registered for redaction first, so a
+/// backend error that echoes it is masked. The Tauri `#[tauri::command]`
+/// wrapper + registration is T0.5.
 pub fn set_api_key(ks: &dyn KeyStore, provider: Provider, secret: &str) -> Result<(), Error> {
+    crate::error::register_secret(secret);
     ks.set(provider.account_name(), secret)
 }
 
@@ -300,7 +309,31 @@ mod tests {
             ks.get(account).expect("keyring get"),
             Some("probe-secret-value".to_string())
         );
+        assert_eq!(crate::error::redact("probe-secret-value"), "[REDACTED]");
         ks.delete(account).expect("keyring delete");
         assert_eq!(ks.get(account).expect("keyring get after delete"), None);
+    }
+
+    /// AC: §12 P-3 — a key saved through the app is redacted even where it
+    /// appears bare, with no `Token`/`sk-ant-` shape around it.
+    #[test]
+    fn a_saved_key_is_redacted_without_a_recognisable_shape() {
+        let ks = InMemoryKeyStore::new();
+        let key = "5d41402abc4b2a76b9719d911017c5925d41402a";
+        set_api_key(&ks, Provider::Deepgram, key).unwrap();
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(key), "saved key leaked: {out}");
+    }
+
+    /// AC: §12 P-3 — a key saved in an earlier run never passes through
+    /// `set_api_key` in this one; reading it back registers it too.
+    #[test]
+    fn a_key_read_back_from_the_keychain_is_redacted() {
+        let key = "7c211433f02071597741e6ff5a8ea34789abbf43";
+        assert_eq!(register_loaded(key.to_string()), key);
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(key), "loaded key leaked: {out}");
     }
 }
