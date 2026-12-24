@@ -141,6 +141,8 @@ pub enum HotkeyAction {
 pub enum HotkeyControl {
     Rebind(HotkeyConfig),
     SetPermission(PermissionState),
+    /// The user's own pause, independent of the OS permission state.
+    SetPaused(bool),
     SessionBecameIdle(Instant),
     Toggle(Instant),
     SpeechObserved,
@@ -170,6 +172,8 @@ impl std::error::Error for HotkeyError {}
 pub struct HotkeyManager {
     config: HotkeyConfig,
     permission: PermissionState,
+    /// Suppresses new sessions only; one already running can still be stopped.
+    paused: bool,
     sender: Sender<HotkeyAction>,
     phase: SessionPhase,
     ptt_started_at: Option<Instant>,
@@ -198,6 +202,39 @@ impl HotkeyController {
     /// decision. This atomic avoids racing the rdev manager channel at key-up.
     pub fn mark_speech_observed(&self) {
         self.speech_signal.store(true, Ordering::Release);
+    }
+
+    /// The real manager loop without the OS-level rdev listener.
+    #[cfg(test)]
+    pub(crate) fn without_listener(
+        config: HotkeyConfig,
+        action_sender: Sender<HotkeyAction>,
+    ) -> Self {
+        let (controls, messages) = mpsc::channel();
+        let speech_signal = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&speech_signal);
+        thread::spawn(move || {
+            run_manager(
+                config,
+                PermissionState::Granted,
+                action_sender,
+                messages,
+                signal,
+            )
+        });
+        Self {
+            controls,
+            speech_signal,
+        }
+    }
+
+    /// A handle whose manager thread is gone, as after a manager crash.
+    #[cfg(test)]
+    pub(crate) fn stopped() -> Self {
+        Self {
+            controls: mpsc::channel().0,
+            speech_signal: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -229,6 +266,7 @@ impl HotkeyManager {
         Self {
             config,
             permission,
+            paused: false,
             sender,
             phase: SessionPhase::Idle,
             ptt_started_at: None,
@@ -277,6 +315,10 @@ impl HotkeyManager {
                 self.set_permission(permission);
                 Ok(())
             }
+            HotkeyControl::SetPaused(paused) => {
+                self.paused = paused;
+                Ok(())
+            }
             HotkeyControl::SessionBecameIdle(now) => {
                 self.session_became_idle(now);
                 Ok(())
@@ -321,7 +363,7 @@ impl HotkeyManager {
         }
 
         if event.pressed && event.key == self.config.push_to_talk_key {
-            if self.phase == SessionPhase::Idle && !self.in_debounce(now) {
+            if self.phase == SessionPhase::Idle && !self.paused && !self.in_debounce(now) {
                 self.phase = SessionPhase::Active;
                 self.ptt_started_at = Some(now);
                 self.speech_signal.store(false, Ordering::Release);
@@ -356,7 +398,7 @@ impl HotkeyManager {
         if self.phase == SessionPhase::Active {
             self.emit(HotkeyAction::Stop);
             self.finish();
-        } else if self.phase == SessionPhase::Idle && !self.in_debounce(now) {
+        } else if self.phase == SessionPhase::Idle && !self.paused && !self.in_debounce(now) {
             self.phase = SessionPhase::Active;
             self.emit(HotkeyAction::Start);
         }

@@ -24,7 +24,10 @@ use crate::{
     ipc::events::{self},
     pipeline::{SessionEventSink, SessionState},
 };
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Instant;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -171,6 +174,21 @@ fn init_tracing() -> WorkerGuard {
     guard
 }
 
+/// Flip the user's hotkey pause and return the new state. Kept apart from the
+/// Input Monitoring permission, which only the rdev listener reports.
+fn toggle_hotkey_pause(
+    controller: Option<&crate::hotkey::HotkeyController>,
+    paused: &AtomicBool,
+) -> Result<bool, Error> {
+    let next = !paused.load(Ordering::SeqCst);
+    controller
+        .ok_or_else(|| Error::HkPerm("hotkey manager unavailable".into()))?
+        .send(crate::hotkey::HotkeyControl::SetPaused(next))
+        .map_err(|error| Error::HkPerm(error.to_string()))?;
+    paused.store(next, Ordering::SeqCst);
+    Ok(next)
+}
+
 /// Build and run the WhisperSpree desktop application.
 pub fn run() {
     // Install the rolling-file tracing subscriber (P-3 redaction) before anything
@@ -283,6 +301,7 @@ pub fn run() {
             ];
             let menu = Menu::with_items(app, &items)?;
             let state_for_tray = state.clone();
+            let hotkeys_paused = AtomicBool::new(false);
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -303,17 +322,19 @@ pub fn run() {
                                     store.update(serde_json::json!({"mode": mode})).map(|_| ())
                                 })
                         }
-                        "pause_hotkeys" => state_for_tray
-                            .hotkey_controller
-                            .as_ref()
-                            .map(|controller| {
-                                controller
-                                    .send(crate::hotkey::HotkeyControl::SetPermission(
-                                        crate::hotkey::PermissionState::Denied,
-                                    ))
-                                    .map_err(|e| Error::HkPerm(e.to_string()))
-                            })
-                            .unwrap_or(Ok(())),
+                        "pause_hotkeys" => toggle_hotkey_pause(
+                            state_for_tray.hotkey_controller.as_ref(),
+                            &hotkeys_paused,
+                        )
+                        .and_then(|paused| {
+                            pause
+                                .set_text(if paused {
+                                    "Resume hotkeys"
+                                } else {
+                                    "Pause hotkeys"
+                                })
+                                .map_err(|e| Error::DbIo(format!("tray label update failed: {e}")))
+                        }),
                         "launch_at_login" => {
                             // Drive the REAL autostart registration (R2 gate:
                             // a persisted flag alone is a user-facing lie),
@@ -368,4 +389,73 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running WhisperSpree")
         .run(|app, event| ipc::windows::handle_run_event(app, &event));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeyControl, HotkeyController, HotkeyMode};
+    use std::{
+        sync::mpsc::{self, RecvTimeoutError},
+        time::Duration,
+    };
+
+    fn toggle_mode() -> HotkeyConfig {
+        HotkeyConfig {
+            mode: HotkeyMode::Toggle,
+            ..HotkeyConfig::default()
+        }
+    }
+
+    #[test]
+    fn fr_5_2_pausing_hotkeys_twice_resumes_them() {
+        let (actions, received) = mpsc::channel();
+        let controller = HotkeyController::without_listener(toggle_mode(), actions);
+        let paused = AtomicBool::new(false);
+        let press = || {
+            controller
+                .send(HotkeyControl::Toggle(Instant::now()))
+                .expect("live manager")
+        };
+
+        assert!(toggle_hotkey_pause(Some(&controller), &paused).expect("pause"));
+        press();
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout),
+            "paused hotkeys must not start a session"
+        );
+
+        assert!(!toggle_hotkey_pause(Some(&controller), &paused).expect("resume"));
+        press();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(HotkeyAction::Start)
+        );
+    }
+
+    #[test]
+    fn fr_5_2_pausing_keeps_the_dictation_in_progress_and_lets_it_stop() {
+        let (actions, received) = mpsc::channel();
+        let controller = HotkeyController::without_listener(toggle_mode(), actions);
+        let press = || {
+            controller
+                .send(HotkeyControl::Toggle(Instant::now()))
+                .expect("live manager")
+        };
+        press();
+        toggle_hotkey_pause(Some(&controller), &AtomicBool::new(false)).expect("pause");
+        press();
+        let next = || received.recv_timeout(Duration::from_secs(5));
+        assert_eq!(next(), Ok(HotkeyAction::Start));
+        assert_eq!(next(), Ok(HotkeyAction::Stop), "never a silent Cancel");
+    }
+
+    #[test]
+    fn fr_5_2_pause_state_is_unchanged_when_the_manager_is_unavailable() {
+        let paused = AtomicBool::new(false);
+        assert!(toggle_hotkey_pause(None, &paused).is_err());
+        assert!(toggle_hotkey_pause(Some(&HotkeyController::stopped()), &paused).is_err());
+        assert!(!paused.load(Ordering::SeqCst));
+    }
 }
