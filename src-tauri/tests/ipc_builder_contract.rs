@@ -260,8 +260,9 @@ fn fr_1_3_toggle_registration_failure_rolls_back_persisted_combo() {
     let commands = source("src/ipc/commands.rs");
     assert!(
         commands.contains("could not unregister previous toggle shortcut")
-            && commands.matches("\"toggleCombo\": previous_combo").count() >= 2,
-        "OS registration failures must restore the previous persisted toggle combo"
+            && commands.contains("self.restore_patched_settings(patch, previous)?"),
+        "OS registration failures must restore every setting the patch changed, including the \
+         toggle combo (behaviour pinned by the commands.rs unit tests)"
     );
 }
 

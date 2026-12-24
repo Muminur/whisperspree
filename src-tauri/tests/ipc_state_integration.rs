@@ -488,3 +488,38 @@ fn p3_tauri_key_command_failure_returns_redacted_db_io_and_never_persists_secret
         "failed key writes must not create a settings file containing the key"
     );
 }
+
+/// A combo change without a hotkey manager is refused, so it must not be saved.
+#[test]
+fn fr_1_3_tauri_update_settings_without_hotkey_manager_saves_nothing() {
+    struct IdleRuntime;
+    impl whisperspree_lib::pipeline::DictationRuntime for IdleRuntime {
+        fn start_dictation(&self) -> Result<(), whisperspree_lib::error::Error> {
+            Ok(())
+        }
+        fn stop_dictation(&self) -> Result<(), whisperspree_lib::error::Error> {
+            Ok(())
+        }
+        fn cancel_dictation(&self) -> Result<(), whisperspree_lib::error::Error> {
+            Ok(())
+        }
+    }
+    let temp = tempfile::tempdir().expect("real tempdir");
+    let ipc = common::IpcHarness::with_state(commands::IpcState::with_runtime(
+        whisperspree_lib::store::settings::SettingsStore::new(temp.path().to_path_buf()),
+        Arc::new(ThreadRecordingKeyStore::default()),
+        Arc::new(IdleRuntime),
+    ));
+    let error = ipc
+        .invoke(
+            commands::COMMAND_UPDATE_SETTINGS,
+            json!({ "patch": { "mode": "cloud", "hotkey": { "toggleCombo": "Ctrl+Alt+K" } } }),
+        )
+        .expect_err("no hotkey manager is available to apply the combo");
+    assert_eq!(error["code"], "HK-PERM");
+    let settings = ipc
+        .invoke(commands::COMMAND_GET_SETTINGS, json!({}))
+        .expect("settings must stay readable");
+    assert_eq!(settings["hotkey"]["toggleCombo"], "Ctrl+Alt+Space");
+    assert_eq!(settings["mode"], "auto");
+}

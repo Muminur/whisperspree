@@ -248,7 +248,7 @@ pub fn run() {
                 .and_then(|store| store.get().ok())
                 .map(|settings| settings.hotkey.toggle_combo)
                 .unwrap_or_else(|| "Ctrl+Alt+Space".to_string());
-            register_startup_toggle(&toggle_combo, |combo| {
+            let registered = register_startup_toggle(&toggle_combo, |combo| {
                 let hotkey_controller = hotkey_controller.clone();
                 app.global_shortcut()
                     .on_shortcut(combo, move |_app, _shortcut, event| {
@@ -272,6 +272,10 @@ pub fn run() {
                         }
                     })
             });
+            // Uncontended: no command can run before setup returns.
+            if let Ok(mut current) = state.registered_toggle.try_lock() {
+                *current = registered;
+            }
             // Menu-bar controls (FR-5.2). Every action uses the same managed
             // runtime/settings boundaries as IPC, so tray clicks cannot create
             // a second session owner or bypass persisted mode selection.
