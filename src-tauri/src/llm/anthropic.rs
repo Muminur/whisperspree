@@ -104,6 +104,7 @@ impl TextProcessor for AnthropicProcessor {
             return Err(Error::LlmVerify("LLM output was truncated".into()));
         }
         verifier::verify_request(&req, &text)?;
+        let text = fill_journal_date(&req.rewrite, text)?;
         Ok(ProcessedText { text })
     }
 }
@@ -150,6 +151,19 @@ impl AnthropicProcessor {
             value.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens");
         Ok((extract_text(&value)?, maxed))
     }
+}
+
+/// The journal template asks for a literal `{{today}}` date line, which the
+/// model cannot know. SQLite supplies the local date without a date crate.
+fn fill_journal_date(rewrite: &prompts::RewriteBlock, text: String) -> Result<String, Error> {
+    let journal = prompts::RewriteBlock::Template(prompts::TemplateId::Journal);
+    if *rewrite != journal {
+        return Ok(text);
+    }
+    let today: String = rusqlite::Connection::open_in_memory()
+        .and_then(|db| db.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0)))
+        .map_err(|e| Error::DbIo(e.to_string()))?;
+    Ok(text.replace("{{today}}", &today))
 }
 
 /// A monotonic deadline shared by every attempt for one `process` call.
@@ -313,6 +327,23 @@ mod tests {
             result.map(|done| done.text).map_err(|e| e.code()),
             Ok(draft)
         );
+    }
+
+    #[tokio::test]
+    async fn section_7_5_the_journal_date_line_carries_the_date() {
+        let (processor, _) = scripted(vec![reply("end_turn", "{{today}}\nWent for a run.")]);
+        let mut req = request("went for a run this morning");
+        req.rewrite = RewriteBlock::Template(TemplateId::Journal);
+        let text = processor.process(req).await.unwrap().text;
+        let dated = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}\nWent for a run\.$").unwrap();
+        assert!(dated.is_match(&text), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn section_7_5_dictated_braces_survive_outside_the_journal_template() {
+        let (processor, _) = scripted(vec![reply("end_turn", "Keep {{today}} in the header.")]);
+        let result = processor.process(request("keep today in the header")).await;
+        assert_eq!(result.unwrap().text, "Keep {{today}} in the header.");
     }
 
     #[tokio::test]
