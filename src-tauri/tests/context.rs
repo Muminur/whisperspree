@@ -86,6 +86,31 @@ mod rules {
         }
     }
 
+    /// FR-2.3.a: a title that merely contains "mail" must not turn a known
+    /// code or notes app into an email target.
+    #[test]
+    fn fr_2_3_known_apps_win_over_the_email_title_heuristic() {
+        for (bundle_id, title, expected_style) in [
+            ("com.microsoft.VSCode", "mailer.rs — api", StyleId::Code),
+            ("com.apple.Terminal", "ssh mail01", StyleId::Code),
+            ("com.jetbrains.intellij", "outlook-sync", StyleId::Code),
+            ("com.apple.Notes", "Mail to send", StyleId::Notes),
+            ("com.google.Chrome", "Inbox - OUTLOOK", StyleId::Email),
+        ] {
+            let resolved = ContextResolver::new(
+                SnapshotFixture::new(bundle_id, title, false),
+                Vec::new(),
+                true,
+            )
+            .snapshot()
+            .expect("fixture snapshot resolves");
+            assert_eq!(
+                resolved.style.style_id, expected_style,
+                "{bundle_id}: {title}"
+            );
+        }
+    }
+
     /// FR-2.3: user rules take precedence over defaults, and the database's
     /// documented priority ordering chooses the highest matching rule.
     #[test]
