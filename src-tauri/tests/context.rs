@@ -2,7 +2,8 @@
 
 use whisperspree_lib::{
     context::{
-        inject_context, AppStyle, ContextResolver, FrontmostSnapshot, ResolvedContext, StyleId,
+        bundle_identifier, inject_context, is_secure_text_field, AppStyle, ContextResolver,
+        FrontmostSnapshot, ResolvedContext, StyleId,
     },
     error::Error,
     pipeline::AppContext,
@@ -309,4 +310,56 @@ fn ec_1_4_ax_probe_absence_cannot_fail_resolution() {
     // Resolution is total: no Result, no panic path for missing AX data.
     let ctx = inject_context(Some(&frontmost("com.example.editor", false)), false);
     let _ = ctx.secure_input;
+}
+
+#[test]
+fn fr_1_4_password_fields_are_recognised_by_subrole() {
+    let secure = "AXSecureTextField";
+    assert!(is_secure_text_field(Some("AXTextField"), Some(secure)));
+    assert!(is_secure_text_field(None, Some(secure)));
+    assert!(is_secure_text_field(Some(secure), None));
+    assert!(!is_secure_text_field(Some("AXTextField"), None));
+    assert!(!is_secure_text_field(
+        Some("AXTextField"),
+        Some("AXSearchField")
+    ));
+}
+
+mod bundle_ids {
+    use super::*;
+
+    fn app_with_plist(write: impl FnOnce(&plist::Value, &std::path::Path)) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("Foo.app/Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleName".into(), "CFBundleIdentifier".into());
+        info.insert("CFBundleIdentifier".into(), "com.example.foo".into());
+        write(
+            &plist::Value::Dictionary(info),
+            &contents.join("Info.plist"),
+        );
+        dir
+    }
+
+    #[test]
+    fn binary_and_xml_info_plists_yield_the_bundle_id() {
+        let binary = app_with_plist(|value, path| value.to_file_binary(path).unwrap());
+        let xml = app_with_plist(|value, path| value.to_file_xml(path).unwrap());
+        for dir in [binary, xml] {
+            for path in ["Foo.app", "Foo.app/Contents/MacOS/Foo"] {
+                assert_eq!(
+                    bundle_identifier(&dir.path().join(path)).as_deref(),
+                    Some("com.example.foo"),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_outside_a_bundle_has_no_bundle_id() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bundle_identifier(&dir.path().join("tool")), None);
+    }
 }

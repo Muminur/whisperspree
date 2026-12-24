@@ -136,3 +136,12 @@ fn macos_paste_shortcut_needs_no_keyboard_layout_lookup() {
         "Key::Unicode resolves the layout through main-thread-only system calls"
     );
 }
+
+#[test]
+fn macos_secure_field_probe_reads_the_subrole() {
+    let macos = source("src/context/macos.rs");
+    assert!(
+        macos.contains("\"AXSubrole\"") && macos.contains("is_secure_text_field("),
+        "AXSecureTextField is a subrole; reading only AXRole never matches it"
+    );
+}
