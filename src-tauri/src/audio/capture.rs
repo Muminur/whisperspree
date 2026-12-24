@@ -324,6 +324,14 @@ impl CaptureProcessor {
         }
     }
 
+    /// Moves what the resampler still holds into the ring. Call once no more
+    /// audio will be polled, or the last few milliseconds never arrive.
+    pub fn finish(&mut self, decoder_ring: &mut AudioRingBuffer) {
+        self.resampled_frames.clear();
+        self.resampler.finish(&mut self.resampled_frames);
+        decoder_ring.push_frames(&self.resampled_frames);
+    }
+
     /// Audio lost to a full queue is otherwise invisible: the transcript just
     /// starts late or has a gap.
     fn report_dropped_frames(&mut self) {

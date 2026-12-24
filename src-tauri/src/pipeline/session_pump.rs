@@ -42,11 +42,18 @@ impl CapturePoller {
         now: std::time::Instant,
     ) -> (Option<Vec<f32>>, Option<AudioLevel>) {
         let level = self.processor.poll(now, &mut self.ring);
-        if self.ring.is_empty() {
-            (None, level)
-        } else {
-            (Some(self.ring.pop_frames(self.ring.len())), level)
-        }
+        (self.take_samples(), level)
+    }
+
+    /// The end of the capture, still held by the resampler. Call once no more
+    /// audio will be polled.
+    pub fn finish(&mut self) -> Option<Vec<f32>> {
+        self.processor.finish(&mut self.ring);
+        self.take_samples()
+    }
+
+    fn take_samples(&mut self) -> Option<Vec<f32>> {
+        (!self.ring.is_empty()).then(|| self.ring.pop_frames(self.ring.len()))
     }
 }
 

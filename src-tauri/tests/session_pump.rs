@@ -13,7 +13,10 @@ use whisperspree_lib::{
     },
     audio::{capture_queue, CaptureProcessor, QueueCapacity, CAPTURE_QUEUE_HEADROOM},
     error::Error,
-    pipeline::session_pump::{CapturePoller, FrameGate, SessionPump},
+    pipeline::{
+        session_pump::{CapturePoller, FrameGate, SessionPump},
+        session_task::{LiveCaptureSession, SessionTask},
+    },
 };
 
 #[derive(Clone)]
@@ -386,4 +389,26 @@ fn fr_1_1_audio_captured_during_a_slow_engine_start_reaches_the_first_poll() {
     // The runtime is macOS-only, so its wiring is checked in the source.
     let runtime = include_str!("../src/pipeline/session.rs");
     assert!(runtime.contains("CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM)"));
+}
+
+#[tokio::test]
+async fn fr_1_1_stop_delivers_the_audio_still_inside_the_resampler() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let (events, _events) = mpsc::channel(8);
+    let (mut producer, consumer) = capture_queue(8_192);
+    let mut session = LiveCaptureSession::new(
+        CapturePoller::new(CaptureProcessor::new(consumer, 48_000), 160_000),
+        SessionTask::new(recognizer, ScriptedGate { decisions: vec![] }, events),
+    );
+    session.start(AsrConfig::local("tiny")).await.unwrap();
+
+    // The last 100 ms captured before the session stops.
+    session.begin_release();
+    producer.push_interleaved(&[0.25_f32; 4_800], 1);
+    session.poll(Instant::now()).unwrap();
+    session.stop().await.unwrap();
+
+    let fed_samples: usize = fed.lock().unwrap().iter().map(Vec::len).sum();
+    assert_eq!(fed_samples, 1_600);
 }
