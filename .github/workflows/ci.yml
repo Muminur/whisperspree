@@ -12,7 +12,7 @@ permissions:
 jobs:
   gate:
     name: GATE (PRD §15.2 / §17.5)
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -124,7 +124,7 @@ jobs:
 
   live-smoke:
     name: Live smoke (opt-in, secret-gated)
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       HAS_DG: ${{ secrets.WHISPERSPREE_LIVE_DG_KEY }}
     steps:
@@ -139,7 +139,7 @@ jobs:
   build:
     name: Build dmg (tags only)
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-14
+    runs-on: macos-15
     needs: gate
     steps:
       - name: Checkout

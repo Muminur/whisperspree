@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   policy:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout trusted base revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

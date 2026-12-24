@@ -241,9 +241,9 @@ fn scaffold_global_shortcut_plugin_registered() {
 // CI workflow — §17.5 (Q2) / GATE §15.2
 // ---------------------------------------------------------------------------
 
-/// §17.5 (Q2): CI runs the full §15.2 GATE on a macos-14 runner, fail-fast off.
+/// §17.5 (Q2): CI runs the full §15.2 GATE on a macos-15 runner, fail-fast off.
 #[test]
-fn scaffold_ci_workflow_runs_gate_on_macos14() {
+fn scaffold_ci_workflow_runs_gate_on_macos15() {
     let path = repo_root().join(".github/workflows/ci.yml");
     let yml = fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
@@ -252,7 +252,7 @@ fn scaffold_ci_workflow_runs_gate_on_macos14() {
         )
     });
     for needle in [
-        "macos-14",
+        "macos-15",
         "pnpm typecheck",
         "pnpm test",
         "cargo fmt",

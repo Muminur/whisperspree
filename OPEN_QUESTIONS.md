@@ -4,7 +4,7 @@ Entry format: PRD §16.4. Standing resolutions are read at session start.
 
 ## Q1 — Private repo vs macOS CI minutes (status: RESOLVED)
 Task: T0.0   PRD: §17.5 / LOOP §6
-Context: CI must run on `macos-14` for every PR. The GitHub repo (Muminur/whisperspree) is private; macOS Actions minutes bill at 10× on private repos (free tier ≈ 200 effective macOS-minutes/month). A full M0–M6 delivery will exceed that quota.
+Context: CI must run on a GitHub-hosted macOS runner for every PR (now `macos-15`; originally `macos-14`, which GitHub retired on 2026-11-02). The GitHub repo (Muminur/whisperspree) is private; macOS Actions minutes bill at 10× on private repos (free tier ≈ 200 effective macOS-minutes/month). A full M0–M6 delivery will exceed that quota.
 Options: A) make the repo public (free standard-runner minutes) B) stay private and accept quota/billing C) stay private with maximal caching, accept risk of CI stalls.
 Chosen (conservative): B/C — repo stays private per owner's setup; CI caching maximized. Marker: none (process, not code).
 Note (2026-07-22): server-side branch protection on `main` returned 403 (free plan + private repo). PR-only merges are enforced by process (merger agent) until the repo goes public or the plan is upgraded.
