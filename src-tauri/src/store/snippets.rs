@@ -74,22 +74,31 @@ pub fn insert_snippet(conn: &Connection, row: &SnippetRow) -> Result<(), Error> 
 /// §9.1 `update_snippet`; `DB-IO` if `row.id` matches nothing. `row.trigger`
 /// is lowercased before binding, same as `insert_snippet` (§8.1 "stored
 /// lowercase" — no SQL CHECK enforces it).
+///
+/// `row` may be an older snapshot: `created_at` is never rewritten and
+/// `usage_count` only moves up (see [`increment_snippet_usage`]).
 pub fn update_snippet(conn: &Connection, row: &SnippetRow) -> Result<(), Error> {
     let trigger = row.trigger.to_lowercase();
     let changed = conn
         .execute(
-            "UPDATE snippets SET trigger = ?2, content = ?3, created_at = ?4, usage_count = ?5 \
+            "UPDATE snippets SET trigger = ?2, content = ?3, usage_count = MAX(usage_count, ?4) \
              WHERE id = ?1",
-            rusqlite::params![
-                row.id,
-                trigger,
-                row.content,
-                row.created_at,
-                row.usage_count
-            ],
+            rusqlite::params![row.id, trigger, row.content, row.usage_count],
         )
         .map_err(|e| super::db_io("update_snippet", e))?;
     super::require_updated("update_snippet", changed)
+}
+
+/// Count one use of a snippet, atomically and without rewriting what the user
+/// edits. `DB-IO` if `id` matches nothing.
+pub fn increment_snippet_usage(conn: &Connection, id: &str) -> Result<(), Error> {
+    let changed = conn
+        .execute(
+            "UPDATE snippets SET usage_count = usage_count + 1 WHERE id = ?1",
+            [id],
+        )
+        .map_err(|e| super::db_io("increment_snippet_usage", e))?;
+    super::require_updated("increment_snippet_usage", changed)
 }
 
 /// §9.1 `delete_snippet`. Returns whether a row was actually deleted.
@@ -216,6 +225,45 @@ mod tests {
             "update_snippet must lowercase the trigger before persisting (§8.1), \
              same as insert_snippet"
         );
+    }
+
+    /// AC: §9.1 — an edit built from an older snapshot cannot undo uses that
+    /// happened since it was read, nor move `created_at`.
+    #[test]
+    fn update_from_a_stale_snapshot_keeps_the_usage_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let stale = sample("snip-1", "sign off");
+        insert_snippet(&conn, &stale).expect("insert_snippet");
+        for _ in 0..3 {
+            increment_snippet_usage(&conn, "snip-1").expect("count a use");
+        }
+
+        let edit = SnippetRow {
+            content: "Cheers".to_string(),
+            created_at: "2030-01-01T00:00:00Z".to_string(),
+            ..stale.clone()
+        };
+        update_snippet(&conn, &edit).expect("update_snippet");
+
+        assert_eq!(
+            list_snippets(&conn).expect("list"),
+            vec![SnippetRow {
+                content: "Cheers".to_string(),
+                usage_count: 3,
+                ..stale
+            }]
+        );
+    }
+
+    /// AC: §14 `DB-IO` — counting a use of a deleted snippet is reported.
+    #[test]
+    fn counting_a_use_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = increment_snippet_usage(&conn, "missing").expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
     }
 
     /// AC: §9.1 — editing an id that no longer exists is reported instead of
