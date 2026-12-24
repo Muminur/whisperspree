@@ -141,10 +141,16 @@ fn escape_like_term(term: &str) -> String {
     escaped
 }
 
+/// Chronological sort key for `dictations.created_at`. Comparing the strings
+/// would order `…:00.5Z` before `…:00Z` (`.` < `Z`); `julianday` parses both.
+/// An unparseable value sorts oldest instead of dropping out of the pages.
+const CREATED_KEY: &str = "COALESCE(julianday(created_at), 0)";
+
 /// §9.1 `list_dictations`: `LIKE` search on BOTH `raw_transcript` and
-/// `processed_text` when `q` is `Some`; `limit` bounds the result count;
-/// `before_id` keyset-pages strictly before that row's `created_at`
-/// (`idx_dictations_created`, newest-first).
+/// `processed_text` when `q` is `Some`; `limit` bounds the result count.
+/// Newest-first by `(created_at, id)`, and `before_id` keyset-pages strictly
+/// after that row in this order, so rows sharing a timestamp are never skipped
+/// or repeated. A `before_id` that matches no row is `DB-IO`.
 pub fn list_dictations(
     conn: &Connection,
     q: Option<&str>,
@@ -164,8 +170,15 @@ pub fn list_dictations(
         params.push(Box::new(format!("%{}%", escape_like_term(term))));
     }
     if let Some(id) = before_id {
+        // An unknown cursor would compare against NULL and return an empty page
+        // that reads as the end of history.
+        if get_dictation(conn, id)?.is_none() {
+            return Err(Error::DbIo(
+                "list_dictations: before_id matches no dictation".to_string(),
+            ));
+        }
         clauses.push(format!(
-            "created_at < (SELECT created_at FROM dictations WHERE id = ?{})",
+            "({CREATED_KEY}, id) < (SELECT {CREATED_KEY}, id FROM dictations WHERE id = ?{})",
             params.len() + 1
         ));
         params.push(Box::new(id.to_string()));
@@ -187,7 +200,7 @@ pub fn list_dictations(
 
     let sql = format!(
         "SELECT {DICTATION_COLUMNS} FROM dictations {where_clause} \
-         ORDER BY created_at DESC LIMIT ?{limit_placeholder}"
+         ORDER BY {CREATED_KEY} DESC, id DESC LIMIT ?{limit_placeholder}"
     );
 
     let mut stmt = conn
@@ -846,6 +859,63 @@ mod tests {
             vec!["d2", "d1"],
             "keyset page strictly before d3's created_at"
         );
+    }
+
+    /// Follow `before_id` through every page, returning the ids in page order.
+    fn page_through(conn: &Connection, limit: i64) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            let cursor = seen.last().cloned();
+            let page = list_dictations(conn, None, limit, cursor.as_deref()).expect("page");
+            if page.is_empty() {
+                return seen;
+            }
+            seen.extend(page.into_iter().map(|row| row.id));
+            assert!(seen.len() <= 10, "paging must terminate: {seen:?}");
+        }
+    }
+
+    /// AC: §9.1 keyset paging — rows sharing the cursor's `created_at` are
+    /// neither skipped nor repeated, and ties have a fixed order.
+    #[test]
+    fn list_dictations_pages_through_rows_sharing_created_at() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        for id in ["b", "c", "a"] {
+            insert_dictation(&conn, &sample_dictation(id, "2026-01-01T00:00:00Z")).expect("insert");
+        }
+
+        assert_eq!(page_through(&conn, 2), vec!["c", "b", "a"]);
+    }
+
+    /// AC: §9.1 newest-first — whole-second and fractional `created_at` values
+    /// are ordered by time, not as strings (`.` sorts before `Z`).
+    #[test]
+    fn list_dictations_orders_mixed_precision_timestamps_by_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        for (id, ts) in [
+            ("whole", "2026-01-01T00:00:00Z"),
+            ("fraction", "2026-01-01T00:00:00.500Z"),
+            ("next", "2026-01-01T00:00:01Z"),
+        ] {
+            insert_dictation(&conn, &sample_dictation(id, ts)).expect("insert");
+        }
+
+        assert_eq!(page_through(&conn, 1), vec!["next", "fraction", "whole"]);
+    }
+
+    /// AC: §9.1 — a cursor that matches no row (e.g. just deleted) is an error,
+    /// not an empty page that reads as "end of history".
+    #[test]
+    fn list_dictations_rejects_an_unknown_before_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        insert_dictation(&conn, &sample_dictation("d1", "2026-01-01T00:00:00Z")).expect("insert");
+
+        let err = list_dictations(&conn, None, 2, Some("gone"))
+            .expect_err("an unknown cursor must be reported");
+        assert_eq!(err.code(), "DB-IO");
     }
 
     /// AC: §9.1 `delete_dictation` / §12 P-6 — returns the deleted row's
