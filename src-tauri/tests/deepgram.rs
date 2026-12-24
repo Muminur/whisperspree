@@ -282,6 +282,296 @@ async fn dg_live_connect_reaches_the_real_websocket() {
     drop(rx);
 }
 
+/// Provider double that behaves like the live endpoint: it answers only after
+/// the client asks it to finish, and it can drop the stream part-way through.
+#[derive(Default)]
+struct LiveLikeSocket {
+    audio_bytes: usize,
+    fail_after_bytes: Option<usize>,
+    queued: VecDeque<String>,
+    after_close: VecDeque<String>,
+    empty_polls_before_reply: usize,
+    close_requested: bool,
+    closes_cleanly: bool,
+    drained: bool,
+}
+
+impl DeepgramSocket for LiveLikeSocket {
+    fn send_binary(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.audio_bytes += bytes.len();
+        if self
+            .fail_after_bytes
+            .is_some_and(|limit| self.audio_bytes > limit)
+        {
+            return Err(Error::NetStream("socket dropped".into()));
+        }
+        Ok(())
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        self.close_requested |= text.contains("CloseStream");
+        Ok(())
+    }
+
+    fn try_receive(&mut self) -> Result<Option<String>, Error> {
+        if let Some(message) = self.queued.pop_front() {
+            return Ok(Some(message));
+        }
+        if !self.close_requested {
+            return Ok(None);
+        }
+        if self.empty_polls_before_reply > 0 {
+            self.empty_polls_before_reply -= 1;
+            return Ok(None);
+        }
+        if let Some(message) = self.after_close.pop_front() {
+            return Ok(Some(message));
+        }
+        self.drained = true;
+        if self.closes_cleanly {
+            Ok(None)
+        } else {
+            Err(Error::NetStream("websocket closed".into()))
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closes_cleanly && self.drained
+    }
+}
+
+struct LiveLikeConnector(Mutex<VecDeque<Result<LiveLikeSocket, Error>>>);
+
+impl LiveLikeConnector {
+    fn new(sockets: impl IntoIterator<Item = Result<LiveLikeSocket, Error>>) -> Self {
+        Self(Mutex::new(sockets.into_iter().collect()))
+    }
+}
+
+impl SocketConnector for LiveLikeConnector {
+    fn connect(&self, _: &str, _: &str) -> Result<Box<dyn DeepgramSocket>, Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(Error::NetStream("offline".into())))
+            .map(|socket| Box::new(socket) as Box<dyn DeepgramSocket>)
+    }
+}
+
+/// One `is_final` Results frame covering `start..start + duration` seconds.
+fn final_results(text: &str, start: f64, duration: f64) -> String {
+    let step = duration / text.split_whitespace().count().max(1) as f64;
+    let words: Vec<_> = text
+        .split_whitespace()
+        .enumerate()
+        .map(|(index, word)| {
+            let word_start = start + step * index as f64;
+            serde_json::json!({"word": word, "start": word_start, "end": word_start + step})
+        })
+        .collect();
+    serde_json::json!({
+        "type": "Results", "is_final": true, "start": start, "duration": duration,
+        "channel": {"alternatives": [{"transcript": text, "words": words}]}
+    })
+    .to_string()
+}
+
+fn seconds(count: usize) -> Vec<f32> {
+    vec![0.25; 16_000 * count]
+}
+
+async fn started(
+    connector: LiveLikeConnector,
+) -> (Box<dyn SpeechRecognizer>, mpsc::Receiver<AsrEvent>) {
+    let (tx, rx) = mpsc::channel(32);
+    let mut recognizer: Box<dyn SpeechRecognizer> = Box::new(DeepgramEngine::new(
+        connector,
+        "test-key",
+        DeepgramOptions::default(),
+    ));
+    recognizer
+        .start(AsrConfig::local("unused"), tx)
+        .await
+        .unwrap();
+    (recognizer, rx)
+}
+
+#[tokio::test]
+async fn trait_service_drains_provider_frames_while_listening() {
+    let (mut recognizer, mut events) = started(LiveLikeConnector::new([Ok(LiveLikeSocket {
+        queued: VecDeque::from([INTERIM.to_owned()]),
+        ..Default::default()
+    })]))
+    .await;
+    recognizer.service().await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(AsrEvent::Partial { text }) if text == "hello wor"
+    ));
+}
+
+#[tokio::test]
+async fn finalize_waits_for_results_that_arrive_after_close_stream() {
+    let (mut recognizer, _events) = started(LiveLikeConnector::new([Ok(LiveLikeSocket {
+        after_close: VecDeque::from([final_results("hello world", 0.0, 1.0)]),
+        empty_polls_before_reply: 3,
+        closes_cleanly: true,
+        ..Default::default()
+    })]))
+    .await;
+    recognizer.feed(&seconds(1)).unwrap();
+    recognizer.service().await.unwrap();
+    assert_eq!(recognizer.finalize().await.unwrap().text, "hello world");
+}
+
+#[tokio::test]
+async fn finalize_reports_net_stream_when_the_lost_stream_cannot_be_restored() {
+    let (mut recognizer, _events) = started(LiveLikeConnector::new([Ok(LiveLikeSocket {
+        fail_after_bytes: Some(0),
+        ..Default::default()
+    })]))
+    .await;
+    recognizer.feed(&seconds(1)).unwrap();
+    recognizer.feed(&seconds(5)).unwrap();
+    assert!(matches!(
+        recognizer.finalize().await,
+        Err(Error::NetStream(_))
+    ));
+}
+
+#[tokio::test]
+async fn finalize_restores_a_stream_dropped_just_before_release() {
+    let (mut recognizer, _events) = started(LiveLikeConnector::new([
+        Ok(LiveLikeSocket {
+            fail_after_bytes: Some(0),
+            ..Default::default()
+        }),
+        Ok(LiveLikeSocket {
+            after_close: VecDeque::from([final_results("whole phrase", 0.0, 2.0)]),
+            closes_cleanly: true,
+            ..Default::default()
+        }),
+    ]))
+    .await;
+    recognizer.feed(&seconds(2)).unwrap();
+    assert_eq!(recognizer.finalize().await.unwrap().text, "whole phrase");
+}
+
+#[tokio::test]
+async fn a_close_after_every_sample_is_transcribed_is_not_a_failure() {
+    let (mut recognizer, mut events) = started(LiveLikeConnector::new([Ok(LiveLikeSocket {
+        after_close: VecDeque::from([final_results("all done", 0.0, 1.0)]),
+        ..Default::default()
+    })]))
+    .await;
+    recognizer.feed(&seconds(1)).unwrap();
+    assert_eq!(recognizer.finalize().await.unwrap().text, "all done");
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, AsrEvent::Error { .. }), "{event:?}");
+    }
+}
+
+#[tokio::test]
+async fn reconnect_replays_only_audio_without_a_final_result() {
+    let (mut recognizer, _events) = started(LiveLikeConnector::new([
+        Ok(LiveLikeSocket {
+            fail_after_bytes: Some(16_000 * 2 * 5),
+            queued: VecDeque::from([final_results("alpha beta", 0.0, 5.0)]),
+            ..Default::default()
+        }),
+        Ok(LiveLikeSocket {
+            // Fails if anything beyond the one unacknowledged second arrives.
+            fail_after_bytes: Some(16_000 * 2),
+            after_close: VecDeque::from([final_results("gamma", 0.0, 1.0)]),
+            closes_cleanly: true,
+            ..Default::default()
+        }),
+    ]))
+    .await;
+    recognizer.feed(&seconds(5)).unwrap();
+    recognizer.service().await.unwrap();
+    recognizer.feed(&seconds(1)).unwrap();
+    recognizer.service().await.unwrap();
+    let transcript = recognizer.finalize().await.unwrap();
+    assert_eq!(transcript.text, "alpha beta gamma");
+    let times: Vec<_> = transcript.words.iter().map(|w| (w.s, w.e)).collect();
+    assert_eq!(times, vec![(0, 2_500), (2_500, 5_000), (5_000, 6_000)]);
+}
+
+#[tokio::test]
+async fn audio_that_outlived_the_replay_ring_is_reported_as_a_lost_stream() {
+    let (mut recognizer, _events) = started(LiveLikeConnector::new([
+        Ok(LiveLikeSocket {
+            fail_after_bytes: Some(0),
+            ..Default::default()
+        }),
+        Ok(LiveLikeSocket {
+            after_close: VecDeque::from([final_results("only the end", 0.0, 10.0)]),
+            closes_cleanly: true,
+            ..Default::default()
+        }),
+    ]))
+    .await;
+    recognizer.feed(&seconds(12)).unwrap();
+    recognizer.service().await.unwrap();
+    assert!(matches!(
+        recognizer.finalize().await,
+        Err(Error::NetStream(_))
+    ));
+}
+
+#[tokio::test]
+async fn silence_longer_than_the_idle_limit_sends_keepalive_from_service() {
+    use whisperspree_lib::asr::deepgram::StreamTimings;
+    let connector = ScriptedConnector {
+        sockets: Arc::new(Mutex::new(VecDeque::from([Ok(ScriptedSocket::default())]))),
+        ..Default::default()
+    };
+    let mut recognizer = engine(connector).with_timings(StreamTimings {
+        keepalive_idle: std::time::Duration::from_millis(20),
+        ..Default::default()
+    });
+    let (tx, _rx) = mpsc::channel(8);
+    recognizer
+        .start(AsrConfig::local("unused"), tx)
+        .await
+        .unwrap();
+    SpeechRecognizer::service(&mut recognizer).await.unwrap();
+    assert!(recognizer.sent_text_for_test().is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    SpeechRecognizer::service(&mut recognizer).await.unwrap();
+    SpeechRecognizer::service(&mut recognizer).await.unwrap();
+    assert_eq!(
+        recognizer.sent_text_for_test(),
+        vec!["{\"type\":\"KeepAlive\"}"],
+        "one keepalive per idle interval"
+    );
+}
+
+#[tokio::test]
+async fn finalize_gives_up_on_a_provider_that_never_answers() {
+    use whisperspree_lib::asr::deepgram::StreamTimings;
+    let connector = LiveLikeConnector::new([Ok(LiveLikeSocket {
+        empty_polls_before_reply: usize::MAX,
+        ..Default::default()
+    })]);
+    let mut recognizer = DeepgramEngine::new(connector, "k", DeepgramOptions::default())
+        .with_timings(StreamTimings {
+            finalize_timeout: std::time::Duration::from_millis(50),
+            ..Default::default()
+        });
+    let (tx, _rx) = mpsc::channel(8);
+    recognizer
+        .start(AsrConfig::local("unused"), tx)
+        .await
+        .unwrap();
+    recognizer.feed(&seconds(1)).unwrap();
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(5), recognizer.finalize()).await;
+    assert!(matches!(result, Ok(Err(Error::NetStream(_)))));
+}
+
 /// The TLS client must have a crypto provider compiled in; without one rustls
 /// panics on the first `wss://` connect and cloud mode can never work.
 #[tokio::test]
