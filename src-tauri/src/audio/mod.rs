@@ -15,6 +15,7 @@ pub mod vad;
 pub use capture::{
     capture_queue, list_input_devices, open_input_stream, select_input_device_id, AudioInputDevice,
     CaptureConsumer, CaptureProcessor, CaptureProducer, CaptureStream, QueueCapacity,
+    CAPTURE_QUEUE_HEADROOM,
 };
 
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;

@@ -34,6 +34,12 @@ pub struct AudioInputDevice {
     pub default: bool,
 }
 
+/// Queue headroom of a dictation session. The stream is opened before the
+/// engine is set up and nothing polls until the model has loaded, so the queue
+/// must hold all of that audio. It stays below the session's 10 s decoder ring,
+/// which receives the whole backlog in one poll.
+pub const CAPTURE_QUEUE_HEADROOM: Duration = Duration::from_secs(8);
+
 /// Size of the callback queue. The queue holds native-rate mono frames, so a
 /// [`Duration`] is resolved against the device's sample rate once the device is
 /// known and buys the same headroom at 16 kHz and at 192 kHz.
@@ -274,6 +280,8 @@ pub struct CaptureProcessor {
     native_frames: Vec<f32>,
     resampled_frames: Vec<f32>,
     last_level_at: Option<std::time::Instant>,
+    /// Queue drops already reported to the log.
+    reported_dropped_frames: usize,
 }
 
 impl CaptureProcessor {
@@ -284,6 +292,7 @@ impl CaptureProcessor {
             native_frames: Vec::new(),
             resampled_frames: Vec::new(),
             last_level_at: None,
+            reported_dropped_frames: 0,
         }
     }
 
@@ -294,6 +303,7 @@ impl CaptureProcessor {
     ) -> Option<AudioLevel> {
         self.native_frames.clear();
         self.consumer.drain_into(&mut self.native_frames);
+        self.report_dropped_frames();
         if self.native_frames.is_empty() {
             return None;
         }
@@ -311,6 +321,19 @@ impl CaptureProcessor {
             Some(calculate_level(&self.resampled_frames))
         } else {
             None
+        }
+    }
+
+    /// Audio lost to a full queue is otherwise invisible: the transcript just
+    /// starts late or has a gap.
+    fn report_dropped_frames(&mut self) {
+        let dropped = self.consumer.dropped_frames();
+        if dropped > self.reported_dropped_frames {
+            tracing::warn!(
+                dropped_frames = dropped - self.reported_dropped_frames,
+                "capture queue overflowed; audio was lost"
+            );
+            self.reported_dropped_frames = dropped;
         }
     }
 }
@@ -711,6 +734,47 @@ mod tests {
         assert_eq!(QueueCapacity::from(Duration::ZERO).frames(48_000), 1);
         // A frame count is taken as given, whatever the device rate.
         assert_eq!(QueueCapacity::from(16_000).frames(48_000), 16_000);
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fr_1_1_audio_lost_to_a_full_queue_is_logged_once_per_loss() {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let (mut producer, consumer) = capture_queue(4);
+        let mut processor = CaptureProcessor::new(consumer, 16_000);
+        let mut ring = AudioRingBuffer::new(16);
+        let now = std::time::Instant::now();
+
+        tracing::subscriber::with_default(subscriber, || {
+            producer.push_interleaved(&[0.5_f32; 10], 1);
+            processor.poll(now, &mut ring);
+            // Nothing more was lost, so there is nothing more to report.
+            producer.push_interleaved(&[0.5_f32; 4], 1);
+            processor.poll(now, &mut ring);
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("capture queue overflowed").count(), 1, "{log}");
+        assert!(log.contains("dropped_frames=6"), "{log}");
     }
 
     #[test]

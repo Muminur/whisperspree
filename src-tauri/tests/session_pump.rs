@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -10,8 +11,9 @@ use whisperspree_lib::{
     audio::vad::{
         VadDecision, VadSegmenter, ENDPOINT_SILENCE_FRAMES, ENDPOINT_SILENCE_MS, VAD_FRAME_SAMPLES,
     },
+    audio::{capture_queue, CaptureProcessor, QueueCapacity, CAPTURE_QUEUE_HEADROOM},
     error::Error,
-    pipeline::session_pump::{FrameGate, SessionPump},
+    pipeline::session_pump::{CapturePoller, FrameGate, SessionPump},
 };
 
 #[derive(Clone)]
@@ -359,4 +361,29 @@ async fn fr_1_1_audio_held_by_an_aborted_utterance_never_leaks_into_the_next() {
     pump.push_samples(&next).unwrap();
 
     assert_eq!(fed.lock().unwrap().concat(), next);
+}
+
+/// The production runtime opens the microphone before the model is loaded, so
+/// nothing polls the queue until engine setup is over.
+#[test]
+fn fr_1_1_audio_captured_during_a_slow_engine_start_reaches_the_first_poll() {
+    // Five seconds of 48 kHz callbacks arrive before anything polls.
+    let capacity = QueueCapacity::from(CAPTURE_QUEUE_HEADROOM).frames(48_000);
+    let (mut producer, consumer) = capture_queue(capacity);
+    for _ in 0..500 {
+        producer.push_interleaved(&[0.25_f32; 480], 1);
+    }
+
+    let mut poller = CapturePoller::new(CaptureProcessor::new(consumer, 48_000), 160_000);
+    let samples = poller.poll(Instant::now()).expect("captured backlog");
+
+    // 5 s at 16 kHz, short only by the resampler's filter delay and last chunk.
+    assert!(
+        (79_700..=80_000).contains(&samples.len()),
+        "{} samples",
+        samples.len()
+    );
+    // The runtime is macOS-only, so its wiring is checked in the source.
+    let runtime = include_str!("../src/pipeline/session.rs");
+    assert!(runtime.contains("CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM)"));
 }
