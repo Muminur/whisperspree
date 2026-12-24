@@ -195,11 +195,59 @@ describe("HUD (FR-5.2)", () => {
 // FR-5.2 click-through: the HUD window ignores cursor events except while the
 // pointer is over its interactive quick menu. Tauri's built-in window API is
 // used directly so the pinned §9.1 command surface stays untouched.
-const setIgnoreCursorEvents = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const { setIgnoreCursorEvents, show, hide } = vi.hoisted(() => ({
+  setIgnoreCursorEvents: vi.fn().mockResolvedValue(undefined),
+  show: vi.fn().mockResolvedValue(undefined),
+  hide: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ setIgnoreCursorEvents }),
+  getCurrentWindow: () => ({ setIgnoreCursorEvents, show, hide }),
   __mockSetIgnoreCursorEvents: setIgnoreCursorEvents,
 }));
+
+/** A native window call the ACL refuses; `checks` asserts it was handled. */
+const refusedCall = (checks: Array<() => void>) => () => {
+  const rejection = Promise.reject(new Error("window call not allowed"));
+  const handler = vi.spyOn(rejection, "catch");
+  checks.push(() => expect(handler).toHaveBeenCalled());
+  return rejection;
+};
+
+// The HUD window is created hidden and click-through is set natively: both are
+// only reachable through these calls, each of which the ACL may reject.
+describe("HUD native window calls (FR-5.2)", () => {
+  it("fr_5_2_shows_the_native_window_for_a_session_and_hides_it_after_idle", () => {
+    vi.useFakeTimers();
+    const { rerender } = render(<HudWindow view={{ kind: "listening", level: 0, partial: "" }} />);
+    expect(show).toHaveBeenCalled();
+
+    hide.mockClear();
+    rerender(<HudWindow view={{ kind: "idle" }} />);
+    expect(hide).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(hide).toHaveBeenCalled();
+  });
+
+  it("fr_5_2_handles_a_rejected_click_through_call", async () => {
+    const checks: Array<() => void> = [];
+    setIgnoreCursorEvents.mockImplementationOnce(refusedCall(checks));
+    render(<Hud view={{ kind: "idle" }} />);
+    await act(async () => {});
+    expect(checks).toHaveLength(1);
+    checks.forEach((check) => check());
+  });
+
+  it("fr_5_2_handles_rejected_show_and_hide_calls", async () => {
+    const checks: Array<() => void> = [];
+    show.mockImplementationOnce(refusedCall(checks));
+    hide.mockImplementationOnce(refusedCall(checks));
+    const { rerender } = render(<HudWindow view={{ kind: "idle" }} />);
+    rerender(<HudWindow view={{ kind: "listening", level: 0, partial: "" }} />);
+    await act(async () => {});
+    expect(checks).toHaveLength(2);
+    checks.forEach((check) => check());
+  });
+});
 
 describe("HUD click-through (FR-5.2)", () => {
   it("fr_5_2_ignores_cursor_events_by_default_and_releases_them_over_the_quick_menu", async () => {

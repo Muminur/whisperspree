@@ -30,7 +30,8 @@ const NOTICE_HIDE_MS = 4_000;
 // metadata, so the FR-5.2 cursor toggle degrades to a no-op.
 function syncHudClickThrough(ignore: boolean) {
   try {
-    void getCurrentWindow().setIgnoreCursorEvents(ignore);
+    // The ACL can reject the call; that must not become an unhandled rejection.
+    void getCurrentWindow().setIgnoreCursorEvents(ignore).catch(() => undefined);
   } catch {
     // No Tauri runtime (tests / plain browser).
   }
