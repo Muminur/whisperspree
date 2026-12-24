@@ -4,7 +4,7 @@ use crate::{
     network::guard::NetworkGuard,
 };
 use async_trait::async_trait;
-use reqwest::StatusCode;
+use reqwest::{header::HeaderValue, StatusCode};
 use std::time::{Duration, Instant};
 
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -19,8 +19,23 @@ trait Transport: Send + Sync {
 }
 
 struct HttpsTransport {
-    api_key: String,
+    api_key: HeaderValue,
     network: NetworkGuard,
+}
+
+/// The key as a sensitive header value. A key that cannot be sent is reported
+/// as a key problem here, not later as a request that timed out.
+fn api_key_header(api_key: &str) -> Result<HeaderValue, Error> {
+    let api_key = api_key.trim();
+    match HeaderValue::from_str(api_key) {
+        Ok(mut header) if !api_key.is_empty() => {
+            header.set_sensitive(true);
+            Ok(header)
+        }
+        _ => Err(Error::LlmAuth(
+            "Anthropic API key is empty or malformed".into(),
+        )),
+    }
 }
 
 #[async_trait]
@@ -30,7 +45,7 @@ impl Transport for HttpsTransport {
             .network
             .request_method(MESSAGES_URL, reqwest::Method::POST)
             .map_err(|e| Error::LlmTimeout(e.to_string()))?
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", self.api_key.clone())
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .body(body)
@@ -59,7 +74,7 @@ impl AnthropicProcessor {
     pub fn new(api_key: impl Into<String>, timeout: Duration) -> Result<Self, Error> {
         Ok(Self {
             transport: Box::new(HttpsTransport {
-                api_key: api_key.into(),
+                api_key: api_key_header(&api_key.into())?,
                 network: NetworkGuard::for_api().map_err(|e| Error::LlmTimeout(e.to_string()))?,
             }),
             timeout,
@@ -114,8 +129,12 @@ impl AnthropicProcessor {
             retried = true;
             tokio::time::sleep(deadline.retry_backoff()?).await;
         };
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Error::LlmAuth("Anthropic API key was rejected".into()));
+        // 401: unknown or revoked key. 403: a key that may not make this call.
+        // Neither is fixed by waiting, so both send the user to the key.
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(Error::LlmAuth(format!(
+                "Anthropic API key was rejected (HTTP {status})"
+            )));
         }
         if !status.is_success() {
             return Err(Error::LlmTimeout(format!(
@@ -304,6 +323,33 @@ mod tests {
             "cut-off text must never be injected"
         );
         assert_eq!(budgets(&sent), [1024, 2048]);
+    }
+
+    #[tokio::test]
+    async fn section_14_a_forbidden_key_is_reported_as_a_key_problem() {
+        let refusal = serde_json::json!({"type":"error","error":{"type":"permission_error"}});
+        let (processor, sent) = scripted(vec![(StatusCode::FORBIDDEN, refusal)]);
+        let result = processor.process(request("send the report")).await;
+        assert_eq!(
+            result.map(|done| done.text).map_err(|error| error.code()),
+            Err("LLM-AUTH")
+        );
+        assert_eq!(budgets(&sent).len(), 1, "a refused key must not be retried");
+    }
+
+    #[test]
+    fn section_14_a_key_that_cannot_be_sent_is_a_key_problem_not_a_timeout() {
+        for key in ["sk-ant-a\nb", "sk-ant-a\u{7f}", "", " \r\n"] {
+            let error = AnthropicProcessor::new(key, Duration::from_secs(1)).err();
+            assert_eq!(error.map(|e| e.code()), Some("LLM-AUTH"), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn p_3_the_key_header_is_trimmed_and_marked_sensitive() {
+        let header = api_key_header(" sk-ant-test\r\n").unwrap();
+        assert_eq!(header, "sk-ant-test");
+        assert!(header.is_sensitive());
     }
 
     #[test]
