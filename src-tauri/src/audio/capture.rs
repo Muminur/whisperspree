@@ -73,6 +73,58 @@ impl From<Duration> for QueueCapacity {
     }
 }
 
+/// Channels at least 30 dB below the loudest one carry no microphone signal.
+const DEAD_CHANNEL_ENERGY_RATIO: f32 = 1.0e-3;
+/// A sum of all channels holding less than this share of their energy means
+/// they cancel each other: one of them is wired with inverted polarity.
+const CANCELLED_MIX_ENERGY_RATIO: f32 = 1.0e-2;
+/// Devices with more channels than the mask holds are averaged as a whole.
+const MAX_MASKED_CHANNELS: usize = u64::BITS as usize;
+
+/// Picks the channels of one callback buffer to average into mono, as a bit
+/// mask (`None`: all of them). A plain average would divide a microphone on one
+/// input of an N-input device by N, and cancel an inverted pair to silence.
+/// Allocation-free.
+fn downmix_mask<T>(input: &[T], channels: usize) -> Option<u64>
+where
+    T: Sample,
+    f32: cpal::FromSample<T>,
+{
+    if !(2..=MAX_MASKED_CHANNELS).contains(&channels) {
+        return None;
+    }
+
+    let mut energy = [0.0_f32; MAX_MASKED_CHANNELS];
+    let mut sum_energy = 0.0;
+    for frame in input.chunks_exact(channels) {
+        let mut sum = 0.0;
+        for (total, sample) in energy.iter_mut().zip(frame) {
+            let value = sample.to_sample::<f32>();
+            *total += value * value;
+            sum += value;
+        }
+        sum_energy += sum * sum;
+    }
+
+    let energy = &energy[..channels];
+    let (mut loudest, mut peak) = (0, 0.0);
+    for (index, &channel) in energy.iter().enumerate() {
+        if channel > peak {
+            (loudest, peak) = (index, channel);
+        }
+    }
+    if sum_energy < energy.iter().sum::<f32>() * CANCELLED_MIX_ENERGY_RATIO {
+        return Some(1 << loudest);
+    }
+    let live = energy
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, &channel)| {
+            mask | u64::from(channel >= peak * DEAD_CHANNEL_ENERGY_RATIO) << index
+        });
+    Some(live)
+}
+
 /// Single-producer/single-consumer queue used between CPAL's real-time thread
 /// and the session task. The producer drops new frames rather than blocking
 /// when the consumer falls behind.
@@ -119,12 +171,16 @@ impl CaptureQueue {
         f32: cpal::FromSample<T>,
     {
         let channels = usize::from(channels.max(1));
+        let mask = downmix_mask(input, channels);
+        let mixed = mask.map_or(channels, |mask| mask.count_ones() as usize);
         for frame in input.chunks_exact(channels) {
             let mut sum = 0.0;
-            for sample in frame {
-                sum += sample.to_sample::<f32>();
+            for (index, sample) in frame.iter().enumerate() {
+                if mask.map_or(true, |mask| mask & (1 << index) != 0) {
+                    sum += sample.to_sample::<f32>();
+                }
             }
-            self.push_mono(sum / channels as f32);
+            self.push_mono(sum / mixed as f32);
         }
     }
 
@@ -604,6 +660,34 @@ mod tests {
         consumer.drain_into(&mut frames);
         assert_eq!(frames.len(), 48_000);
         assert_eq!(consumer.dropped_frames(), 0);
+    }
+
+    fn downmix(input: &[f32], channels: u16) -> Vec<f32> {
+        let (mut producer, mut consumer) = capture_queue(64);
+        producer.push_interleaved(input, channels);
+        let mut frames = Vec::new();
+        consumer.drain_into(&mut frames);
+        frames
+    }
+
+    #[test]
+    fn fr_1_1_downmix_does_not_attenuate_a_mic_on_one_input_of_many() {
+        // An 8-input interface with the microphone on input 1.
+        let digital_silence = [0.8_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(downmix(&digital_silence, 8), vec![0.8]);
+
+        // Unused analog inputs carry a little noise rather than exact zeros.
+        let noisy_inputs = [
+            0.5_f32, 0.001, -0.001, 0.001, //
+            -0.5, -0.001, 0.001, -0.001,
+        ];
+        assert_eq!(downmix(&noisy_inputs, 4), vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn fr_1_1_downmix_does_not_cancel_a_polarity_inverted_pair() {
+        let inverted = [0.5_f32, -0.5, -0.25, 0.25];
+        assert_eq!(downmix(&inverted, 2), vec![0.5, -0.25]);
     }
 
     #[test]
