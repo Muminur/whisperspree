@@ -195,6 +195,7 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
   const noticeSessionId = useRef<string>();
   const errorTimer = useRef<number>();
   const noticeTimer = useRef<number>();
+  const quickMenuTimer = useRef<number>();
 
   // Record a live value and, while listening, reflect it in the view.
   const updateLive = useCallback((patch: Partial<LiveValues>) => {
@@ -292,7 +293,9 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       dismissError();
       setView({ kind: "injecting" });
       setQuickMenuAvailable(true);
-      window.setTimeout(() => setQuickMenuAvailable(false), NOTICE_HIDE_MS);
+      // Each injection gets the full window, not the rest of the previous one.
+      window.clearTimeout(quickMenuTimer.current);
+      quickMenuTimer.current = window.setTimeout(() => setQuickMenuAvailable(false), NOTICE_HIDE_MS);
     });
     subscribe<AppErrorPayload>("app:error", ({ code }) => {
       dismissError();
@@ -308,6 +311,13 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
     return () => {
       active = false;
       unlisten.forEach((dispose) => dispose());
+      // Nothing this subscription scheduled may outlive it, nor may the state
+      // those timers would have cleared.
+      dismissError();
+      noticeActive.current = false;
+      window.clearTimeout(noticeTimer.current);
+      window.clearTimeout(quickMenuTimer.current);
+      setQuickMenuAvailable(false);
     };
   // Listener identity is deliberately a dependency: test adapters may change.
   }, [eventListener, updateLive]);

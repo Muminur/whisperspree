@@ -386,6 +386,58 @@ describe("HUD live session values (FR-5.2)", () => {
   });
 });
 
+describe("HUD timers (FR-5.2)", () => {
+  it("fr_5_2_a_second_injection_gets_its_own_full_quick_menu_window", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    const inject = async (sessionId: string) => {
+      await act(async () => { emit("inject:done", { sessionId, method: "paste" }); });
+      await act(async () => { emit("session:state", { state: "idle", sessionId }); });
+    };
+    await inject("s1");
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    await inject("s2");
+    await act(async () => { vi.advanceTimersByTime(1500); });
+    fireEvent.mouseEnter(screen.getByTestId("hud-pill"));
+    expect(screen.getByRole("menuitem", { name: "Copy raw" })).toBeInTheDocument();
+
+    await act(async () => { vi.advanceTimersByTime(2500); });
+    expect(screen.queryByRole("menuitem", { name: "Copy raw", hidden: true })).toBeNull();
+  });
+
+  it("fr_5_2_unmounting_cancels_every_pending_hud_timer", async () => {
+    vi.useFakeTimers();
+    const { emit, unmount } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "cancelled", sessionId: "s1", notice: "Didn't catch anything" });
+    });
+    await act(async () => { emit("inject:done", { sessionId: "s1", method: "paste" }); });
+    await act(async () => {
+      emit("app:error", { code: "DB-IO", message: "write failed", recoverable: true });
+    });
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("fr_1_1_resubscribing_drops_the_pending_error_instead_of_pinning_it", async () => {
+    const listeners = new Map<string, (payload: unknown) => void>();
+    const transport = () =>
+      (async <T,>(name: string, handler: (event: { payload: T }) => void) => {
+        listeners.set(name, (payload) => handler({ payload: payload as T }));
+        return () => undefined;
+      }) as never;
+    const { rerender } = render(<HudEventWindow eventListener={transport()} />);
+    await act(async () => {
+      listeners.get("app:error")?.({ code: "DB-IO", message: "write failed", recoverable: true });
+    });
+    rerender(<HudEventWindow eventListener={transport()} />);
+    await act(async () => {
+      listeners.get("session:state")?.({ state: "idle", sessionId: "s1" });
+    });
+    expect(screen.queryByRole("alert", { hidden: true })).toBeNull();
+  });
+});
+
 // FR-5.2 click-through: the HUD window ignores cursor events except while the
 // pointer is over its interactive quick menu. Tauri's built-in window API is
 // used directly so the pinned §9.1 command surface stays untouched.
