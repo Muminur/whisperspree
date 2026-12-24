@@ -86,14 +86,17 @@ impl AnthropicProcessor {
 impl TextProcessor for AnthropicProcessor {
     async fn process(&self, req: ProcessRequest) -> Result<ProcessedText, Error> {
         let prompt = prompts::assemble(&req);
-        let budget = max_tokens(req.raw_text.len());
+        let cap = max_output_tokens(req.model_tier);
+        let budget = max_tokens(req.raw_text.len()).min(cap);
         let deadline = RetryDeadline::new(self.timeout);
         let (mut text, mut truncated) = self
             .call(&prompt, req.model_tier, budget, &deadline)
             .await?;
-        if truncated {
+        // A budget that is already at the model's cap cannot be raised.
+        if truncated && budget < cap {
+            let doubled = budget.saturating_mul(2).min(cap);
             (text, truncated) = self
-                .call(&prompt, req.model_tier, budget.saturating_mul(2), &deadline)
+                .call(&prompt, req.model_tier, doubled, &deadline)
                 .await?;
         }
         if truncated {
@@ -186,9 +189,22 @@ impl RetryDeadline {
     }
 }
 
-pub fn max_tokens(chars: usize) -> u32 {
-    1024_u32.max(((chars / 3) as u32).saturating_mul(2))
+/// Output budget asked for a transcript of `bytes` UTF-8 bytes. Bytes rather
+/// than characters: a character of a non-Latin script costs far more tokens
+/// than an ASCII one, and the budget is only a ceiling.
+pub fn max_tokens(bytes: usize) -> u32 {
+    let estimate = u32::try_from(bytes / 3).unwrap_or(u32::MAX);
+    1024_u32.max(estimate.saturating_mul(2))
 }
+
+/// The largest `max_tokens` the tier's model accepts; more is an HTTP 400.
+fn max_output_tokens(tier: ModelTier) -> u32 {
+    match tier {
+        ModelTier::Fast => 64_000,
+        ModelTier::Quality => 128_000,
+    }
+}
+
 fn request_body(
     prompt: &prompts::AssembledPrompt,
     tier: ModelTier,
@@ -323,6 +339,39 @@ mod tests {
             "cut-off text must never be injected"
         );
         assert_eq!(budgets(&sent), [1024, 2048]);
+    }
+
+    #[tokio::test]
+    async fn section_10_1_the_retry_budget_stops_at_the_model_cap() {
+        let (processor, sent) =
+            scripted(vec![reply("max_tokens", "cut"), reply("end_turn", "Done.")]);
+        // 60 kB asks for 40,000 tokens; doubling that is more than the model has.
+        let result = processor.process(request(&"word ".repeat(12_000))).await;
+        assert_eq!(result.unwrap().text, "Done.");
+        assert_eq!(budgets(&sent), [40_000, 64_000]);
+    }
+
+    #[tokio::test]
+    async fn section_10_1_a_truncated_reply_at_the_model_cap_is_not_retried() {
+        // 240 kB asks for more than either model can return.
+        let long = "word ".repeat(48_000);
+        for (tier, cap) in [(ModelTier::Fast, 64_000), (ModelTier::Quality, 128_000)] {
+            let (processor, sent) =
+                scripted(vec![reply("max_tokens", "cut"), reply("max_tokens", "cut")]);
+            let mut req = request(&long);
+            req.model_tier = tier;
+            let result = processor.process(req).await;
+            assert_eq!(
+                result.map(|done| done.text).map_err(|error| error.code()),
+                Err("LLM-VERIFY")
+            );
+            assert_eq!(budgets(&sent), [cap]);
+        }
+    }
+
+    #[test]
+    fn section_10_1_an_absurd_input_length_does_not_wrap_the_budget() {
+        assert_eq!(max_tokens(usize::MAX), u32::MAX);
     }
 
     #[tokio::test]
