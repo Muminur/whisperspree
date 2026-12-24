@@ -3,6 +3,7 @@
 //! Keeping the client constructor here makes it auditable that application
 //! network traffic enters only through an explicit feature-owned request.
 
+use reqwest::redirect;
 use std::time::Duration;
 
 /// Limits applied to every request made through one client.
@@ -11,20 +12,34 @@ struct Policy {
     connect_timeout: Duration,
     /// Longest silence while waiting for the response or for its next chunk.
     read_timeout: Option<Duration>,
+    /// Whether redirects are followed; each followed hop must pass [`is_safe`].
+    follow_redirects: bool,
 }
 
-/// Model downloads: no overall deadline, but a stalled socket must fail.
+/// Model downloads: no overall deadline, but a stalled socket must fail. The
+/// model host redirects to its CDN.
 const DOWNLOAD: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: Some(Duration::from_secs(30)),
+    follow_redirects: true,
 };
 
 /// API calls under the caller's own deadline. A non-streaming completion stays
 /// silent until it is finished, so a read timeout would cut long ones short.
+/// The key header and the body must reach the named endpoint only.
 const API: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: None,
+    follow_redirects: false,
 };
+
+/// The outbound invariant, for the first URL and every redirect hop alike.
+fn is_safe(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 
 #[derive(Debug, Clone)]
 pub struct NetworkGuard {
@@ -54,7 +69,20 @@ impl NetworkGuard {
     // `NetworkGuard::request`, so the crate-wide lint remains enforced elsewhere.
     #[allow(clippy::disallowed_methods)]
     fn with_policy(policy: Policy) -> Result<Self, NetworkGuardError> {
-        let mut builder = reqwest::Client::builder().connect_timeout(policy.connect_timeout);
+        let redirects = if policy.follow_redirects {
+            redirect::Policy::custom(|attempt| {
+                if is_safe(attempt.url()) {
+                    redirect::Policy::default().redirect(attempt)
+                } else {
+                    attempt.error(NetworkGuardError::UnsafeUrl)
+                }
+            })
+        } else {
+            redirect::Policy::none()
+        };
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(policy.connect_timeout)
+            .redirect(redirects);
         if let Some(read_timeout) = policy.read_timeout {
             builder = builder.read_timeout(read_timeout);
         }
@@ -73,11 +101,7 @@ impl NetworkGuard {
         method: reqwest::Method,
     ) -> Result<reqwest::RequestBuilder, NetworkGuardError> {
         let url = reqwest::Url::parse(url).map_err(|_| NetworkGuardError::UnsafeUrl)?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
+        if !is_safe(&url) {
             return Err(NetworkGuardError::UnsafeUrl);
         }
         Ok(self.client.request(method, url))
@@ -91,6 +115,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::oneshot,
     };
 
     const SHORT: Duration = Duration::from_millis(300);
@@ -101,6 +126,7 @@ mod tests {
         NetworkGuard::with_policy(Policy {
             connect_timeout,
             read_timeout,
+            follow_redirects: true,
         })
         .unwrap()
     }
@@ -182,6 +208,83 @@ mod tests {
         let address = server(chunks, Duration::from_millis(250)).await;
         let guard = guard(HUNG, Some(Duration::from_secs(1)));
         assert_eq!(download(&guard, address).await.unwrap(), b"abcde");
+    }
+
+    /// Answers one connection with `response`, keeping the socket open, and
+    /// reports the first bytes the client sent.
+    async fn answer_once(response: String) -> (SocketAddr, oneshot::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (report, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 4096];
+            let length = socket.read(&mut request).await.unwrap();
+            request.truncate(length);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = report.send(request);
+            std::future::pending::<()>().await;
+        });
+        (address, received)
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+
+    fn redirect_to(location: &str) -> String {
+        format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_download_refuses_a_redirect_that_is_not_credential_free_https() {
+        for prefix in ["http://", "https://user:pass@"] {
+            let (target, reached) = answer_once(OK.into()).await;
+            let (source, _) = answer_once(redirect_to(&format!("{prefix}{target}/x"))).await;
+            let outcome = NetworkGuard::new()
+                .unwrap()
+                .client
+                .get(format!("http://{source}/"))
+                .send()
+                .await;
+            let error = outcome.expect_err(prefix);
+            assert!(error.is_redirect(), "{error:?}");
+            let hop = tokio::time::timeout(SHORT, reached).await;
+            assert!(hop.is_err(), "{prefix} hop was made");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_still_follows_an_https_redirect_to_its_cdn() {
+        // The stand-in target speaks no TLS, so only the attempt is observable.
+        let (target, reached) = answer_once(OK.into()).await;
+        let (source, _) = answer_once(redirect_to(&format!("https://{target}/x"))).await;
+        let _ = NetworkGuard::new()
+            .unwrap()
+            .client
+            .get(format!("http://{source}/"))
+            .send()
+            .await;
+        let hello = tokio::time::timeout(HUNG, reached).await;
+        let hello = hello.expect("hop was not made").unwrap();
+        assert_eq!(hello.first(), Some(&0x16), "expected a TLS handshake");
+    }
+
+    #[tokio::test]
+    async fn an_api_call_never_follows_a_redirect_with_its_key_and_body() {
+        let (target, reached) = answer_once(OK.into()).await;
+        let (source, _) = answer_once(redirect_to(&format!("https://{target}/x"))).await;
+        let response = NetworkGuard::for_api()
+            .unwrap()
+            .client
+            .post(format!("http://{source}/"))
+            .header("x-api-key", "not-a-real-key")
+            .body("dictation")
+            .send()
+            .await;
+        let hop = tokio::time::timeout(SHORT, reached).await;
+        assert!(hop.is_err(), "the redirect was followed");
+        assert_eq!(response.unwrap().status(), 307);
     }
 
     #[test]
