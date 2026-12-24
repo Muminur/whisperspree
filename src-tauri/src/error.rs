@@ -12,7 +12,7 @@
 //!   logs, or error payloads; a redaction pass strips them from tracing output.
 //! - OPEN_QUESTIONS Q6 — the pinned `recoverable` mapping (§14 has no such column).
 
-use std::sync::{PoisonError, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 // ---------------------------------------------------------------------------
 // §14 — error taxonomy
@@ -245,38 +245,38 @@ const MIN_REGISTERED_SECRET_LEN: usize = 16;
 /// The marker every redacted secret collapses to (pinned by the `redaction_*` tests).
 const REDACTED: &str = "[REDACTED]";
 
+/// Compile a constant pattern once.
+fn compiled(cell: &'static OnceLock<regex::Regex>, pattern: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(pattern).expect("static regex is valid"))
+}
+
 /// `sk-ant-<value>` — the Anthropic key shape (P-3, matches `sk-ant-|` in §12).
 fn sk_ant_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"sk-ant-\S*").expect("static regex is valid"))
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    compiled(&RE, r"sk-ant-\S*")
 }
 
 /// `Token <value>` — the Deepgram/Bearer header shape (P-3, matches `Token ` in §12).
 fn token_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"Token[ \t]+\S+").expect("static regex is valid"))
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    compiled(&RE, r"Token[ \t]+\S+")
 }
 
 /// `<name>:<value>` / `<name>=<value>` for credential names, tolerating JSON
 /// and `Debug` quoting. Group 1 is everything up to the value.
 fn assigned_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)(\b(?:authorization|bearer|(?:(?:access|refresh|auth|id|session|api|deepgram)[_-]?)?token)\\?["']?[ \t]*[:=][ \t]*(?:Some\()?\\?["']?(?:(?:token|bearer|basic)[ \t]+)?)[^\s"'&,;\\]+"#,
-        )
-        .expect("static regex is valid")
-    })
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    compiled(
+        &RE,
+        r#"(?i)(\b(?:authorization|bearer|(?:(?:access|refresh|auth|id|session|api|deepgram)[_-]?)?token)\\?["']?[ \t]*[:=][ \t]*(?:Some\()?\\?["']?(?:(?:token|bearer|basic)[ \t]+)?)[^\s"'&,;\\]+"#,
+    )
 }
 
 /// `token <word>` / `bearer <word>` in any casing: group 1 the scheme words,
 /// group 2 the word, which [`looks_like_credential`] then judges.
 fn scheme_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b((?:(?:token|bearer)[ \t]+)+)(\S+)")
-            .expect("static regex is valid")
-    })
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    compiled(&RE, r"(?i)\b((?:(?:token|bearer)[ \t]+)+)(\S+)")
 }
 
 /// Long enough, with a digit: tells a credential apart from the next word of
