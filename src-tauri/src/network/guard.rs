@@ -111,7 +111,7 @@ impl NetworkGuard {
 #[cfg(test)]
 mod tests {
     use super::{NetworkGuard, Policy};
-    use std::{net::SocketAddr, time::Duration};
+    use std::{fs, net::SocketAddr, path::Path, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -285,6 +285,40 @@ mod tests {
         let hop = tokio::time::timeout(SHORT, reached).await;
         assert!(hop.is_err(), "the redirect was followed");
         assert_eq!(response.unwrap().status(), 307);
+    }
+
+    /// The `#[allow]` on the constructor only means something while clippy is
+    /// told to forbid the other ways of building a client.
+    #[test]
+    fn clippy_is_configured_to_forbid_clients_built_outside_the_guard() {
+        let config = include_str!("../../clippy.toml");
+        for method in [
+            "reqwest::get",
+            "reqwest::Client::new",
+            "reqwest::Client::builder",
+            "reqwest::ClientBuilder::new",
+            "reqwest::ClientBuilder::build",
+        ] {
+            assert!(config.contains(&format!("\"{method}\"")), "{method}");
+        }
+    }
+
+    /// Clippy cannot name a `Default` impl, so that route is checked here.
+    #[test]
+    fn no_source_file_builds_a_reqwest_client_through_default() {
+        let mut pending = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                for entry in fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+            } else if !path.ends_with("network/guard.rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                let builds = source.contains("Client::default(")
+                    || source.contains("ClientBuilder::default(");
+                assert!(!(source.contains("reqwest") && builds), "{path:?}");
+            }
+        }
     }
 
     #[test]
