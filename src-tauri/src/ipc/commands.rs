@@ -639,21 +639,27 @@ impl IpcState {
                     "IPC model download reservation lock failed".to_string(),
                 ))
             })?;
-            if let Some(reservation) = reservations.get_mut(id) {
-                reservation.cancelling = true;
-                Some(reservation.generation)
-            } else {
-                let generation = self
-                    .next_download_generation
-                    .fetch_add(1, Ordering::Relaxed);
-                reservations.insert(
-                    id.to_string(),
-                    DownloadReservation {
-                        generation,
-                        cancelling: true,
-                    },
-                );
-                Some(generation)
+            match reservations.get_mut(id) {
+                // Another cancel owns this generation's cleanup. Repeating it
+                // here could unlink the `.part` of a download restarted since.
+                Some(reservation) if reservation.cancelling => return Ok(()),
+                Some(reservation) => {
+                    reservation.cancelling = true;
+                    reservation.generation
+                }
+                None => {
+                    let generation = self
+                        .next_download_generation
+                        .fetch_add(1, Ordering::Relaxed);
+                    reservations.insert(
+                        id.to_string(),
+                        DownloadReservation {
+                            generation,
+                            cancelling: true,
+                        },
+                    );
+                    generation
+                }
             }
         };
         let handle = self
@@ -671,9 +677,7 @@ impl IpcState {
             .model_service
             .remove_partial(id)
             .map_err(map_model_error);
-        if let (Some(generation), Ok(mut reservations)) =
-            (generation, self.download_reservations.lock())
-        {
+        if let Ok(mut reservations) = self.download_reservations.lock() {
             if reservations.get(id).is_some_and(|reservation| {
                 reservation.generation == generation && reservation.cancelling
             }) {
@@ -1816,5 +1820,42 @@ mod tests {
         );
         assert_eq!(events.first().map(|event| event.received), Some(1));
         assert_eq!(events.last().map(|event| event.received), Some(100_000));
+    }
+
+    #[test]
+    fn ec_1_3_overlapping_cancel_does_not_release_or_clean_the_first_cancels_model() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *models.cleanup_started.lock().unwrap() = Some(Arc::clone(&started));
+        *models.cleanup_release.lock().unwrap() = Some(Arc::clone(&release));
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("first download must start"));
+        let cancel_state = state.clone();
+        let first =
+            tauri::async_runtime::spawn(async move { cancel_state.cancel_download("tiny").await });
+        started.wait();
+        *models.cleanup_started.lock().unwrap() = None;
+        *models.cleanup_release.lock().unwrap() = None;
+
+        let second = tauri::async_runtime::block_on(state.cancel_download("tiny"));
+        let restart = state.start_download("tiny".into(), |_| {});
+        let cleanups = models.partial_cleanups.lock().unwrap().len();
+        release.wait();
+        tauri::async_runtime::block_on(first)
+            .expect("cancel task must join")
+            .unwrap_or_else(|_| panic!("first cancel must complete"));
+
+        assert!(second.is_ok(), "a repeated cancel is a no-op");
+        assert_eq!(cleanups, 1, "only the owning cancel may unlink the .part");
+        assert!(
+            restart.is_err(),
+            "the model stays reserved until the owning cancel is done"
+        );
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("restart is allowed after the owning cancel"));
     }
 }
