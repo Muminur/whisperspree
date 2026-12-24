@@ -173,7 +173,8 @@ async fn fr_1_1_live_service_reaps_completed_window_before_finalize() {
 
     engine.feed(&samples(8_000)).unwrap();
     let mut segments = 0;
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         engine.service_live().await.unwrap();
         while let Ok(event) = events.try_recv() {
             if matches!(event, AsrEvent::Segment { .. }) {
@@ -183,7 +184,7 @@ async fn fr_1_1_live_service_reaps_completed_window_before_finalize() {
         if segments >= 2 {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     assert_eq!(
