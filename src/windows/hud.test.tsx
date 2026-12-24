@@ -4,10 +4,21 @@
 // already contract-tested in T0.5, while this suite proves its payloads have a
 // useful, accessible visual representation in the HUD.
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { Hud, HudEventWindow, HudWindow, middleEllipsize } from "./hud";
+
+const getSettings = vi.hoisted(() => vi.fn());
+vi.mock("../lib/ipc", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/ipc")>()),
+  getSettings,
+}));
+
+// Without a Tauri runtime the settings call rejects; tests override as needed.
+beforeEach(() => {
+  getSettings.mockReset().mockRejectedValue(new Error("no Tauri runtime"));
+});
 
 afterEach(() => {
   cleanup();
@@ -292,6 +303,80 @@ describe("HUD error lifecycle (FR-1.1 / §9.2)", () => {
     });
     act(() => vi.advanceTimersByTime(4000));
     expect(screen.getByRole("status", { name: "Injecting", hidden: true })).toBeInTheDocument();
+  });
+});
+
+// The §9.2 subscriptions are made once, so whatever they read (settings,
+// engine, language, partial) must be current at event time, not at mount.
+describe("HUD live session values (FR-5.2)", () => {
+  const translatingTo = (targetLanguage: string) => ({
+    translation: { enabled: true, targetLanguage },
+  });
+
+  it("fr_5_2_shows_the_translation_badge_from_loaded_settings", async () => {
+    getSettings.mockResolvedValue(translatingTo("en"));
+    const { emit } = renderEventHud();
+    await act(async () => {});
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "cloud" });
+    });
+    expect(screen.getByText("→EN")).toBeInTheDocument();
+  });
+
+  it("fr_5_2_adds_the_translation_badge_when_settings_arrive_mid_dictation", async () => {
+    let load: (settings: unknown) => void = () => {};
+    getSettings.mockReturnValue(new Promise((resolve) => { load = resolve; }));
+    const { emit } = renderEventHud();
+    await act(async () => { emit("session:state", { state: "listening", sessionId: "s1" }); });
+    expect(screen.queryByText("→FR")).toBeNull();
+    await act(async () => { load(translatingTo("fr")); });
+    expect(screen.getByText("→FR")).toBeInTheDocument();
+  });
+
+  it("fr_5_2_keeps_level_partial_and_badges_when_an_error_returns_to_listening", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "cloud" });
+      emit("audio:level", { rms: 0.5, peak: 1 });
+      emit("transcript:partial", { sessionId: "s1", text: "hello" });
+      emit("language:detected", { code: "de", confidence: 0.9 });
+      emit("app:error", { code: "ASR-SLOW", message: "slow", recoverable: true });
+    });
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByTestId("hud-partial-ticker")).toHaveTextContent("hello");
+    expect(screen.getByText("☁")).toBeInTheDocument();
+    expect(screen.getByText("DE ▸")).toBeInTheDocument();
+    for (const bar of screen.getAllByTestId("hud-level-bar")) {
+      expect(bar).toHaveAttribute("data-active", "true");
+    }
+  });
+
+  it("fr_1_1_cloud_fallback_keeps_the_partial_and_switches_the_badge", async () => {
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "cloud" });
+      emit("transcript:partial", { sessionId: "s1", text: "half a sentence" });
+      emit("session:state", { state: "finalizing", sessionId: "s1", engine: "unknown" });
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "local" });
+    });
+    expect(screen.getByTestId("hud-partial-ticker")).toHaveTextContent("half a sentence");
+    expect(screen.getByText("⌂")).toBeInTheDocument();
+  });
+
+  it("fr_5_2_remembers_the_engine_and_starts_each_session_with_a_clean_ticker", async () => {
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "cloud" });
+      emit("transcript:partial", { sessionId: "s1", text: "old words" });
+      emit("language:detected", { code: "de", confidence: 0.9 });
+      // Non-listening states report engine "unknown", which is no recognizer.
+      emit("session:state", { state: "idle", sessionId: "s1", engine: "unknown" });
+      emit("session:state", { state: "listening", sessionId: "s2" });
+    });
+    expect(screen.getByText("☁")).toBeInTheDocument();
+    expect(screen.getByTestId("hud-partial-ticker")).not.toHaveTextContent("old words");
+    expect(screen.queryByText("DE ▸")).toBeNull();
   });
 });
 

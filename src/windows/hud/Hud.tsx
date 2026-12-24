@@ -6,7 +6,7 @@
 
 import { listen, type Event } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
   AppErrorPayload,
@@ -170,6 +170,15 @@ export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView;
   );
 }
 
+/** What a listening view shows, as last reported by settings and §9.2 events. */
+type LiveValues = {
+  level: number;
+  partial: string;
+  engine?: string;
+  language?: string;
+  translation?: string;
+};
+
 /**
  * Subscribe the Tauri HUD window to §9.2 events.  The optional listener keeps
  * the pure `HudWindow` usable in browser tests and the forthcoming mock-IPC
@@ -177,12 +186,11 @@ export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView;
  */
 export function HudEventWindow({ eventListener = listen }: { eventListener?: typeof listen }) {
   const [view, setView] = useState<HudView>({ kind: "idle" });
-  const [level, setLevel] = useState(0);
-  const [partial, setPartial] = useState("");
-  const [engine, setEngine] = useState<string>();
-  const [language, setLanguage] = useState<string>();
-  const [translation, setTranslation] = useState<string>();
   const [quickMenuAvailable, setQuickMenuAvailable] = useState(false);
+  // Handlers are subscribed once, so they read these at event time; render
+  // state captured by their closures would stay at its mount value.
+  const live = useRef<LiveValues>({ level: 0, partial: "" });
+  const liveSessionId = useRef<string>();
   // True while an `app:error` code is on screen with its timer running.
   const errorActive = useRef(false);
   // True while the latest `session:state` says the mic is being listened to.
@@ -192,16 +200,24 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
   const errorTimer = useRef<number>();
   const noticeTimer = useRef<number>();
 
+  // Record a live value and, while listening, reflect it in the view.
+  const updateLive = useCallback((patch: Partial<LiveValues>) => {
+    Object.assign(live.current, patch);
+    setView((current) => current.kind === "listening" ? { ...current, ...patch } : current);
+  }, []);
+
   useEffect(() => {
     let active = true;
     void getSettings()
       .then((settings) => {
-        if (active && settings.translation.enabled) setTranslation(settings.translation.targetLanguage);
+        if (active && settings.translation.enabled) {
+          updateLive({ translation: settings.translation.targetLanguage });
+        }
       })
       // A mock/browser HUD can render without a Tauri command bridge.
       .catch(() => undefined);
     return () => { active = false; };
-  }, []);
+  }, [updateLive]);
 
   useEffect(() => {
     let active = true;
@@ -223,10 +239,12 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       errorActive.current = false;
       window.clearTimeout(errorTimer.current);
     };
+    const listeningView = (): HudView => ({ kind: "listening", ...live.current });
 
     subscribe<SessionStatePayload>("session:state", ({ state, engine: nextEngine, notice, sessionId }) => {
       sessionListening.current = state === "listening" && !notice;
-      if (nextEngine) setEngine(nextEngine);
+      // States other than listening report "unknown", which is no recognizer.
+      if (nextEngine && nextEngine !== "unknown") live.current.engine = nextEngine;
       if (notice) {
         dismissError();
         noticeActive.current = true;
@@ -240,7 +258,11 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
         noticeActive.current = false;
         noticeSessionId.current = undefined;
         if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current);
-        setView({ kind: "listening", level, partial, engine: nextEngine ?? engine, language, translation });
+        if (liveSessionId.current !== sessionId) {
+          liveSessionId.current = sessionId;
+          Object.assign(live.current, { level: 0, partial: "", language: undefined });
+        }
+        setView(listeningView());
       }
       else if (noticeActive.current && noticeSessionId.current === sessionId) return;
       // A dead session's trailing idle must not wipe its own failure code.
@@ -257,17 +279,13 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       }
     });
     subscribe<AudioLevelPayload>("audio:level", ({ rms, peak }) => {
-      const nextLevel = Math.max(0, Math.min(1, Math.max(rms, peak)));
-      setLevel(nextLevel);
-      setView((current) => current.kind === "listening" ? { ...current, level: nextLevel } : current);
+      updateLive({ level: Math.max(0, Math.min(1, Math.max(rms, peak))) });
     });
     subscribe<TranscriptPartialPayload>("transcript:partial", ({ text }) => {
-      setPartial(text);
-      setView((current) => current.kind === "listening" ? { ...current, partial: text } : current);
+      updateLive({ partial: text });
     });
     subscribe<LanguageDetectedPayload>("language:detected", ({ code }) => {
-      setLanguage(code);
-      setView((current) => current.kind === "listening" ? { ...current, language: code } : current);
+      updateLive({ language: code });
     });
     subscribe<PostprocessDonePayload>("postprocess:done", ({ fallbackUsed }) => {
       if (!fallbackUsed) return;
@@ -287,11 +305,7 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       errorTimer.current = window.setTimeout(() => {
         errorActive.current = false;
         // Only a session that is still listening goes back to listening.
-        setView(
-          sessionListening.current
-            ? { kind: "listening", level, partial, engine, language, translation }
-            : { kind: "idle" },
-        );
+        setView(sessionListening.current ? listeningView() : { kind: "idle" });
       }, NOTICE_HIDE_MS);
     });
 
@@ -300,9 +314,7 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       unlisten.forEach((dispose) => dispose());
     };
   // Listener identity is deliberately a dependency: test adapters may change.
-  // The state values are read from setter callbacks where live updates matter.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eventListener]);
+  }, [eventListener, updateLive]);
 
   return <HudWindow view={view} quickMenuAvailable={quickMenuAvailable} />;
 }
