@@ -1404,9 +1404,12 @@ mod tests {
         assert_eq!(persisted["concurrent"]["workerFour"], "four");
     }
 
-    #[test]
-    fn p3_ipc_error_mapper_warn_is_redacted_before_raw_subscriber() {
-        let secret = "sk-ant-log-test Token adapter-private-value";
+    /// `tracing` caches each callsite's interest globally on first use, and
+    /// while at most one subscriber exists it asks only the *registering
+    /// thread's* default. A parallel test without a subscriber that reaches the
+    /// `map_ipc_error` warning first could therefore cache "never" and mute it
+    /// for a scoped capture running on another thread.
+    fn capture_ipc_warnings<T>(operation: impl FnOnce() -> T) -> (T, String) {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(CaptureBuf(Arc::clone(&captured)))
@@ -1414,15 +1417,38 @@ mod tests {
             .with_ansi(false)
             .without_time()
             .finish();
-
-        let error = tracing::subscriber::with_default(subscriber, || {
-            map_ipc_error(Error::DbIo(secret.to_string()))
+        let result = tracing::subscriber::with_default(subscriber, || {
+            // Make sure the callsite is registered, then recompute its cached
+            // interest from this thread, where the capture is the default.
+            let _ = map_ipc_error(Error::DbIo("register the warning callsite".into()));
+            tracing::callsite::rebuild_interest_cache();
+            captured.lock().expect("scoped log capture lock").clear();
+            operation()
         });
+        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
+            .expect("tracing formatter emits UTF-8");
+        (result, logs)
+    }
+
+    #[test]
+    fn scoped_warning_capture_survives_a_subscriberless_thread_registering_first() {
+        let ((), logs) = capture_ipc_warnings(|| {
+            thread::spawn(|| map_ipc_error(Error::DbIo("other thread".into())))
+                .join()
+                .expect("subscriberless thread");
+            let _ = map_ipc_error(Error::DbIo("captured".into()));
+        });
+        assert_eq!(logs.matches(" WARN ").count(), 1);
+        assert!(logs.contains("captured"));
+    }
+
+    #[test]
+    fn p3_ipc_error_mapper_warn_is_redacted_before_raw_subscriber() {
+        let secret = "sk-ant-log-test Token adapter-private-value";
+        let (error, logs) = capture_ipc_warnings(|| map_ipc_error(Error::DbIo(secret.to_string())));
         assert_eq!(error.code, "DB-IO");
         assert!(error.message.contains("[REDACTED]"));
 
-        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
-            .expect("tracing formatter emits UTF-8");
         assert_eq!(
             logs.matches(" WARN ").count(),
             1,
@@ -1470,24 +1496,15 @@ mod tests {
             std::future::pending::<Result<(), Error>>().await
         });
         handle.abort();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureBuf(Arc::clone(&captured)))
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        let error = tracing::subscriber::with_default(subscriber, || {
-            tauri::async_runtime::block_on(await_blocking(handle))
-        })
-        .expect_err("a cancelled blocking join must map to the normal IPC error path");
+        let (result, logs) =
+            capture_ipc_warnings(|| tauri::async_runtime::block_on(await_blocking(handle)));
+        let error =
+            result.expect_err("a cancelled blocking join must map to the normal IPC error path");
         assert_eq!(error.code, "DB-IO");
         assert_eq!(
             error.message, "IPC blocking task failed",
             "the join error must map to a constant message instead of formatting runtime details"
         );
-        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
-            .expect("tracing formatter emits UTF-8");
         assert!(
             logs.matches(" WARN ").count() == 1,
             "cancelled join mapping must emit exactly one warning"
