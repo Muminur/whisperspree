@@ -281,3 +281,14 @@ async fn dg_live_connect_reaches_the_real_websocket() {
     engine.abort().await;
     drop(rx);
 }
+
+/// The TLS client must have a crypto provider compiled in; without one rustls
+/// panics on the first `wss://` connect and cloud mode can never work.
+#[tokio::test]
+async fn tls_websocket_client_reports_handshake_failures_instead_of_panicking() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { drop(listener.accept().await) });
+    let result = tokio_tungstenite::connect_async(format!("wss://{address}/v1/listen")).await;
+    assert!(result.is_err(), "a dropped TLS handshake is an error");
+}
