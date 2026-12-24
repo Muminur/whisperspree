@@ -27,7 +27,7 @@ use crate::{
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem},
     tray::TrayIconBuilder,
     Manager,
 };
@@ -252,8 +252,14 @@ pub fn run() {
                 MenuItem::with_id(app, "mode_local", "Mode: Local", true, None::<&str>)?;
             let mode_cloud =
                 MenuItem::with_id(app, "mode_cloud", "Mode: Cloud", true, None::<&str>)?;
-            let pause =
-                MenuItem::with_id(app, "pause_hotkeys", "Pause hotkeys", true, None::<&str>)?;
+            let pause = CheckMenuItem::with_id(
+                app,
+                "pause_hotkeys",
+                "Pause hotkeys",
+                true,
+                false,
+                None::<&str>,
+            )?;
             let settings =
                 MenuItem::with_id(app, "open_settings", "Open Settings", true, None::<&str>)?;
             let history =
@@ -288,6 +294,7 @@ pub fn run() {
             ];
             let menu = Menu::with_items(app, &items)?;
             let state_for_tray = state.clone();
+            let pause_item = pause.clone();
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -312,10 +319,12 @@ pub fn run() {
                             .hotkey_controller
                             .as_ref()
                             .map(|controller| {
+                                // The check mark already changed before this event.
+                                let paused = pause_item
+                                    .is_checked()
+                                    .map_err(|e| Error::HkPerm(e.to_string()))?;
                                 controller
-                                    .send(crate::hotkey::HotkeyControl::SetPermission(
-                                        crate::hotkey::PermissionState::Denied,
-                                    ))
+                                    .send(crate::hotkey::HotkeyControl::SetPaused(paused))
                                     .map_err(|e| Error::HkPerm(e.to_string()))
                             })
                             .unwrap_or(Ok(())),

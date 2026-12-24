@@ -266,6 +266,23 @@ fn fr_1_3_toggle_registration_failure_rolls_back_persisted_combo() {
     );
 }
 
+/// Pausing must be reversible from the same tray item, and must not be
+/// confused with a missing OS permission.
+#[test]
+fn fr_5_2_tray_pause_can_be_undone() {
+    let shell = source("src/lib.rs");
+    let flat = shell.split_whitespace().collect::<String>();
+    assert!(
+        flat.contains("CheckMenuItem::with_id(app,\"pause_hotkeys\""),
+        "the pause item must show whether hotkeys are paused"
+    );
+    assert!(
+        flat.contains("HotkeyControl::SetPaused(paused)")
+            && !shell.contains("HotkeyControl::SetPermission"),
+        "the tray must pause and resume, never fake a permission denial"
+    );
+}
+
 #[test]
 fn fr_5_2_tray_exposes_dictation_modes_windows_pause_and_quit() {
     let lib = source("src/lib.rs");
