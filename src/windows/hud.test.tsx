@@ -422,6 +422,36 @@ describe("HUD native window calls (FR-5.2)", () => {
     expect(hide).toHaveBeenCalled();
   });
 
+  it("fr_5_2_level_and_partial_ticks_never_repeat_native_window_calls", async () => {
+    vi.useFakeTimers();
+    show.mockClear();
+    const { emit } = renderEventHud();
+    await act(async () => { emit("session:state", { state: "listening", sessionId: "s1" }); });
+    // One act per event, as each arrives in its own task in the webview.
+    for (let tick = 1; tick <= 20; tick += 1) {
+      await act(async () => { emit("audio:level", { rms: tick / 20, peak: tick / 20 }); });
+    }
+    await act(async () => { emit("transcript:partial", { sessionId: "s1", text: "hello" }); });
+    expect(show).toHaveBeenCalledTimes(1);
+
+    hide.mockClear();
+    await act(async () => { emit("session:state", { state: "idle", sessionId: "s1" }); });
+    await act(async () => { vi.advanceTimersByTime(1500); });
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(hide).toHaveBeenCalledTimes(1);
+  });
+
+  it("fr_5_2_a_new_notice_restarts_the_four_second_timeout", () => {
+    vi.useFakeTimers();
+    const { rerender } = render(<HudWindow view={{ kind: "notice", message: "one" }} />);
+    act(() => vi.advanceTimersByTime(3000));
+    rerender(<HudWindow view={{ kind: "notice", message: "two" }} />);
+    act(() => vi.advanceTimersByTime(3999));
+    expect(screen.getByTestId("hud-window")).toBeVisible();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByTestId("hud-window")).not.toBeVisible();
+  });
+
   it("fr_5_2_handles_a_rejected_click_through_call", async () => {
     const checks: Array<() => void> = [];
     setIgnoreCursorEvents.mockImplementationOnce(refusedCall(checks));

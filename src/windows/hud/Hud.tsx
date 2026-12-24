@@ -136,33 +136,28 @@ export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView;
   // An idle HUD stays hidden until there has been something to show. Only a
   // shown view sets this, so StrictMode's effect replay cannot consume it.
   const hasShown = useRef(false);
+  // Level and partial ticks replace `view` 20 times a second and must not
+  // re-run the timeout policy; a new notice must, to restart its timeout.
+  const notice = view.kind === "notice" ? view : undefined;
 
   useEffect(() => {
-    if (view.kind === "idle" && !hasShown.current) {
-      syncNativeHudVisibility(false);
-      return;
-    }
+    if (view.kind === "idle" && !hasShown.current) return;
     hasShown.current = true;
-
-    if (view.kind !== "idle" && view.kind !== "notice") {
-      setVisible(true);
-      // The HUD is intentionally created hidden in tauri.conf.json. Sync that
-      // native visibility with React without ever focusing the window.
-      syncNativeHudVisibility(true);
-      return;
-    }
-
     setVisible(true);
-    syncNativeHudVisibility(true);
+    if (view.kind !== "idle" && view.kind !== "notice") return;
+
     const timeout = window.setTimeout(
-      () => {
-        setVisible(false);
-        syncNativeHudVisibility(false);
-      },
-      view.kind === "idle" && quickMenuAvailable ? NOTICE_HIDE_MS : view.kind === "idle" ? IDLE_HIDE_MS : NOTICE_HIDE_MS,
+      () => setVisible(false),
+      view.kind === "notice" || quickMenuAvailable ? NOTICE_HIDE_MS : IDLE_HIDE_MS,
     );
     return () => window.clearTimeout(timeout);
-  }, [view, quickMenuAvailable]);
+  }, [view.kind, notice, quickMenuAvailable]);
+
+  // The HUD is intentionally created hidden in tauri.conf.json. Sync native
+  // visibility with React only when it changes, without ever focusing it.
+  useEffect(() => {
+    syncNativeHudVisibility(visible);
+  }, [visible]);
 
   return (
     <div data-testid="hud-window" className="hud-window" hidden={!visible} aria-hidden={!visible}>
