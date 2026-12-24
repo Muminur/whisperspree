@@ -85,7 +85,7 @@ impl TextProcessor for AnthropicProcessor {
             // The tail of the dictation is missing; the raw transcript is safer.
             return Err(Error::LlmVerify("LLM output was truncated".into()));
         }
-        verifier::verify(&req.raw_text, &text)?;
+        verifier::verify_request(&req, &text)?;
         Ok(ProcessedText { text })
     }
 }
@@ -198,7 +198,7 @@ fn extract_text(value: &serde_json::Value) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::prompts::{AssembledPrompt, LanguageRule, RewriteBlock, StyleId};
+    use crate::llm::prompts::{AssembledPrompt, LanguageRule, RewriteBlock, StyleId, TemplateId};
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
@@ -262,6 +262,22 @@ mod tests {
             .iter()
             .filter_map(|body| body["max_tokens"].as_u64())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn fr_7_4_a_document_built_from_a_short_dictation_is_returned() {
+        let draft = format!(
+            "Why remote work sticks\n\n{}",
+            "It saves a commute. ".repeat(60)
+        );
+        let (processor, _) = scripted(vec![reply("end_turn", &draft)]);
+        let mut req = request("write up why remote work sticks");
+        req.rewrite = RewriteBlock::Template(TemplateId::BlogDraft);
+        let result = processor.process(req).await;
+        assert_eq!(
+            result.map(|done| done.text).map_err(|e| e.code()),
+            Ok(draft)
+        );
     }
 
     #[tokio::test]
