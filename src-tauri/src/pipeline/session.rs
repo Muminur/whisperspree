@@ -1434,8 +1434,9 @@ fn accessibility_trusted() -> bool {
 ///
 /// Public for deterministic tests; the production caller passes the managed
 /// injector from `IpcState`. An injection failure never wedges the machine:
-/// the coded error is logged and the coordinator still returns to Idle
-/// without publishing an outcome event.
+/// it is published as Error plus the coded failure and returned, and the
+/// coordinator still ends in Idle without an outcome event. The transcript
+/// itself was already published with the final task event.
 pub fn run_injection_phase<
     M: Microphone,
     C: ContextDetector,
@@ -1468,7 +1469,9 @@ pub fn run_injection_phase<
         return runtime.inject_done_control();
     };
     let context = crate::context::inject_context(Some(&target), accessibility_trusted());
-    if let Some(text) = final_text {
+    let mut injected = Ok(());
+    // An empty injection would still replace the user's clipboard.
+    if let Some(text) = final_text.filter(|text| !text.trim().is_empty()) {
         match injector.inject(&text, &context) {
             Ok(method) => {
                 if let Some(sink) = sink {
@@ -1484,19 +1487,35 @@ pub fn run_injection_phase<
             }
             Err(error) => {
                 tracing::warn!(code = %error.code(), %error, "injection failed; returning to idle");
+                if let Some(sink) = sink {
+                    warn_emit(
+                        sink.emit_state(session_id, SessionState::Error, "unknown"),
+                        "error state emission after injection failed",
+                    );
+                    warn_emit(
+                        sink.emit_task(session_id, SessionTaskEvent::Failed(error.clone())),
+                        "injection failure event emission failed",
+                    );
+                }
+                injected = Err(error);
             }
         }
     } else {
         tracing::debug!("no final transcript; skipping injection");
     }
-    runtime.inject_done_control()?;
+    if injected.is_ok() {
+        runtime.inject_done_control()?;
+    } else {
+        runtime.failed_control()?;
+        runtime.reset_control()?;
+    }
     if let Some(sink) = sink {
         warn_emit(
             sink.emit_state(session_id, SessionState::Idle, "unknown"),
             "idle state emission after injection failed",
         );
     }
-    Ok(())
+    injected
 }
 
 impl<M: Microphone + Send, C: ContextDetector + Send> DictationRuntime
