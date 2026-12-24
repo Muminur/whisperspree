@@ -209,7 +209,7 @@ async fn ec_1_1_gated_utterance_samples_are_retained_bounded_for_cloud_local_fal
                     VadDecision::Suppress,
                     VadDecision::SpeechStarted { buffered_frames: 1 },
                 ];
-                d.extend(std::iter::repeat(VadDecision::Feed).take(45));
+                d.extend(std::iter::repeat(VadDecision::Feed).take(1_200));
                 d
             },
         },
@@ -228,11 +228,11 @@ async fn ec_1_1_gated_utterance_samples_are_retained_bounded_for_cloud_local_fal
         fed_frames * VAD_FRAME_SAMPLES
     );
 
-    // Bounded: a runaway utterance keeps only the newest window.
-    for _ in 0..40 {
-        pump.push_samples(&vec![0.5; VAD_FRAME_SAMPLES]).unwrap();
-    }
-    assert!(pump.utterance_samples().len() <= 480_000);
+    // Bounded: a runaway utterance (33 s here) keeps exactly the newest 30 s.
+    let audio = numbered_frames(1_100);
+    pump.push_samples(&audio).unwrap();
+    assert_eq!(pump.utterance_samples().len(), 480_000);
+    assert!(pump.utterance_samples() == &audio[audio.len() - 480_000..]);
 }
 
 /// Runs scripted speech/non-speech verdicts through the production start and
