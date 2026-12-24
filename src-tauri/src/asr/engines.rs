@@ -225,3 +225,27 @@ impl<D: LocalDecoder, S: SocketConnector + Clone> EngineProvider for InstalledEn
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fr_1_1_a_slow_decode_downgrade_is_stored_for_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ggml-base.bin"), b"model").unwrap();
+        let store = SettingsStore::new(dir.path().to_path_buf());
+        let settings = Arc::new(Mutex::new(store));
+        let persistence = SettingsModelPersistence {
+            settings: Arc::clone(&settings),
+            models: ModelManager::new(dir.path()).unwrap(),
+        };
+        assert!(persistence.is_installed("base"));
+        assert!(!persistence.is_installed("small"));
+        persistence.set_effective_local_model("base").unwrap();
+        let stored = settings.lock().unwrap().get().unwrap();
+        assert_eq!(stored.asr.effective_local_model.as_deref(), Some("base"));
+        let models = ModelManager::new(dir.path()).unwrap();
+        assert_eq!(resolve_local_model(&stored, &models).unwrap().0, "base");
+    }
+}

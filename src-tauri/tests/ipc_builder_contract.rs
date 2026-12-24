@@ -84,7 +84,13 @@ fn fr_0_5_shared_builder_manages_one_ipc_state_before_single_handler_registry() 
 #[test]
 fn fr_1_1_production_state_selects_platform_runtime_factory() {
     let commands = source("src/ipc/commands.rs");
-    let pipeline = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session.rs");
+    let pipeline = source("src/pipeline/session_runtime.rs");
+    assert!(
+        commands.contains("MacSessionRuntime::spawn(")
+            && session.contains("spawn_installed_runtime("),
+        "the platform entry point must start the shared session runtime"
+    );
     assert!(
         commands.contains("fn default_dictation_runtime(")
             && pipeline.contains("CoordinatorRuntime::new")
@@ -95,11 +101,11 @@ fn fr_1_1_production_state_selects_platform_runtime_factory() {
 
 #[test]
 fn fr_1_1_production_session_runtime_drains_and_installs_event_sink() {
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session_runtime.rs");
     let shell = source("src/lib.rs");
     assert!(
-        session.contains("drain_events(&mut current, event_sink.as_ref())")
-            && session.contains("sink.emit_task(&active.session_id, event)")
+        session.contains("self.drain(&mut current)")
+            && session.contains("sink.emit_task(id, event)")
             && shell.contains("state.install_event_sink(Arc::new(TauriSessionEventSink"),
         "production session events must be drained through the installed Tauri sink"
     );
@@ -107,50 +113,68 @@ fn fr_1_1_production_session_runtime_drains_and_installs_event_sink() {
 
 #[test]
 fn fr_1_1_toggle_stop_publishes_lifecycle_and_drains_session_events() {
-    let session = source("src/pipeline/session.rs");
-    let toggle = session
-        .find("Command::Toggle(reply)")
-        .expect("production runtime must retain the toggle command");
-    let branch = &session[toggle..];
-    let stop = branch
-        .find("if active.is_some()")
-        .expect("toggle must have an active-session stop branch");
-    let start = &branch[stop..];
-    let next_command = start
-        .find("Command::SetEventSink")
-        .expect("toggle branch must end before the next command arm");
-    let stop_branch = &start[..next_command];
-    assert!(stop_branch.contains("SessionState::Finalizing"));
-    assert!(stop_branch.contains("drain_events"));
-    assert!(stop_branch.contains("finalized_control"));
-    assert!(stop_branch.contains("SessionState::PostProcessing"));
-    assert!(stop_branch.contains("SessionState::Idle"));
+    // The event order itself is asserted in tests/session_runtime.rs.
+    let session = source("src/pipeline/session_runtime.rs");
+    assert!(session.contains("Command::Toggle(reply) => (SessionLoop::toggle, reply)"));
+    let method = |name: &str| {
+        let start = session
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("production runtime must retain {name}"));
+        let body = &session[start..];
+        &body[..body.find("\n    }\n").expect("method must end")]
+    };
+    let toggle = method("toggle");
+    assert!(toggle.contains("if self.active.is_some()") && toggle.contains("self.stop()"));
+    let stop = method("stop");
+    assert!(stop.contains("SessionState::Finalizing"));
+    assert!(stop.contains("self.drain("));
+    assert!(stop.contains("self.deliver("));
+    let deliver = method("deliver");
+    assert!(deliver.contains("finalized_control"));
+    assert!(deliver.contains("SessionState::PostProcessing"));
+    assert!(deliver.contains("self.end_idle("));
+    assert!(method("end_idle").contains("SessionState::Idle"));
 }
 
 #[test]
 fn ec_1_1_poll_failure_aborts_session_and_publishes_error_then_idle() {
-    let session = source("src/pipeline/session.rs");
-    assert!(session.contains("Err(error) => {") && session.contains("current.session.fail(error)"));
-    let failure = session
-        .find("current.session.fail(error)")
-        .expect("poll failure must abort the active session task");
-    let tail = &session[failure..];
-    assert!(tail.contains("SessionState::Error"));
-    assert!(tail.contains("SessionState::Idle"));
-    assert!(tail.contains("coordinator.reset_control()"));
+    let session = source("src/pipeline/session_runtime.rs");
+    let tick = session
+        .find("pub fn tick(")
+        .expect("the runtime must poll live sessions");
+    let failure = tick
+        + session[tick..]
+            .find("current.session.fail(error.clone())")
+            .expect("poll failure must abort the active session task");
+    assert!(session[failure..].contains("self.end_failed("));
+    let end = session
+        .find("fn end_failed(")
+        .expect("failures must share one ending");
+    let tail = &session[end..];
+    let error = tail.find("SessionState::Error").expect("error state");
+    let idle = tail[error..].find("SessionState::Idle");
+    assert!(idle.is_some(), "Idle must follow Error");
+    assert!(tail.contains("self.coordinator.reset_control()"));
 }
 
 #[test]
 fn p3_all_production_error_warnings_include_stable_error_codes() {
     let hotkey = source("src/hotkey/mod.rs");
     let session = source("src/pipeline/session.rs");
+    let runtime = source("src/pipeline/session_runtime.rs");
     assert!(hotkey.contains("code = %error.code()"));
     assert!(session.matches("code = %error.code()").count() >= 4);
+    // Only the thread-spawn failure is an io::Error, which has no code.
+    let logged =
+        runtime.matches("tracing::warn!(").count() + runtime.matches("tracing::error!(").count();
+    let coded = runtime.matches("tracing::warn!(code = ").count()
+        + runtime.matches("tracing::error!(code = ").count();
+    assert!(coded >= 4 && logged - coded <= 2);
 }
 
 #[test]
 fn fr_1_1_runtime_uses_one_coordinator_owned_session_id_for_events() {
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session_runtime.rs");
     assert!(session.contains("start_control_with_id"));
     assert!(!session.contains("local-{next_session_id}"));
 }
@@ -238,6 +262,7 @@ fn fr_1_3_session_event_bridge_reports_idle_and_speech_to_hotkey_policy() {
 fn fr_1_3_live_rebind_callbacks_use_hotkey_controller_and_runtime_silent_cancel_exists() {
     let commands = source("src/ipc/commands.rs");
     let session = source("src/pipeline/session.rs");
+    let runtime = source("src/pipeline/session_runtime.rs");
     assert!(
         commands.contains("HotkeyControl::Toggle(Instant::now())")
             && commands.matches("runtime.toggle_dictation()").count() == 1,
@@ -245,13 +270,15 @@ fn fr_1_3_live_rebind_callbacks_use_hotkey_controller_and_runtime_silent_cancel_
     );
     assert!(
         session.contains("fn cancel_silent_dictation(&self)")
-            && session.matches("fn cancel_silent_dictation(&self)").count() >= 2,
+            && runtime.contains("fn cancel_silent_dictation(&self)"),
         "the production session runtime must implement silent accidental-tap cancellation"
     );
+    // Start and Toggle share `open_session`, and the EC-1.1 fallback keeps the
+    // same task. tests/session_runtime.rs observes the callback on each path.
+    assert_eq!(runtime.matches("SessionTask::new(").count(), 1);
     assert!(
-        session.matches("task.set_speech_observer").count() >= 3,
-        "explicit Start, Toggle start, AND the EC-1.1 local-fallback continuation \
-         must each install synchronous VAD feedback"
+        runtime.contains("task.set_speech_observer"),
+        "every session must install synchronous VAD feedback"
     );
 }
 
@@ -288,7 +315,7 @@ fn fr_5_2_tray_exposes_dictation_modes_windows_pause_and_quit() {
 
 #[test]
 fn fr_1_1_production_local_runtime_reads_and_persists_effective_model() {
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/asr/engines.rs");
     assert!(session.contains("effective_local_model"));
     assert!(session.contains("set_effective_model_persistence"));
     assert!(session.contains("local_model"));
@@ -297,39 +324,45 @@ fn fr_1_1_production_local_runtime_reads_and_persists_effective_model() {
 #[test]
 fn fr_1_1_production_runtime_shares_settings_owner_and_applies_input_device() {
     let commands = source("src/ipc/commands.rs");
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session_runtime.rs");
     let microphone = source("src/pipeline/microphone.rs");
     assert!(commands.contains("let settings = Arc::new(Mutex::new(settings));"));
     // T3.1: the runtime now also receives the managed KeyStore so the cloud
     // selector can probe Deepgram key presence.
     assert!(commands
         .contains("default_dictation_runtime(Arc::clone(&settings), Arc::clone(&key_store))"));
-    assert!(session.contains("settings_snapshot.audio.input_device_id.clone()"));
-    assert!(session.contains("set_requested_device_id"));
+    assert!(session.contains(".select_device(settings.audio.input_device_id.clone())"));
+    assert!(microphone.contains("self.set_requested_device_id(device_id)"));
     assert!(microphone.contains("pub fn set_requested_device_id"));
 }
 
 #[test]
 fn fr_1_1_failure_and_silence_paths_publish_visible_lifecycle_events() {
     let session = source("src/pipeline/session.rs");
+    let runtime = source("src/pipeline/session_runtime.rs");
     let task = source("src/pipeline/session_task.rs");
     let events = source("src/ipc/events.rs");
-    assert!(session.contains("emit_start_failure"));
-    assert!(session.contains("SessionState::Error"));
+    assert!(runtime.contains("SessionState::Error"));
     assert!(task.contains("SessionTaskEvent::SilenceOnly"));
     assert!(events.contains("notice: Some(\"Didn't catch anything\".into())"));
-    assert!(session.matches("start_control_with_id()?").count() >= 2);
-    assert!(session
-        .contains("emit_start_failure(event_sink.as_ref(), start_session_id.as_deref(), error)"));
+    // Start and Toggle share one start path, whose failures keep their id.
+    assert_eq!(runtime.matches("start_control_with_id()?").count(), 1);
+    assert!(runtime.contains("match self.open_session(&mut id)"));
+    assert!(runtime.contains("self.end_failed(&id, \"unknown\", &error)"));
     assert!(session.contains("frontmost context unavailable; using unknown context"));
 }
 
 #[test]
 fn fr_1_3_duplicate_runtime_start_does_not_teardown_active_session() {
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session_runtime.rs");
+    let guard = session
+        .find("return Err(Error::IllegalTransition(\"session already active\".into()))")
+        .expect("a second start must be rejected");
+    let cleanup = session
+        .find("self.end_failed(&id, \"unknown\", &error)")
+        .expect("a failed start must be cleaned up");
     assert!(
-        session.contains("let was_active = active.is_some();")
-            && session.contains("if result.is_err() && !was_active"),
+        guard < cleanup,
         "a duplicate start must report the illegal transition without running start-failure cleanup against the live session"
     );
 }
@@ -371,17 +404,16 @@ fn p9_configure_ipc_registers_exact_42_unique_command_paths() {
 
 #[test]
 fn t3_1_runtime_start_selects_local_or_cloud_engine_from_settings_and_keychain() {
-    let session = source("src/pipeline/session.rs");
-    // Both production start paths (explicit Start + toggle-start) must route
-    // engine construction through one shared selector: 1 definition + 2 calls.
-    let sites = session.matches("select_engine_for_session(").count();
+    let session = source("src/pipeline/session_runtime.rs");
+    let engines = source("src/asr/engines.rs");
+    // Start and Toggle share one start path and therefore one selector call.
     assert_eq!(
-        sites - 1,
-        2,
-        "exactly the two start paths may construct engines via the shared selector"
+        session.matches("self.engines.select(").count(),
+        1,
+        "only the shared start path may construct engines via the selector"
     );
     assert!(
-        session.contains("engine_from_store(") && session.contains("resolve_mode("),
+        engines.contains("Provider::Deepgram.account_name()") && engines.contains("resolve_mode("),
         "the selector must combine keychain presence with mode resolution"
     );
     let commands = source("src/ipc/commands.rs");
@@ -393,13 +425,14 @@ fn t3_1_runtime_start_selects_local_or_cloud_engine_from_settings_and_keychain()
 
 #[test]
 fn t3_2_session_state_carries_the_selected_engine_to_the_hud_badge() {
-    let session = source("src/pipeline/session.rs");
+    let session = source("src/pipeline/session_runtime.rs");
     assert!(
         !session.contains("engine: Some(\"local\""),
         "state emission must report the ACTUAL engine, not a hardcoded local"
     );
     assert!(
-        session.contains("engine_label()"),
+        session.contains("SessionState::Listening, current.engine()")
+            && session.contains("SessionState::Listening, session.engine()"),
         "ActiveSession must expose which engine is running"
     );
     let lib = source("src/lib.rs");

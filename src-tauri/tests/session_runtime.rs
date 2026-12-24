@@ -44,6 +44,7 @@ struct World {
     log: Log,
     producer: Arc<Mutex<Option<CaptureProducer>>>,
     stream_error: Arc<Mutex<bool>>,
+    speech_observed: Arc<Mutex<usize>>,
     injected: Arc<Mutex<Vec<String>>>,
     /// Texts the Whisper double returns, one per decode; then "words".
     decodes: Arc<Mutex<VecDeque<&'static str>>>,
@@ -103,7 +104,11 @@ impl Microphone for TestMicrophone {
 }
 
 impl SessionMicrophone for TestMicrophone {
-    fn select_device(&mut self, _: Option<String>) {}
+    fn select_device(&mut self, device: Option<String>) {
+        if let Some(device) = device {
+            self.world.note(format!("device {device}"));
+        }
+    }
     fn take_processor(&mut self) -> Option<CaptureProcessor> {
         self.processor.take()
     }
@@ -143,6 +148,9 @@ impl SessionEventSink for World {
             SessionTaskEvent::Failed(error) => format!("failed {}", error.code()),
         });
         Ok(())
+    }
+    fn speech_observed(&self) {
+        *self.speech_observed.lock().unwrap() += 1;
     }
     fn emit_state(&self, _: &str, state: SessionState, engine: &str) -> Result<(), Error> {
         self.note(match state {
@@ -350,6 +358,37 @@ fn fr_1_1_a_downgrade_to_a_missing_model_falls_back_to_the_configured_one() {
 }
 
 #[test]
+fn fr_1_3_toggle_runs_one_complete_session_in_order() {
+    let fixture = Fixture::new(
+        serde_json::json!({"mode": "local", "audio": {"inputDeviceId": "usb-mic"}}),
+        &["small"],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.toggle().unwrap();
+    world.speak(&speech("f1_short"));
+    session.toggle().unwrap();
+    let mut log = world.log();
+    log.retain(|line| line != "segment");
+    assert_eq!(
+        log,
+        [
+            "load ggml-small.bin",
+            "device usb-mic",
+            "mic open",
+            "Listening local",
+            "Finalizing",
+            "mic close",
+            "final words",
+            "PostProcessing",
+            "Injecting",
+            "Idle"
+        ]
+    );
+    assert_eq!(*world.speech_observed.lock().unwrap(), 1);
+}
+
+#[test]
 fn asr_config_carries_the_chosen_language_and_leaves_auto_to_detection() {
     let mut settings = Settings::default();
     assert_eq!(asr_config(&settings, "small").language, None);
@@ -433,6 +472,7 @@ fn ec_1_1_a_stream_lost_while_listening_continues_on_the_local_engine() {
     );
     assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
     assert_eq!(world.count("notice NET-STREAM"), 1);
+    assert_eq!(*world.speech_observed.lock().unwrap(), 1);
     assert_eq!(world.count("Error"), 0, "{:?}", world.log());
 }
 
@@ -556,6 +596,7 @@ fn fr_1_1_silence_and_accidental_taps_inject_nothing() {
 
     session.start().unwrap();
     assert!(session.start().is_err(), "one session at a time");
+    assert_eq!(world.count("Error"), 0, "the live session is untouched");
     session.cancel_silent().unwrap();
     session.cancel_silent().expect("nothing to cancel is fine");
     assert_eq!(world.count("cancelled"), 0);
