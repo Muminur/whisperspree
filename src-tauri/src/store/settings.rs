@@ -8,6 +8,8 @@
 //! - §4.4 / §12 P-3 — settings.json never carries API keys/secrets.
 //! - §14 / OPEN_QUESTIONS Q8 — write failures map to `DB-IO`; an invalid patch
 //!   is not an error (validate clamps/drops, keeping the prior valid value).
+//!   A bad file on disk never stays fatal: unfit fields read as defaults, and
+//!   unreadable JSON is moved aside after being reported.
 
 use crate::error::Error;
 use serde::{Deserialize, Serialize};
@@ -183,34 +185,58 @@ impl SettingsStore {
     }
 
     /// Read the raw persisted value, or the §8.3 default value if the file is
-    /// absent. A parse failure maps to `DB-IO` (Q8-a).
+    /// absent. A file that is not a JSON object maps to `DB-IO` (Q8-a) and is
+    /// moved aside, so the next read starts from the defaults.
     fn read_raw(&self) -> Result<Value, Error> {
-        let path = self.path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| crate::store::db_io("parsing settings.json", e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::to_value(Settings::default())
-                    .map_err(|e| crate::store::db_io("serializing default settings", e))
-            }
-            Err(e) => Err(crate::store::db_io("reading settings.json", e)),
+        let problem = match std::fs::read(self.path()) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value @ Value::Object(_)) => return Ok(value),
+                Ok(_) => "the root is not a JSON object".to_string(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return default_value(),
+            Err(e) => return Err(crate::store::db_io("reading settings.json", e)),
+        };
+        self.set_aside();
+        Err(crate::store::db_io("parsing settings.json", problem))
+    }
+
+    /// Move an unreadable settings.json to `settings.json.corrupt`, keeping
+    /// its content while letting the app recover.
+    fn set_aside(&self) {
+        match std::fs::rename(self.path(), self.dir.join("settings.json.corrupt")) {
+            Ok(()) => tracing::warn!(
+                code = "DB-IO",
+                "unreadable settings.json moved to settings.json.corrupt"
+            ),
+            Err(error) => tracing::warn!(
+                code = "DB-IO",
+                %error,
+                "unreadable settings.json could not be moved aside"
+            ),
         }
     }
 
-    /// §9.1 `get_settings`: read `settings.json`; if absent, the §8.3 defaults
-    /// (without writing them). A parse failure maps to `DB-IO` (Q8-a).
+    /// §9.1 `get_settings`: read `settings.json` over the §8.3 defaults (see
+    /// [`over_defaults`]); if absent, the defaults (without writing them). An
+    /// unreadable file is `DB-IO` once (Q8-a), see [`Self::read_raw`].
     pub fn get(&self) -> Result<Settings, Error> {
         let mut raw = self.read_raw()?;
         validate(&mut raw);
-        serde_json::from_value(raw).map_err(|e| crate::store::db_io("deserializing settings", e))
+        serde_json::from_value(over_defaults(&raw)?)
+            .map_err(|e| crate::store::db_io("deserializing settings", e))
     }
 
-    /// §9.1 `update_settings`: deep-merge `patch` onto the current raw value
+    /// §9.1 `update_settings`: deep-merge `patch` onto the current value
     /// (preserving unknown fields), validate (clamp/reject-by-ignore, Q8-c),
     /// persist atomically, and return the resulting `Settings`. A write
     /// failure maps to `DB-IO` (Q8-a).
     pub fn update(&self, patch: Value) -> Result<Settings, Error> {
-        let mut base = self.read_raw()?;
+        // A failed read moves an unreadable file aside, so reading again
+        // yields the defaults and this save rebuilds it.
+        let mut persisted = self.read_raw().or_else(|_| self.read_raw())?;
+        validate(&mut persisted);
+        let mut base = over_defaults(&persisted)?;
         // Sanitize the patch BEFORE merging: an invalid enum/accelerator field is
         // dropped from the patch itself so the merge treats it as an absent key,
         // which `deep_merge` leaves untouched — this is how the prior valid value
@@ -239,6 +265,58 @@ impl SettingsStore {
         atomic_write(&self.dir, &self.path(), &base)?;
         Ok(settings)
     }
+}
+
+fn default_value() -> Result<Value, Error> {
+    serde_json::to_value(Settings::default())
+        .map_err(|e| crate::store::db_io("serializing default settings", e))
+}
+
+/// The persisted fields laid over the §8.3 defaults. A known field whose value
+/// does not fit the schema is left at its default instead of failing the whole
+/// file; unknown fields are kept (§8.3).
+fn over_defaults(persisted: &Value) -> Result<Value, Error> {
+    let mut merged = default_value()?;
+    let (Value::Object(merged_map), Value::Object(persisted_map)) = (&mut merged, persisted) else {
+        return Ok(merged);
+    };
+    for (name, value) in persisted_map {
+        match (merged_map.get_mut(name), value) {
+            // A §8.3 section (one level deep): judge it field by field.
+            (Some(Value::Object(section)), Value::Object(fields)) => {
+                for (field, value) in fields {
+                    if fits(serde_json::json!({ name: { field: value } })) {
+                        section.insert(field.clone(), value.clone());
+                    } else {
+                        warn_unfit(&format!("{name}.{field}"));
+                    }
+                }
+            }
+            (Some(Value::Object(_)), _) => warn_unfit(name),
+            _ => {
+                if fits(serde_json::json!({ name: value })) {
+                    merged_map.insert(name.clone(), value.clone());
+                } else {
+                    warn_unfit(name);
+                }
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Whether `probe` deserializes as [`Settings`]; unknown fields always do.
+fn fits(probe: Value) -> bool {
+    Settings::deserialize(probe).is_ok()
+}
+
+/// Only schema field names reach here, never values.
+fn warn_unfit(field: &str) {
+    tracing::warn!(
+        code = "DB-IO",
+        field,
+        "settings.json value does not fit; using the default"
+    );
 }
 
 /// Write `value` to `path` atomically: serialize pretty → open a uniquely
@@ -1028,5 +1106,80 @@ mod tests {
 
         let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
         assert!(!text.contains(value), "registered secret persisted: {text}");
+    }
+
+    /// AC: §8.3 — a value that no longer fits the schema (hand edit, another
+    /// app version) costs only its own field: it reads as the default, the
+    /// rest of the file is honoured, and settings can still be saved.
+    #[test]
+    fn mistyped_fields_fall_back_to_their_defaults() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let on_disk = serde_json::json!({
+            "version": "two",
+            "mode": "cloud",
+            "hotkey": null,
+            "audio": { "inputDeviceId": 5 },
+            "postprocess": { "timeoutMs": "abc", "enabled": "yes", "personaId": "formal" },
+            "history": { "retentionDays": 5_000_000_000_u64 },
+            "injection": { "typeThresholdChars": 12.5 },
+            "hud": [],
+            "futureFlag": { "keep": true }
+        });
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let mut expected = Settings {
+            mode: "cloud".to_string(),
+            ..Settings::default()
+        };
+        expected.postprocess.persona_id = "formal".to_string();
+        assert_eq!(store.get().expect("get must not fail"), expected);
+
+        store
+            .update(serde_json::json!({ "hud": { "showPartials": false } }))
+            .expect("settings must stay writable");
+        expected.hud.show_partials = false;
+        assert_eq!(store.get().expect("get after update"), expected);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["futureFlag"]["keep"], true);
+    }
+
+    /// AC: §14 `DB-IO` / Q8-a — an unreadable file is reported once, then
+    /// moved aside so the app recovers instead of failing forever.
+    #[test]
+    fn an_unparseable_file_is_set_aside_after_being_reported() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("settings.json"), b"{not valid").unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        assert_eq!(store.get().expect_err("reported").code(), "DB-IO");
+
+        assert_eq!(store.get().expect("then defaults"), Settings::default());
+        assert_eq!(
+            std::fs::read(tmp.path().join("settings.json.corrupt")).unwrap(),
+            b"{not valid"
+        );
+    }
+
+    /// Saving over an unreadable file succeeds and keeps what was there.
+    #[test]
+    fn update_rebuilds_an_unreadable_file() {
+        for broken in [&b"{not valid"[..], b"\xff\xfe", b"[1, 2]"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(tmp.path().join("settings.json"), broken).unwrap();
+            let store = SettingsStore::new(tmp.path().to_path_buf());
+
+            let updated = store
+                .update(serde_json::json!({ "mode": "local" }))
+                .expect("update must recover");
+
+            assert_eq!(updated.mode, "local");
+            assert_eq!(store.get().expect("get").mode, "local");
+            assert_eq!(
+                std::fs::read(tmp.path().join("settings.json.corrupt")).unwrap(),
+                broken
+            );
+        }
     }
 }
