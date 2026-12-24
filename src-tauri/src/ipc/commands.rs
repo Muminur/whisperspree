@@ -32,7 +32,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Runtime, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -600,7 +600,7 @@ impl IpcState {
         let task_id = id.clone();
         let handle = tauri::async_runtime::spawn(async move {
             let result = service
-                .download(task_id.clone(), Box::new(on_progress))
+                .download(task_id.clone(), Box::new(throttle_progress(on_progress)))
                 .await;
             if let Err(error) = result {
                 // Release this generation's reservation BEFORE reporting the
@@ -681,6 +681,23 @@ impl IpcState {
             }
         }
         cleanup
+    }
+}
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Limits progress reports to one per [`PROGRESS_INTERVAL`], always letting the
+/// first and the completing chunk through.
+fn throttle_progress(
+    mut report: impl FnMut(DownloadProgress) + Send + 'static,
+) -> impl FnMut(DownloadProgress) + Send + 'static {
+    let mut last = None::<Instant>;
+    move |progress| {
+        let complete = progress.total > 0 && progress.received == progress.total;
+        if complete || last.map_or(true, |last| last.elapsed() >= PROGRESS_INTERVAL) {
+            last = Some(Instant::now());
+            report(progress);
+        }
     }
 }
 
@@ -1528,6 +1545,8 @@ mod tests {
         cleanup_started: Mutex<Option<Arc<std::sync::Barrier>>>,
         cleanup_release: Mutex<Option<Arc<std::sync::Barrier>>>,
         fail_download: Mutex<bool>,
+        /// Report this many equal chunks and then complete the download.
+        chunks: Mutex<Option<u64>>,
     }
 
     impl ModelDownloadService for ControlledModelDownloads {
@@ -1552,11 +1571,22 @@ mod tests {
             mut on_progress: ModelProgressCallback,
         ) -> ModelDownloadFuture {
             let fail = *self.fail_download.lock().unwrap();
+            let chunks = *self.chunks.lock().unwrap();
             Box::pin(async move {
                 if fail {
                     return Err(crate::asr::model_manager::ModelManagerError::UnknownModel(
                         id,
                     ));
+                }
+                if let Some(total) = chunks {
+                    for received in 1..=total {
+                        on_progress(crate::asr::model_manager::DownloadProgress {
+                            id: id.clone(),
+                            received,
+                            total,
+                        });
+                    }
+                    return Ok(());
                 }
                 on_progress(crate::asr::model_manager::DownloadProgress {
                     id,
@@ -1762,5 +1792,29 @@ mod tests {
         tauri::async_runtime::block_on(cancel)
             .expect("cancel task must join")
             .unwrap_or_else(|_| panic!("cancel must complete cleanly"));
+    }
+
+    #[test]
+    fn fr_1_3_download_progress_is_throttled_but_always_reports_completion() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        *models.chunks.lock().unwrap() = Some(100_000);
+        let state = state_with_models(models);
+        let (sender, received) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        state
+            .start_download("tiny".into(), move |progress| {
+                let _ = sender.send(progress);
+            })
+            .unwrap_or_else(|_| panic!("download must start"));
+        // Ends once the finished task drops the sender.
+        let events = received.iter().collect::<Vec<_>>();
+        let intervals = started.elapsed().as_millis() / 100;
+        assert!(
+            events.len() as u128 <= intervals + 2,
+            "{} events for 100000 chunks",
+            events.len()
+        );
+        assert_eq!(events.first().map(|event| event.received), Some(1));
+        assert_eq!(events.last().map(|event| event.received), Some(100_000));
     }
 }
