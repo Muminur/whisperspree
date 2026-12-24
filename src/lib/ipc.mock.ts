@@ -8,6 +8,8 @@
 
 export interface IpcMock {
   emit: (event: string, payload: unknown) => void;
+  /** Live subscriptions, so specs can wait for a window to start listening. */
+  listenerCount: (event: string) => number;
   invoked: Array<{ cmd: string; args: unknown }>;
 }
 
@@ -20,10 +22,12 @@ export function installIpcMock(): IpcMock {
 
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const invoked: Array<{ cmd: string; args: unknown }> = [];
-  let snapshot = {
-    microphone: "undetermined",
+  // Deliberately mixed: "undetermined" everywhere is also what the UI shows
+  // when the check never reached the adapter.
+  let snapshot: Record<string, string> = {
+    microphone: "granted",
     accessibility: "undetermined",
-    inputMonitoring: "undetermined",
+    inputMonitoring: "denied",
   };
 
   const label =
@@ -61,9 +65,12 @@ export function installIpcMock(): IpcMock {
       switch (cmd) {
         case "check_permissions":
           return snapshot;
-        case "open_permission_pane":
-          snapshot = { ...snapshot };
+        case "open_permission_pane": {
+          // Stands in for the user granting it in System Settings.
+          const { kind } = args as unknown as { kind: string };
+          snapshot = { ...snapshot, [kind]: "granted" };
           return null;
+        }
         default:
           throw new Error(`ipc.mock: no handler for ${cmd}`);
       }
@@ -72,6 +79,7 @@ export function installIpcMock(): IpcMock {
 
   w.__TAURI_MOCK__ = {
     invoked,
+    listenerCount: (event: string) => listeners.get(event)?.size ?? 0,
     emit: (event: string, payload: unknown) => {
       for (const listener of listeners.get(event) ?? []) listener(payload);
     },

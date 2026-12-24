@@ -4,6 +4,7 @@
 // already contract-tested in T0.5, while this suite proves its payloads have a
 // useful, accessible visual representation in the HUD.
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -121,6 +122,11 @@ describe("HUD (FR-5.2)", () => {
     rerender(<HudWindow view={{ kind: "notice", message: "Secure field" }} />);
     expect(screen.getByTestId("hud-window")).toBeVisible();
     act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByTestId("hud-window")).not.toBeVisible();
+  });
+
+  it("fr_5_2_an_idle_hud_starts_hidden_even_when_strict_mode_replays_effects", () => {
+    render(<StrictMode><HudWindow view={{ kind: "idle" }} /></StrictMode>);
     expect(screen.getByTestId("hud-window")).not.toBeVisible();
   });
 

@@ -133,15 +133,16 @@ export function Hud({ view, quickMenuAvailable = false }: { view: HudView; quick
 /** Applies the FR-5.2 idle/notice timeout policy around the visual HUD. */
 export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView; quickMenuAvailable?: boolean }) {
   const [visible, setVisible] = useState(view.kind !== "idle");
-  const isInitialView = useRef(true);
+  // An idle HUD stays hidden until there has been something to show. Only a
+  // shown view sets this, so StrictMode's effect replay cannot consume it.
+  const hasShown = useRef(false);
 
   useEffect(() => {
-    if (view.kind === "idle" && isInitialView.current) {
+    if (view.kind === "idle" && !hasShown.current) {
       syncNativeHudVisibility(false);
-      isInitialView.current = false;
       return;
     }
-    isInitialView.current = false;
+    hasShown.current = true;
 
     if (view.kind !== "idle" && view.kind !== "notice") {
       setVisible(true);
