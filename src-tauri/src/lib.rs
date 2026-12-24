@@ -189,6 +189,29 @@ fn toggle_hotkey_pause(
     Ok(next)
 }
 
+/// Register the persisted toggle shortcut, falling back to the default one. A
+/// combo the OS or the accelerator parser rejects must never abort startup:
+/// the app is still usable by push-to-talk and tray, and the user needs it
+/// running to fix the setting. Returns the combo that is now registered.
+fn register_startup_toggle<E: std::fmt::Display>(
+    combo: &str,
+    register: impl Fn(&str) -> Result<(), E>,
+) -> Option<String> {
+    let default = crate::hotkey::HotkeyConfig::default().toggle_combo;
+    for candidate in [combo, default.as_str()] {
+        match register(candidate) {
+            Ok(()) => return Some(candidate.to_string()),
+            Err(error) => tracing::warn!(
+                code = "HK-PERM",
+                %error,
+                combo = candidate,
+                "toggle shortcut registration failed"
+            ),
+        }
+    }
+    None
+}
+
 /// Build and run the WhisperSpree desktop application.
 pub fn run() {
     // Install the rolling-file tracing subscriber (P-3 redaction) before anything
@@ -225,29 +248,30 @@ pub fn run() {
                 .and_then(|store| store.get().ok())
                 .map(|settings| settings.hotkey.toggle_combo)
                 .unwrap_or_else(|| "Ctrl+Alt+Space".to_string());
-            app.global_shortcut().on_shortcut(
-                toggle_combo.as_str(),
-                move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        if let Some(controller) = &hotkey_controller {
-                            if let Err(error) = controller
-                                .send(crate::hotkey::HotkeyControl::Toggle(Instant::now()))
-                            {
+            register_startup_toggle(&toggle_combo, |combo| {
+                let hotkey_controller = hotkey_controller.clone();
+                app.global_shortcut()
+                    .on_shortcut(combo, move |_app, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            if let Some(controller) = &hotkey_controller {
+                                if let Err(error) = controller
+                                    .send(crate::hotkey::HotkeyControl::Toggle(Instant::now()))
+                                {
+                                    tracing::warn!(
+                                        code = "HK-PERM",
+                                        ?error,
+                                        "global shortcut toggle policy unavailable"
+                                    );
+                                }
+                            } else {
                                 tracing::warn!(
                                     code = "HK-PERM",
-                                    ?error,
                                     "global shortcut toggle policy unavailable"
                                 );
                             }
-                        } else {
-                            tracing::warn!(
-                                code = "HK-PERM",
-                                "global shortcut toggle policy unavailable"
-                            );
                         }
-                    }
-                },
-            )?;
+                    })
+            });
             // Menu-bar controls (FR-5.2). Every action uses the same managed
             // runtime/settings boundaries as IPC, so tray clicks cannot create
             // a second session owner or bypass persisted mode selection.
@@ -396,6 +420,7 @@ mod tests {
     use super::*;
     use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeyControl, HotkeyController, HotkeyMode};
     use std::{
+        cell::RefCell,
         sync::mpsc::{self, RecvTimeoutError},
         time::Duration,
     };
@@ -457,5 +482,35 @@ mod tests {
         assert!(toggle_hotkey_pause(None, &paused).is_err());
         assert!(toggle_hotkey_pause(Some(&HotkeyController::stopped()), &paused).is_err());
         assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ec_1_3_unregistrable_persisted_toggle_falls_back_to_the_default() {
+        let attempts = RefCell::new(Vec::new());
+        // The plugin's own accelerator parser, without touching the OS.
+        let register = |combo: &str| {
+            attempts.borrow_mut().push(combo.to_string());
+            combo
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .map(|_| ())
+        };
+        assert_eq!(
+            register_startup_toggle("not+a+shortcut+", register).as_deref(),
+            Some("Ctrl+Alt+Space")
+        );
+        assert_eq!(
+            *attempts.borrow(),
+            ["not+a+shortcut+", "Ctrl+Alt+Space"],
+            "the persisted combo must be tried first"
+        );
+        assert_eq!(
+            register_startup_toggle("Ctrl+Alt+K", |_| Ok::<_, String>(())).as_deref(),
+            Some("Ctrl+Alt+K")
+        );
+        assert_eq!(
+            register_startup_toggle("Ctrl+Alt+K", |_| Err("refused by the OS")),
+            None,
+            "a total refusal must not abort startup"
+        );
     }
 }
