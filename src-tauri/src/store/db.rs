@@ -28,7 +28,7 @@
 
 use crate::error::Error;
 use rusqlite::Connection;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Every known migration, in ascending version order: `(version, sql)`.
 /// New migrations are appended here — never edit an applied one (§8.1).
@@ -62,6 +62,7 @@ pub fn open(path: &Path) -> Result<Connection, Error> {
 #[cfg(unix)]
 fn restrict_db_file_permissions(path: &Path) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     let mode = std::fs::Permissions::from_mode(0o600);
     std::fs::set_permissions(path, mode.clone())

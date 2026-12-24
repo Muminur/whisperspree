@@ -295,6 +295,8 @@ impl IpcState {
             .expect("the embedded Whisper model manifest must be valid");
         let settings = Arc::new(Mutex::new(settings));
         let runtime = default_dictation_runtime(Arc::clone(&settings), Arc::clone(&key_store));
+        // Only the macOS hotkey startup below mutates `state`.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut state =
             Self::with_model_service_and_runtime(settings, key_store, Arc::new(models), runtime);
         #[cfg(target_os = "macos")]

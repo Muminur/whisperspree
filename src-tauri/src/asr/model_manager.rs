@@ -507,6 +507,7 @@ mod tests {
         assert!(!temp.path().parent().unwrap().join("ggml-tiny.bin").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn ec_1_2_existing_part_symlink_is_rejected_without_truncating_its_target() {
         use std::os::unix::fs::symlink;
@@ -574,6 +575,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn ec_1_3_preexisting_partial_symlink_is_never_followed_or_truncated() {
         use std::os::unix::fs::symlink;
@@ -590,6 +592,7 @@ mod tests {
         assert_eq!(fs::read(victim).unwrap(), b"do not alter");
     }
 
+    #[cfg(unix)]
     #[test]
     fn ec_1_3_final_promotion_replaces_destination_symlink_without_touching_its_target() {
         use std::os::unix::fs::symlink;
