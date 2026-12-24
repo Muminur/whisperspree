@@ -1,7 +1,7 @@
 //! T0.1 — Tauri scaffold contract (RED phase).
 //!
 //! These integration tests are written **before** the scaffold exists
-//! (CLAUDE.md §3, TDD). They read the config files the implementer must
+//! (PRD §17.3, TDD). They read the config files the implementer must
 //! create and assert on their content. Until those files exist, every test
 //! must fail with a clear "…missing — scaffold not implemented (T0.1)"
 //! panic (a missing artifact, NOT a compile error).
@@ -219,13 +219,31 @@ fn scaffold_single_instance_plugin_registered() {
     );
 }
 
+/// PRD §4.1 / FR-1.3: toggle accelerators must use the official global-shortcut
+/// plugin in the same Tauri builder as the single-instance guard.
+#[test]
+fn scaffold_global_shortcut_plugin_registered() {
+    let lib = fs::read_to_string(manifest_dir().join("src/lib.rs"))
+        .expect("T2.1: src-tauri/src/lib.rs must exist");
+    let cargo = fs::read_to_string(manifest_dir().join("Cargo.toml"))
+        .expect("T2.1: src-tauri/Cargo.toml must exist");
+    assert!(
+        lib.contains("tauri_plugin_global_shortcut"),
+        "PRD §4.1 / T2.1: lib.rs must register the global-shortcut plugin"
+    );
+    assert!(
+        cargo.contains("tauri-plugin-global-shortcut"),
+        "PRD §4.1 / T2.1: Cargo.toml must depend on tauri-plugin-global-shortcut"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // CI workflow — §17.5 (Q2) / GATE §15.2
 // ---------------------------------------------------------------------------
 
-/// §17.5 (Q2): CI runs the full §15.2 GATE on a macos-14 runner, fail-fast off.
+/// §17.5 (Q2): CI runs the full §15.2 GATE on a macos-15 runner, fail-fast off.
 #[test]
-fn scaffold_ci_workflow_runs_gate_on_macos14() {
+fn scaffold_ci_workflow_runs_gate_on_macos15() {
     let path = repo_root().join(".github/workflows/ci.yml");
     let yml = fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
@@ -234,7 +252,7 @@ fn scaffold_ci_workflow_runs_gate_on_macos14() {
         )
     });
     for needle in [
-        "macos-14",
+        "macos-15",
         "pnpm typecheck",
         "pnpm test",
         "cargo fmt",
@@ -270,5 +288,35 @@ fn scaffold_vite_dev_server_port_1420() {
     assert!(
         cfg.contains("strictPort"),
         "§4.1 / T0.1: Vite must set strictPort so Tauri's fixed devUrl matches"
+    );
+}
+
+#[test]
+fn scaffold_autostart_plugin_registered() {
+    let lib = fs::read_to_string(manifest_dir().join("src/lib.rs"))
+        .expect("T2.6: src-tauri/src/lib.rs must exist");
+    let cargo = fs::read_to_string(manifest_dir().join("Cargo.toml"))
+        .expect("T2.6: src-tauri/Cargo.toml must exist");
+    assert!(
+        lib.contains("tauri_plugin_autostart"),
+        "PRD §4.1 / T2.6: lib.rs must register the autostart plugin"
+    );
+    assert!(
+        cargo.contains("tauri-plugin-autostart"),
+        "PRD §4.1 / T2.6: Cargo.toml must declare tauri-plugin-autostart"
+    );
+}
+
+#[test]
+fn t2_6_tray_launch_at_login_toggles_the_real_autostart_registration() {
+    let lib =
+        fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("T2.6: src/lib.rs must exist");
+    assert!(
+        lib.contains("autolaunch()"),
+        "the launch-at-login tray action must drive the real autostart registration, not only persist a setting"
+    );
+    assert!(
+        lib.contains(".toggle()") || (lib.contains(".enable()") && lib.contains(".disable()")),
+        "launch-at-login must be a true toggle (enable AND disable paths)"
     );
 }
