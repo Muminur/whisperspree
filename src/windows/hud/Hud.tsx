@@ -178,12 +178,12 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
   const [language, setLanguage] = useState<string>();
   const [translation, setTranslation] = useState<string>();
   const [quickMenuAvailable, setQuickMenuAvailable] = useState(false);
+  // True while an `app:error` code is on screen with its timer running.
   const errorActive = useRef(false);
-  const recoverableErrorActive = useRef(false);
+  // True while the latest `session:state` says the mic is being listened to.
+  const sessionListening = useRef(false);
   const noticeActive = useRef(false);
   const noticeSessionId = useRef<string>();
-  const currentSessionId = useRef<string>();
-  const errorSessionId = useRef<string>();
   const errorTimer = useRef<number>();
   const noticeTimer = useRef<number>();
 
@@ -212,19 +212,18 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
         .catch(() => undefined);
     };
 
+    // Call before showing anything that supersedes an error, so the error's
+    // timer cannot overwrite that newer view later.
+    const dismissError = () => {
+      errorActive.current = false;
+      window.clearTimeout(errorTimer.current);
+    };
+
     subscribe<SessionStatePayload>("session:state", ({ state, engine: nextEngine, notice, sessionId }) => {
-      currentSessionId.current = sessionId;
-      if (
-        recoverableErrorActive.current
-        && errorSessionId.current === sessionId
-        && state !== "listening"
-      ) {
-        recoverableErrorActive.current = false;
-        errorActive.current = false;
-        if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
-      }
+      sessionListening.current = state === "listening" && !notice;
       if (nextEngine) setEngine(nextEngine);
       if (notice) {
+        dismissError();
         noticeActive.current = true;
         noticeSessionId.current = sessionId;
         setView({ kind: "notice", message: notice });
@@ -232,22 +231,25 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
         noticeTimer.current = window.setTimeout(() => { noticeActive.current = false; }, NOTICE_HIDE_MS);
       }
       else if (state === "listening") {
+        dismissError();
         noticeActive.current = false;
-        errorActive.current = false;
-        recoverableErrorActive.current = false;
         noticeSessionId.current = undefined;
-        errorSessionId.current = undefined;
         if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current);
-        if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
         setView({ kind: "listening", level, partial, engine: nextEngine ?? engine, language, translation });
       }
       else if (noticeActive.current && noticeSessionId.current === sessionId) return;
-      else if (state === "injecting") setView({ kind: "injecting" });
-      else if (state === "error") setView({ kind: "error", code: "SESSION" });
+      // A dead session's trailing idle must not wipe its own failure code.
       else if (state === "idle" || state === "cancelled") {
         if (!errorActive.current) setView({ kind: "idle" });
       }
-      else setView({ kind: "processing" });
+      // The specific app:error code beats the generic session one.
+      else if (state === "error") {
+        if (!errorActive.current) setView({ kind: "error", code: "SESSION" });
+      }
+      else {
+        dismissError();
+        setView({ kind: state === "injecting" ? "injecting" : "processing" });
+      }
     });
     subscribe<AudioLevelPayload>("audio:level", ({ rms, peak }) => {
       const nextLevel = Math.max(0, Math.min(1, Math.max(rms, peak)));
@@ -263,28 +265,28 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
       setView((current) => current.kind === "listening" ? { ...current, language: code } : current);
     });
     subscribe<PostprocessDonePayload>("postprocess:done", ({ fallbackUsed }) => {
-      if (fallbackUsed) setView({ kind: "notice", message: "Offline cleanup applied", fallback: true });
+      if (!fallbackUsed) return;
+      dismissError();
+      setView({ kind: "notice", message: "Offline cleanup applied", fallback: true });
     });
     subscribe<InjectDonePayload>("inject:done", () => {
+      dismissError();
       setView({ kind: "injecting" });
       setQuickMenuAvailable(true);
       window.setTimeout(() => setQuickMenuAvailable(false), NOTICE_HIDE_MS);
     });
-    subscribe<AppErrorPayload>("app:error", ({ code, recoverable }) => {
+    subscribe<AppErrorPayload>("app:error", ({ code }) => {
+      dismissError();
       errorActive.current = true;
-      recoverableErrorActive.current = recoverable;
-      errorSessionId.current = currentSessionId.current;
-      if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
       setView({ kind: "error", code });
       errorTimer.current = window.setTimeout(() => {
-        if (recoverable && currentSessionId.current !== errorSessionId.current) return;
         errorActive.current = false;
-        recoverableErrorActive.current = false;
-        if (recoverable) {
-          setView({ kind: "listening", level, partial, engine, language, translation });
-        } else {
-          setView({ kind: "idle" });
-        }
+        // Only a session that is still listening goes back to listening.
+        setView(
+          sessionListening.current
+            ? { kind: "listening", level, partial, engine, language, translation }
+            : { kind: "idle" },
+        );
       }, NOTICE_HIDE_MS);
     });
 

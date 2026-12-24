@@ -14,6 +14,18 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Render the event-driven HUD over an in-memory §9.2 transport. */
+function renderEventHud() {
+  const listeners = new Map<string, (payload: unknown) => void>();
+  const eventListener = async <T,>(name: string, handler: (event: { payload: T }) => void) => {
+    listeners.set(name, (payload) => handler({ payload: payload as T }));
+    return () => listeners.delete(name);
+  };
+  const utils = render(<HudEventWindow eventListener={eventListener as never} />);
+  const emit = (name: string, payload: unknown) => listeners.get(name)?.(payload);
+  return { ...utils, emit };
+}
+
 describe("HUD (FR-5.2)", () => {
   it("fr_5_2_listening_renders_a_12_bar_live_meter_partial_and_active_badges", () => {
     render(
@@ -189,6 +201,97 @@ describe("HUD (FR-5.2)", () => {
     });
     act(() => vi.advanceTimersByTime(4000));
     expect(screen.getByRole("status", { name: "Idle", hidden: true })).toBeInTheDocument();
+  });
+});
+
+// Payloads and ordering as the Rust pipeline emits them: `emit_start_failure`
+// and the capture/service failure paths send state error → app:error → state
+// idle for one session; a failed model download sends app:error alone.
+describe("HUD error lifecycle (FR-1.1 / §9.2)", () => {
+  const micDev = { code: "MIC-DEV", message: "no input device", recoverable: true };
+
+  it("fr_1_1_start_failure_keeps_its_code_for_four_seconds_through_the_trailing_idle", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "error", sessionId: "s1", engine: "unknown" });
+      emit("app:error", micDev);
+      emit("session:state", { state: "idle", sessionId: "s1", engine: "unknown" });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("MIC-DEV");
+    act(() => vi.advanceTimersByTime(3999));
+    expect(screen.getByRole("alert")).toHaveTextContent("MIC-DEV");
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole("status", { name: "Idle" })).toBeInTheDocument();
+  });
+
+  it("fr_1_1_capture_failure_mid_dictation_shows_the_code_then_returns_to_idle", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "local" });
+      emit("session:state", { state: "error", sessionId: "s1", engine: "unknown" });
+      emit("app:error", micDev);
+      emit("session:state", { state: "idle", sessionId: "s1", engine: "unknown" });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("MIC-DEV");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("status", { name: "Listening", hidden: true })).toBeNull();
+    expect(screen.getByRole("status", { name: "Idle" })).toBeInTheDocument();
+  });
+
+  it("fr_1_1_recoverable_error_without_a_live_session_never_fakes_listening", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("app:error", { code: "NET-STREAM", message: "download failed", recoverable: true });
+    });
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("status", { name: "Listening", hidden: true })).toBeNull();
+    expect(screen.getByRole("status", { name: "Idle" })).toBeInTheDocument();
+  });
+
+  it("fr_1_1_error_is_dismissed_on_time_even_when_another_session_has_reported", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1" });
+      emit("session:state", { state: "idle", sessionId: "s1" });
+      emit("app:error", { code: "DB-IO", message: "write failed", recoverable: true });
+      emit("session:state", { state: "idle", sessionId: "s2" });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("DB-IO");
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.queryByRole("alert", { hidden: true })).toBeNull();
+  });
+
+  it("fr_1_1_generic_session_error_state_does_not_replace_a_specific_code", async () => {
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("app:error", micDev);
+      emit("session:state", { state: "error", sessionId: "s1" });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("MIC-DEV");
+  });
+
+  it("fr_1_1_a_view_that_replaces_the_error_also_cancels_its_timer", async () => {
+    vi.useFakeTimers();
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("app:error", { code: "LLM-TIMEOUT", message: "slow", recoverable: true });
+      emit("postprocess:done", { fallbackUsed: true });
+    });
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByRole("status", { name: "Notice", hidden: true })).toHaveTextContent(
+      "Offline cleanup applied",
+    );
+
+    await act(async () => {
+      emit("app:error", { code: "LLM-TIMEOUT", message: "slow", recoverable: true });
+      emit("inject:done", { sessionId: "s1", method: "paste" });
+    });
+    act(() => vi.advanceTimersByTime(4000));
+    expect(screen.getByRole("status", { name: "Injecting", hidden: true })).toBeInTheDocument();
   });
 });
 
