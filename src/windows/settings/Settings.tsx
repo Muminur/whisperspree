@@ -3,7 +3,7 @@
 // The remaining tabs arrive with their owning tasks (T4/T5/T6); this slice
 // makes the §8.3 `mode` key reachable so auto/local/cloud is user-selectable.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getSettings, updateSettings, type Settings } from "../../lib/ipc";
 
 const MODES = ["auto", "local", "cloud"] as const;
@@ -14,12 +14,19 @@ export function Settings({ get = getSettings, save = updateSettings }: {
 }) {
   const [mode, setMode] = useState<string>("auto");
   const [error, setError] = useState<string | null>(null);
+  // The mode last known to be stored, which a failed save falls back to.
+  const persisted = useRef("auto");
+  const latestChange = useRef(0);
+  // Saves run one at a time, so the store ends up with the last choice made.
+  const saving = useRef(Promise.resolve());
 
   useEffect(() => {
     let active = true;
     get()
       .then((s) => {
-        if (active) setMode(s.mode);
+        if (!active) return;
+        persisted.current = s.mode;
+        setMode(s.mode);
       })
       .catch(() => {
         if (active) setError("Settings could not be loaded.");
@@ -30,12 +37,24 @@ export function Settings({ get = getSettings, save = updateSettings }: {
   }, [get]);
 
   const changeMode = (next: string) => {
-    const previous = mode;
+    const change = ++latestChange.current;
     setMode(next);
-    save({ mode: next }).catch(() => {
-      setMode(previous);
-      setError("Mode change could not be saved.");
-    });
+    saving.current = saving.current
+      .then(async () => save({ mode: next }))
+      .then(
+        (settings) => {
+          persisted.current = settings.mode ?? next;
+          // A newer choice is still on its way to the store; leave it shown.
+          if (change !== latestChange.current) return;
+          setMode(persisted.current);
+          setError(null);
+        },
+        () => {
+          if (change !== latestChange.current) return;
+          setMode(persisted.current);
+          setError("Mode change could not be saved.");
+        },
+      );
   };
 
   return (
