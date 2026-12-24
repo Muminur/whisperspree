@@ -49,5 +49,6 @@ test("fr_5_2_hud_notice_state_shows_the_notice_message", async ({ page }) => {
   await openHud(page);
 
   await emit(page, { sessionId: "session-2", state: "listening", notice: "Didn't catch anything" });
+  await expect(page.getByTestId("hud-window")).toBeVisible();
   await expect(page.getByTestId("hud-window")).toContainText("Didn't catch anything");
 });
