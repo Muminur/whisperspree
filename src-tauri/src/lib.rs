@@ -58,6 +58,11 @@ impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
                 ));
             }
         }
+        if state == SessionState::Listening {
+            if let Some(controller) = &self.hotkey_controller {
+                let _ = controller.send(crate::hotkey::HotkeyControl::SessionBecameActive);
+            }
+        }
         let state = match state {
             SessionState::Idle => events::SessionState::Idle,
             SessionState::Listening => events::SessionState::Listening,

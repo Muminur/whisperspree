@@ -229,6 +229,7 @@ fn fr_1_3_session_event_bridge_reports_idle_and_speech_to_hotkey_policy() {
     assert!(session.contains("fn session_became_idle") && session.contains("fn speech_observed"));
     assert!(
         shell.contains("HotkeyControl::SessionBecameIdle")
+            && shell.contains("HotkeyControl::SessionBecameActive")
             && shell.contains("mark_speech_observed"),
         "production event sink must feed coordinator lifecycle signals back to hotkey policy"
     );

@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 pub const DEBOUNCE: Duration = Duration::from_millis(250);
 /// A speech-less PTT hold shorter than this is an accidental tap (FR-1.3).
 pub const ACCIDENTAL_TAP: Duration = Duration::from_millis(200);
+/// How long a stopped or cancelled session may go without confirming `Idle`
+/// before a fresh activation is accepted anyway. Deliberately longer than a slow
+/// local decode, so it only fires when the confirmation was lost.
+pub const IDLE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Small, platform-neutral subset of keys accepted by the v1 hotkey manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +145,9 @@ pub enum HotkeyAction {
 pub enum HotkeyControl {
     Rebind(HotkeyConfig),
     SetPermission(PermissionState),
+    /// The runtime is recording, whether or not this manager started it (tray
+    /// start, or a cloud fallback that resumes listening after a stop).
+    SessionBecameActive,
     SessionBecameIdle(Instant),
     Toggle(Instant),
     SpeechObserved,
@@ -175,7 +182,13 @@ pub struct HotkeyManager {
     ptt_started_at: Option<Instant>,
     speech_observed: bool,
     speech_signal: Arc<AtomicBool>,
+    /// The key whose release ends the current session.
     active_ptt_key: Option<Key>,
+    /// PTT key that already triggered an action and is still physically down.
+    /// Its further presses are auto-repeat, whatever the session does meanwhile.
+    held_ptt_key: Option<Key>,
+    /// When the pending stop/cancel was emitted.
+    awaiting_idle_since: Option<Instant>,
     last_session_end: Option<Instant>,
 }
 
@@ -235,6 +248,8 @@ impl HotkeyManager {
             speech_observed: false,
             speech_signal,
             active_ptt_key: None,
+            held_ptt_key: None,
+            awaiting_idle_since: None,
             last_session_end: None,
         }
     }
@@ -253,9 +268,13 @@ impl HotkeyManager {
     /// persistent degraded warning without starting a session.
     pub fn set_permission(&mut self, permission: PermissionState) {
         self.permission = permission;
-        if permission != PermissionState::Granted && self.phase == SessionPhase::Active {
-            self.emit(HotkeyAction::Cancel);
-            self.finish();
+        if permission != PermissionState::Granted {
+            // Key releases are no longer observable.
+            self.held_ptt_key = None;
+            if self.phase == SessionPhase::Active {
+                self.emit(HotkeyAction::Cancel);
+                self.finish(Instant::now());
+            }
         }
     }
 
@@ -275,6 +294,10 @@ impl HotkeyManager {
             HotkeyControl::Rebind(config) => self.rebind(config),
             HotkeyControl::SetPermission(permission) => {
                 self.set_permission(permission);
+                Ok(())
+            }
+            HotkeyControl::SessionBecameActive => {
+                self.session_became_active();
                 Ok(())
             }
             HotkeyControl::SessionBecameIdle(now) => {
@@ -298,51 +321,82 @@ impl HotkeyManager {
     /// from the end of the previous session.
     pub fn session_became_idle(&mut self, now: Instant) {
         self.phase = SessionPhase::Idle;
+        self.active_ptt_key = None;
+        self.awaiting_idle_since = None;
         self.last_session_end = Some(now);
+    }
+
+    /// Follow a session that is recording although this manager believes it is
+    /// stopped or never started it. If the PTT key is still down its release
+    /// stops the session; otherwise the next PTT press does.
+    pub fn session_became_active(&mut self) {
+        if self.phase != SessionPhase::Active {
+            self.phase = SessionPhase::Active;
+            self.active_ptt_key = self.held_ptt_key;
+            self.awaiting_idle_since = None;
+        }
     }
 
     /// Handle a raw PTT/Escape edge. This method is deterministic given `now`,
     /// keeping the debounce and accidental-tap rules testable without sleeping.
     pub fn handle(&mut self, event: KeyEvent, now: Instant) {
+        if !event.pressed && self.held_ptt_key == Some(event.key) {
+            self.held_ptt_key = None;
+        }
         if self.is_degraded() {
             return;
         }
 
         if event.pressed && event.key == Key::Escape {
-            if self.config.esc_cancels && self.phase == SessionPhase::Active {
+            // Also honoured before Idle is confirmed: the runtime may still be
+            // recording, and Escape must always be able to end that.
+            if self.config.esc_cancels && self.phase != SessionPhase::Idle {
                 self.emit(HotkeyAction::Cancel);
-                self.finish();
+                if self.phase == SessionPhase::Active {
+                    self.finish(now);
+                }
             }
             return;
         }
 
-        if self.config.mode != HotkeyMode::PushToTalk {
+        if !event.pressed {
+            // Matched against the key that started the session, not the current
+            // binding, so a live rebind cannot swallow the release.
+            if self.phase == SessionPhase::Active && self.active_ptt_key == Some(event.key) {
+                let accidental = !self.speech_observed
+                    && !self.speech_signal.load(Ordering::Acquire)
+                    && self.ptt_started_at.is_some_and(|started| {
+                        now.saturating_duration_since(started) < ACCIDENTAL_TAP
+                    });
+                self.emit(if accidental {
+                    HotkeyAction::CancelSilent
+                } else {
+                    HotkeyAction::Stop
+                });
+                self.finish(now);
+            }
             return;
         }
 
-        if event.pressed && event.key == self.config.push_to_talk_key {
-            if self.phase == SessionPhase::Idle && !self.in_debounce(now) {
-                self.phase = SessionPhase::Active;
-                self.ptt_started_at = Some(now);
-                self.speech_signal.store(false, Ordering::Release);
-                self.active_ptt_key = Some(event.key);
-                self.emit(HotkeyAction::Start);
-            }
-        } else if !event.pressed
-            && self.phase == SessionPhase::Active
-            && self.active_ptt_key == Some(event.key)
+        if self.config.mode != HotkeyMode::PushToTalk
+            || event.key != self.config.push_to_talk_key
+            || self.held_ptt_key == Some(event.key)
         {
-            let accidental = !self.speech_observed
-                && !self.speech_signal.load(Ordering::Acquire)
-                && self
-                    .ptt_started_at
-                    .is_some_and(|started| now.saturating_duration_since(started) < ACCIDENTAL_TAP);
-            self.emit(if accidental {
-                HotkeyAction::CancelSilent
-            } else {
-                HotkeyAction::Stop
-            });
-            self.finish();
+            return;
+        }
+        if self.can_start(now) {
+            self.phase = SessionPhase::Active;
+            self.ptt_started_at = Some(now);
+            self.speech_signal.store(false, Ordering::Release);
+            self.active_ptt_key = Some(event.key);
+            self.held_ptt_key = Some(event.key);
+            self.emit(HotkeyAction::Start);
+        } else if self.phase == SessionPhase::Active && self.active_ptt_key.is_none() {
+            // No key release will end this session (toggle start followed by a
+            // rebind, tray start, or resumed fallback), so the press does.
+            self.held_ptt_key = Some(event.key);
+            self.emit(HotkeyAction::Stop);
+            self.finish(now);
         }
     }
 
@@ -355,10 +409,20 @@ impl HotkeyManager {
         }
         if self.phase == SessionPhase::Active {
             self.emit(HotkeyAction::Stop);
-            self.finish();
-        } else if self.phase == SessionPhase::Idle && !self.in_debounce(now) {
+            self.finish(now);
+        } else if self.can_start(now) {
             self.phase = SessionPhase::Active;
             self.emit(HotkeyAction::Start);
+        }
+    }
+
+    fn can_start(&self, now: Instant) -> bool {
+        match self.phase {
+            SessionPhase::Idle => !self.in_debounce(now),
+            SessionPhase::Active => false,
+            SessionPhase::AwaitingIdle => self.awaiting_idle_since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= IDLE_CONFIRMATION_TIMEOUT
+            }),
         }
     }
 
@@ -379,8 +443,9 @@ impl HotkeyManager {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, now: Instant) {
         self.phase = SessionPhase::AwaitingIdle;
+        self.awaiting_idle_since = Some(now);
         self.ptt_started_at = None;
         self.speech_observed = false;
         self.speech_signal.store(false, Ordering::Release);
