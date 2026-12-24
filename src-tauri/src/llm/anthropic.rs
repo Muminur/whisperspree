@@ -60,7 +60,7 @@ impl AnthropicProcessor {
         Ok(Self {
             transport: Box::new(HttpsTransport {
                 api_key: api_key.into(),
-                network: NetworkGuard::new().map_err(|e| Error::LlmTimeout(e.to_string()))?,
+                network: NetworkGuard::for_api().map_err(|e| Error::LlmTimeout(e.to_string()))?,
             }),
             timeout,
         })
