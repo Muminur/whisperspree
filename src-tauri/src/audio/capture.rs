@@ -6,7 +6,7 @@
 
 use std::{
     cell::UnsafeCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -339,41 +339,48 @@ impl CaptureStream {
     pub fn stop(self) {}
 }
 
-fn dedupe_names(names: impl Iterator<Item = String>) -> Vec<(String, usize)> {
-    let mut seen = HashMap::<String, usize>::new();
-    let mut out = Vec::new();
-
-    for name in names {
-        let idx = seen.entry(name.clone()).or_insert(0);
-        let id_suffix = if *idx == 0 {
-            String::new()
-        } else {
-            format!("#{idx}")
-        };
-        *idx += 1;
-        out.push((format!("{name}{id_suffix}"), *idx));
-    }
-
-    out
+/// Device IDs for the enumerated names: the name itself, suffixed `#n` for
+/// repeats. Real names may contain `#`, so a suffix that spells another
+/// device's name is skipped to keep IDs unique.
+fn device_ids(names: &[String]) -> Vec<String> {
+    let real_names: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut suffixes = HashMap::<&str, usize>::new();
+    names
+        .iter()
+        .map(|name| match suffixes.get_mut(name.as_str()) {
+            None => {
+                suffixes.insert(name, 0);
+                name.clone()
+            }
+            Some(suffix) => loop {
+                *suffix += 1;
+                let id = format!("{name}#{suffix}");
+                if !real_names.contains(id.as_str()) {
+                    break id;
+                }
+            },
+        })
+        .collect()
 }
 
 fn canonicalize_device_names(
     names: Vec<String>,
     default_name: Option<&str>,
 ) -> Vec<AudioInputDevice> {
-    let deduped = dedupe_names(names.into_iter());
+    // cpal exposes no comparable device identity, so among identically named
+    // devices the first one is flagged.
+    let default_index = names
+        .iter()
+        .position(|name| default_name == Some(name.as_str()));
 
-    let mut devices: Vec<AudioInputDevice> = deduped
+    let mut devices: Vec<AudioInputDevice> = device_ids(&names)
         .into_iter()
-        .map(|(id, occurrence)| {
-            let name = id
-                .split_once('#')
-                .map(|(base, _)| base.to_string())
-                .unwrap_or_else(|| id.clone());
-
-            let default = default_name == Some(name.as_str()) && occurrence == 1;
-
-            AudioInputDevice { id, name, default }
+        .zip(names)
+        .enumerate()
+        .map(|(index, (id, name))| AudioInputDevice {
+            id,
+            name,
+            default: default_index == Some(index),
         })
         .collect();
 
@@ -528,22 +535,30 @@ fn resolve_input_device(
             .ok_or_else(|| "no default input device is available".to_string());
     };
 
-    let mut seen = HashMap::<String, usize>::new();
-    for device in host.input_devices().map_err(|error| error.to_string())? {
-        let name = device.name().map_err(|error| error.to_string())?;
-        let occurrence = seen.entry(name.clone()).or_insert(0);
-        let id = if *occurrence == 0 {
-            name
-        } else {
-            format!("{name}#{occurrence}")
-        };
-        *occurrence += 1;
-        if id == requested_id {
-            return Ok(device);
-        }
-    }
+    let mut devices: Vec<cpal::Device> = host
+        .input_devices()
+        .map_err(|error| error.to_string())?
+        .collect();
+    find_device_index(devices.iter().map(DeviceTrait::name), requested_id)
+        .map(|index| devices.swap_remove(index))
+        .ok_or_else(|| format!("input device '{requested_id}' is unavailable"))
+}
 
-    Err(format!("input device '{requested_id}' is unavailable"))
+/// Position of the device with `requested_id` among the enumerated names.
+/// Devices whose name cannot be read are skipped, exactly as
+/// [`list_input_devices`] skips them.
+fn find_device_index<E>(
+    names: impl Iterator<Item = Result<String, E>>,
+    requested_id: &str,
+) -> Option<usize> {
+    let (positions, names): (Vec<usize>, Vec<String>) = names
+        .enumerate()
+        .filter_map(|(position, name)| name.ok().map(|name| (position, name)))
+        .unzip();
+    let found = device_ids(&names)
+        .iter()
+        .position(|id| id == requested_id)?;
+    Some(positions[found])
 }
 
 #[cfg(test)]
@@ -582,6 +597,56 @@ mod tests {
         assert!(devices[0].default);
         assert!(!devices[1].default);
         assert!(!devices[2].default);
+    }
+
+    #[test]
+    fn fr_1_1_device_names_containing_a_hash_are_kept_whole_and_get_unique_ids() {
+        let devices = canonicalize_device_names(
+            vec!["USB Audio #2".to_string(), "Built-in".to_string()],
+            Some("USB Audio #2"),
+        );
+        assert_eq!(devices[0].id, "USB Audio #2");
+        assert_eq!(devices[0].name, "USB Audio #2");
+        assert!(devices[0].default);
+
+        let names = ["Mic", "Mic", "Mic#1"].map(String::from).to_vec();
+        let devices = canonicalize_device_names(names, None);
+        let mut listed: Vec<(&str, &str)> = devices
+            .iter()
+            .map(|device| (device.id.as_str(), device.name.as_str()))
+            .collect();
+        listed.sort_unstable();
+        // The device really called "Mic#1" keeps that ID; the repeat skips it.
+        assert_eq!(
+            listed,
+            [("Mic", "Mic"), ("Mic#1", "Mic#1"), ("Mic#2", "Mic")]
+        );
+    }
+
+    #[test]
+    fn fr_1_1_every_listed_device_id_selects_its_own_device() {
+        let names = ["Mic", "Mic", "Mic#1"];
+        for (id, position) in [("Mic", 0), ("Mic#2", 1), ("Mic#1", 2)] {
+            let enumerated = names.iter().map(|name| Ok::<_, ()>(name.to_string()));
+            assert_eq!(find_device_index(enumerated, id), Some(position), "{id}");
+        }
+    }
+
+    #[test]
+    fn fr_1_1_a_device_with_an_unreadable_name_does_not_block_selection() {
+        let names = [
+            Err("disconnected"),
+            Ok("USB Microphone".to_string()),
+            Ok("USB Microphone".to_string()),
+        ];
+        assert_eq!(
+            find_device_index(names.clone().into_iter(), "USB Microphone"),
+            Some(1)
+        );
+        assert_eq!(
+            find_device_index(names.into_iter(), "USB Microphone#1"),
+            Some(2)
+        );
     }
 
     #[test]
