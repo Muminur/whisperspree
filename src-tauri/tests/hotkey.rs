@@ -501,3 +501,74 @@ fn listening_confirmation_of_a_ptt_start_keeps_release_semantics() {
         vec![HotkeyAction::Start, HotkeyAction::CancelSilent]
     );
 }
+
+#[test]
+fn pausing_hotkeys_is_reversible_and_does_not_discard_the_dictation() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    manager
+        .apply_control(HotkeyControl::SetPaused(true))
+        .unwrap();
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(1));
+    manager.session_became_idle(start + Duration::from_secs(1));
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(2),
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(3));
+    assert!(collected(&receiver).is_empty());
+    // A user pause is not a missing permission.
+    assert!(!manager.is_degraded());
+
+    manager
+        .apply_control(HotkeyControl::SetPaused(false))
+        .unwrap();
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(4),
+    );
+    assert_eq!(collected(&receiver), vec![HotkeyAction::Start]);
+}
+
+#[test]
+fn permission_recovery_does_not_undo_a_user_pause() {
+    let (mut manager, receiver) = manager();
+    for control in [
+        HotkeyControl::SetPaused(true),
+        HotkeyControl::SetPermission(PermissionState::Denied),
+        HotkeyControl::SetPermission(PermissionState::Granted),
+    ] {
+        manager.apply_control(control).unwrap();
+    }
+    manager.handle(KeyEvent::down(Key::AltRight), Instant::now());
+    assert!(collected(&receiver).is_empty());
+}
+
+#[test]
+fn escape_is_rejected_as_a_ptt_key() {
+    assert!(HotkeyConfig::from_wire("push_to_talk", "Escape", "Ctrl+Alt+Space", true).is_err());
+}
+
+#[test]
+fn invalid_wire_values_name_the_actual_problem() {
+    let mode = HotkeyConfig::from_wire("hold", "AltRight", "Ctrl+Alt+Space", true).unwrap_err();
+    assert_eq!(
+        mode,
+        whisperspree_lib::hotkey::HotkeyError::InvalidMode("hold".into())
+    );
+    assert_eq!(mode.to_string(), "unknown hotkey mode \"hold\"");
+    let key = HotkeyConfig::from_wire("push_to_talk", "F13", "Ctrl+Alt+Space", true).unwrap_err();
+    assert_eq!(
+        key,
+        whisperspree_lib::hotkey::HotkeyError::UnsupportedKey("F13".into())
+    );
+    assert_eq!(
+        key.to_string(),
+        "\"F13\" is not a supported push-to-talk key"
+    );
+}

@@ -105,6 +105,12 @@ pub fn accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) != 0 }
 }
 
+/// Whether Input Monitoring is granted. Never prompts.
+pub fn input_monitoring_granted() -> bool {
+    // SAFETY: no arguments; bool return per CoreGraphics CGEvent.h.
+    unsafe { CGPreflightListenEventAccess() }
+}
+
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_FOCUSED_ELEMENT: &str = "AXFocusedUIElement";
 const K_AX_ROLE: &str = "AXRole";
@@ -185,8 +191,7 @@ impl crate::state::PermissionProbe for MacPermissionProbe {
         }
     }
     fn input_monitoring(&self) -> crate::ipc::commands::PermissionState {
-        // SAFETY: no arguments; bool return per CoreGraphics CGEvent.h.
-        if unsafe { CGPreflightListenEventAccess() } {
+        if input_monitoring_granted() {
             crate::ipc::commands::PermissionState::Granted
         } else {
             crate::ipc::commands::PermissionState::Denied
