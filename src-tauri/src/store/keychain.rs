@@ -163,7 +163,7 @@ impl KeyStore for KeyringStore {
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|e| crate::store::db_io("opening keychain entry", e))?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
+            Ok(secret) => Ok(Some(register_loaded(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(crate::store::db_io("reading keychain entry", e)),
         }
@@ -179,16 +179,36 @@ impl KeyStore for KeyringStore {
     }
 }
 
+/// Register a secret read back from the keychain with the P-3 redactor: a key
+/// saved in an earlier run never passes through [`set_api_key`] in this one.
+fn register_loaded(secret: String) -> String {
+    crate::error::register_secret(&secret);
+    secret
+}
+
 /// §9.1 `set_api_key` command logic: resolve `provider` to its account name
-/// and delegate to `ks`. The Tauri `#[tauri::command]` wrapper + registration
-/// is T0.5.
+/// and delegate to `ks`. The secret is trimmed (a pasted newline would end up
+/// inside the auth header); a blank one is `DB-IO` and leaves the stored key
+/// alone. It is registered for redaction first, so a backend error that echoes
+/// it is masked. The Tauri `#[tauri::command]` wrapper + registration is T0.5.
 pub fn set_api_key(ks: &dyn KeyStore, provider: Provider, secret: &str) -> Result<(), Error> {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err(crate::store::db_io(
+            "set_api_key",
+            "the key is blank; nothing was saved",
+        ));
+    }
+    crate::error::register_secret(secret);
     ks.set(provider.account_name(), secret)
 }
 
-/// §9.1 `has_api_key` command logic.
+/// §9.1 `has_api_key` command logic. A blank stored value counts as absent,
+/// as it does for the engines that use the key.
 pub fn has_api_key(ks: &dyn KeyStore, provider: Provider) -> Result<bool, Error> {
-    Ok(ks.get(provider.account_name())?.is_some())
+    Ok(ks
+        .get(provider.account_name())?
+        .is_some_and(|secret| !secret.trim().is_empty()))
 }
 
 /// §9.1 `delete_api_key` command logic.
@@ -235,6 +255,45 @@ mod tests {
         assert!(!has_api_key(&ks, Provider::Deepgram).unwrap());
         set_api_key(&ks, Provider::Deepgram, "dg-secret").unwrap();
         assert!(has_api_key(&ks, Provider::Deepgram).unwrap());
+    }
+
+    /// AC: §9.1 `set_api_key` — a pasted key is stored without its surrounding
+    /// whitespace, which would otherwise end up inside the auth header.
+    #[test]
+    fn set_api_key_stores_the_trimmed_secret() {
+        let ks = InMemoryKeyStore::new();
+        set_api_key(&ks, Provider::Anthropic, " sk-ant-abc\n").unwrap();
+        assert_eq!(
+            ks.get(Provider::Anthropic.account_name()).unwrap(),
+            Some("sk-ant-abc".to_string())
+        );
+    }
+
+    /// AC: §9.1 `set_api_key` — a blank value is not a key: it is refused
+    /// without touching the one already stored.
+    #[test]
+    fn set_api_key_refuses_a_blank_secret_and_keeps_the_stored_one() {
+        let ks = InMemoryKeyStore::new();
+        set_api_key(&ks, Provider::Deepgram, "dg-secret").unwrap();
+
+        for blank in ["", "  \n\t"] {
+            let err = set_api_key(&ks, Provider::Deepgram, blank).expect_err("blank key");
+            assert_eq!(err.code(), "DB-IO");
+        }
+
+        assert_eq!(
+            ks.get(Provider::Deepgram.account_name()).unwrap(),
+            Some("dg-secret".to_string())
+        );
+    }
+
+    /// AC: §9.1 `has_api_key` — agrees with the engines, which treat a blank
+    /// stored value as no key.
+    #[test]
+    fn has_api_key_is_false_for_a_blank_stored_value() {
+        let ks = InMemoryKeyStore::new();
+        ks.set(Provider::Deepgram.account_name(), "  \n").unwrap();
+        assert!(!has_api_key(&ks, Provider::Deepgram).unwrap());
     }
 
     /// AC: §9.1 `delete_api_key` — removes the secret so a subsequent
@@ -300,7 +359,31 @@ mod tests {
             ks.get(account).expect("keyring get"),
             Some("probe-secret-value".to_string())
         );
+        assert_eq!(crate::error::redact("probe-secret-value"), "[REDACTED]");
         ks.delete(account).expect("keyring delete");
         assert_eq!(ks.get(account).expect("keyring get after delete"), None);
+    }
+
+    /// AC: §12 P-3 — a key saved through the app is redacted even where it
+    /// appears bare, with no `Token`/`sk-ant-` shape around it.
+    #[test]
+    fn a_saved_key_is_redacted_without_a_recognisable_shape() {
+        let ks = InMemoryKeyStore::new();
+        let key = "5d41402abc4b2a76b9719d911017c5925d41402a";
+        set_api_key(&ks, Provider::Deepgram, key).unwrap();
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(key), "saved key leaked: {out}");
+    }
+
+    /// AC: §12 P-3 — a key saved in an earlier run never passes through
+    /// `set_api_key` in this one; reading it back registers it too.
+    #[test]
+    fn a_key_read_back_from_the_keychain_is_redacted() {
+        let key = "7c211433f02071597741e6ff5a8ea34789abbf43";
+        assert_eq!(register_loaded(key.to_string()), key);
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(key), "loaded key leaked: {out}");
     }
 }

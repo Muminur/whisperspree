@@ -74,22 +74,40 @@ pub fn insert_dictionary_entry(conn: &Connection, row: &DictionaryEntryRow) -> R
     Ok(())
 }
 
-/// §9.1 `update_dictionary_entry`.
+/// §9.1 `update_dictionary_entry`; `DB-IO` if `row.id` matches nothing.
+///
+/// `row` may be an older snapshot: `created_at` is never rewritten and
+/// `last_used_at` only moves forward (see [`touch_dictionary_entry`]).
 pub fn update_dictionary_entry(conn: &Connection, row: &DictionaryEntryRow) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE dictionary_entries SET phrase = ?2, sounds_like = ?3, case_sensitive = ?4, \
-         created_at = ?5, last_used_at = ?6 WHERE id = ?1",
-        rusqlite::params![
-            row.id,
-            row.phrase,
-            row.sounds_like,
-            row.case_sensitive,
-            row.created_at,
-            row.last_used_at,
-        ],
-    )
-    .map_err(|e| super::db_io("update_dictionary_entry", e))?;
-    Ok(())
+    let changed = conn
+        .execute(
+            "UPDATE dictionary_entries SET phrase = ?2, sounds_like = ?3, case_sensitive = ?4, \
+             last_used_at = CASE \
+               WHEN COALESCE(julianday(?5), 0) >= COALESCE(julianday(last_used_at), 0) THEN ?5 \
+               ELSE last_used_at END \
+             WHERE id = ?1",
+            rusqlite::params![
+                row.id,
+                row.phrase,
+                row.sounds_like,
+                row.case_sensitive,
+                row.last_used_at,
+            ],
+        )
+        .map_err(|e| super::db_io("update_dictionary_entry", e))?;
+    super::require_updated("update_dictionary_entry", changed)
+}
+
+/// Record that an entry was used at `used_at` (ISO-8601 UTC), without
+/// rewriting what the user edits. `DB-IO` if `id` matches nothing.
+pub fn touch_dictionary_entry(conn: &Connection, id: &str, used_at: &str) -> Result<(), Error> {
+    let changed = conn
+        .execute(
+            "UPDATE dictionary_entries SET last_used_at = ?2 WHERE id = ?1",
+            [id, used_at],
+        )
+        .map_err(|e| super::db_io("touch_dictionary_entry", e))?;
+    super::require_updated("touch_dictionary_entry", changed)
 }
 
 /// §9.1 `delete_dictionary_entry`. Returns whether a row was actually deleted.
@@ -179,5 +197,56 @@ mod tests {
             "DB-IO",
             "UNIQUE(phrase) violation must map to DB-IO (§14)"
         );
+    }
+
+    /// AC: §9.1 — an edit built from an older snapshot cannot clear or rewind
+    /// the last use recorded since it was read, nor move `created_at`.
+    #[test]
+    fn update_from_a_stale_snapshot_keeps_the_last_use() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let stale = sample("entry-1", "kubernetes");
+        insert_dictionary_entry(&conn, &stale).expect("insert_dictionary_entry");
+        touch_dictionary_entry(&conn, "entry-1", "2026-03-01T00:00:00Z").expect("record a use");
+
+        let mut edit = DictionaryEntryRow {
+            sounds_like: r#"["kube"]"#.to_string(),
+            created_at: "2030-01-01T00:00:00Z".to_string(),
+            ..stale.clone()
+        };
+        let expected = vec![DictionaryEntryRow {
+            sounds_like: edit.sounds_like.clone(),
+            last_used_at: Some("2026-03-01T00:00:00Z".to_string()),
+            ..stale
+        }];
+        for snapshot in [None, Some("2026-02-01T00:00:00Z".to_string())] {
+            edit.last_used_at = snapshot;
+            update_dictionary_entry(&conn, &edit).expect("update_dictionary_entry");
+            assert_eq!(list_dictionary_entries(&conn).expect("list"), expected);
+        }
+    }
+
+    /// AC: §14 `DB-IO` — recording a use of a deleted entry is reported.
+    #[test]
+    fn touching_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = touch_dictionary_entry(&conn, "missing", "2026-03-01T00:00:00Z")
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+    }
+
+    /// AC: §9.1 — editing an id that no longer exists is reported instead of
+    /// "succeeding" while the edit is lost.
+    #[test]
+    fn update_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = update_dictionary_entry(&conn, &sample("missing", "kubernetes"))
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+        assert!(list_dictionary_entries(&conn).expect("list").is_empty());
     }
 }

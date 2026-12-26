@@ -75,23 +75,24 @@ pub fn insert_app_rule(conn: &Connection, row: &AppRuleRow) -> Result<(), Error>
     Ok(())
 }
 
-/// §9.1 `update_app_rule`.
+/// §9.1 `update_app_rule`; `DB-IO` if `row.id` matches nothing.
 pub fn update_app_rule(conn: &Connection, row: &AppRuleRow) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE app_rules SET bundle_id = ?2, title_regex = ?3, style_id = ?4, persona_id = ?5, \
-         custom_prompt_id = ?6, priority = ?7 WHERE id = ?1",
-        rusqlite::params![
-            row.id,
-            row.bundle_id,
-            row.title_regex,
-            row.style_id,
-            row.persona_id,
-            row.custom_prompt_id,
-            row.priority,
-        ],
-    )
-    .map_err(|e| super::db_io("update_app_rule", e))?;
-    Ok(())
+    let changed = conn
+        .execute(
+            "UPDATE app_rules SET bundle_id = ?2, title_regex = ?3, style_id = ?4, persona_id = ?5, \
+             custom_prompt_id = ?6, priority = ?7 WHERE id = ?1",
+            rusqlite::params![
+                row.id,
+                row.bundle_id,
+                row.title_regex,
+                row.style_id,
+                row.persona_id,
+                row.custom_prompt_id,
+                row.priority,
+            ],
+        )
+        .map_err(|e| super::db_io("update_app_rule", e))?;
+    super::require_updated("update_app_rule", changed)
 }
 
 /// §9.1 `delete_app_rule`. Returns whether a row was actually deleted.
@@ -194,5 +195,18 @@ mod tests {
             "ON DELETE SET NULL must null app_rules.custom_prompt_id when the referenced \
              custom_prompts row is deleted (requires PRAGMA foreign_keys=ON per db::open)"
         );
+    }
+
+    /// AC: §9.1 — editing an id that no longer exists is reported instead of
+    /// "succeeding" while the edit is lost.
+    #[test]
+    fn update_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = update_app_rule(&conn, &sample("missing", "com.apple.Notes"))
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+        assert!(list_app_rules(&conn).expect("list").is_empty());
     }
 }
