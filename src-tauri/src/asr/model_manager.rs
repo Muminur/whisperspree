@@ -1,6 +1,7 @@
 //! Local Whisper model manifest and safe on-disk installation.
 
 use crate::network::guard::{NetworkGuard, NetworkGuardError};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,10 +9,14 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../resources/model_manifest.json");
 const PART_SUFFIX: &str = ".part";
+/// Longest silence of the model server before the download fails.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -211,14 +216,7 @@ impl ModelManager {
                 });
             }
             file.sync_all()?;
-            let actual = format!("{:x}", hash.finalize());
-            if actual != model.sha256 {
-                return Err(ModelManagerError::ChecksumMismatch {
-                    id: model.id.clone(),
-                    expected: model.sha256.clone(),
-                    actual,
-                });
-            }
+            verify_checksum(model, format!("{:x}", hash.finalize()))?;
             fs::rename(&part, destination)?;
             Ok(())
         })();
@@ -229,46 +227,77 @@ impl ModelManager {
     }
 
     /// Streams the verified remote model to disk. This is deliberately not used
-    /// by unit tests: tests inject bytes through `install_from_reader` instead.
-    pub async fn download<F>(&self, id: &str, mut on_progress: F) -> Result<(), ModelManagerError>
+    /// by unit tests: tests inject bytes through [`Self::install_from_stream`].
+    pub async fn download<F>(&self, id: &str, on_progress: F) -> Result<(), ModelManagerError>
     where
         F: FnMut(DownloadProgress),
     {
-        let model = self.model(id)?.clone();
+        let url = self.model(id)?.download_url(&self.manifest.base_url)?;
+        let request = NetworkGuard::new()?.request(&url)?.send();
+        let response = tokio::time::timeout(STALL_TIMEOUT, request)
+            .await
+            .map_err(|_| stalled())??
+            .error_for_status()?;
+        let total = response.content_length();
+        let chunks = Box::pin(response.bytes_stream().map_err(ModelManagerError::from));
+        self.install_from_stream(id, chunks, total, STALL_TIMEOUT, on_progress)
+            .await
+    }
+
+    /// Installs a model that arrives in chunks. Gives up when the source is
+    /// silent for `stall` or sends clearly more than the manifest announces.
+    async fn install_from_stream<S, B, F>(
+        &self,
+        id: &str,
+        mut chunks: S,
+        total: Option<u64>,
+        stall: Duration,
+        mut on_progress: F,
+    ) -> Result<(), ModelManagerError>
+    where
+        S: Stream<Item = Result<B, ModelManagerError>> + Unpin,
+        B: AsRef<[u8]>,
+        F: FnMut(DownloadProgress),
+    {
+        let model = self.model(id)?;
+        let limit = model.approx_bytes.saturating_add(model.approx_bytes / 10);
+        let total = total.unwrap_or(model.approx_bytes);
         fs::create_dir_all(&self.models_dir)?;
-        let destination = self.model_path(&model)?;
+        let destination = self.model_path(model)?;
         let part = part_path(&destination);
-        let mut file = create_new_part_file(&part)?;
+        let mut writer = PartWriter {
+            file: create_new_part_file(&part)?,
+            hash: Sha256::new(),
+        };
         let result = async {
-            let network = NetworkGuard::new()?;
-            let response = network
-                .request(&model.download_url(&self.manifest.base_url)?)?
-                .send()
-                .await?
-                .error_for_status()?;
-            let total = response.content_length().unwrap_or(model.approx_bytes);
-            let mut stream = response;
-            let mut hash = Sha256::new();
             let mut received = 0_u64;
-            while let Some(chunk) = stream.chunk().await? {
-                file.write_all(&chunk)?;
-                hash.update(&chunk);
-                received += chunk.len() as u64;
+            let mut buffer = Vec::new();
+            while let Some(chunk) = tokio::time::timeout(stall, chunks.next())
+                .await
+                .map_err(|_| stalled())?
+            {
+                let chunk = chunk?;
+                received += chunk.as_ref().len() as u64;
+                if received > limit {
+                    return Err(ModelManagerError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the server sent more than the expected size of model {id}"),
+                    )));
+                }
+                buffer.extend_from_slice(chunk.as_ref());
+                if buffer.len() >= WRITE_BATCH_BYTES {
+                    writer = writer.write(std::mem::take(&mut buffer)).await?;
+                }
                 on_progress(DownloadProgress {
                     id: model.id.clone(),
                     received,
                     total,
                 });
             }
-            file.sync_all()?;
-            let actual = format!("{:x}", hash.finalize());
-            if actual != model.sha256 {
-                return Err(ModelManagerError::ChecksumMismatch {
-                    id: model.id.clone(),
-                    expected: model.sha256.clone(),
-                    actual,
-                });
-            }
+            let actual = writer.write(buffer).await?.finish().await?;
+            verify_checksum(model, actual)?;
+            // Renamed here, not on the blocking pool: a cancelled download must
+            // not promote a file that a newer download is already writing.
             fs::rename(&part, destination)?;
             Ok(())
         }
@@ -314,6 +343,59 @@ impl ModelManager {
         validate_spec(model)?;
         Ok(self.models_dir.join(&model.file))
     }
+}
+
+/// The unverified download. Disk work (up to 1.6 GB plus the final sync) runs
+/// on the blocking pool so it never holds up the async runtime.
+struct PartWriter {
+    file: File,
+    hash: Sha256,
+}
+
+impl PartWriter {
+    async fn write(mut self, bytes: Vec<u8>) -> Result<Self, ModelManagerError> {
+        run_blocking(move || {
+            self.file.write_all(&bytes)?;
+            self.hash.update(&bytes);
+            Ok(self)
+        })
+        .await
+    }
+
+    async fn finish(self) -> Result<String, ModelManagerError> {
+        run_blocking(move || {
+            self.file.sync_all()?;
+            Ok(format!("{:x}", self.hash.finalize()))
+        })
+        .await
+    }
+}
+
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ModelManagerError> {
+    let result = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(result?)
+}
+
+fn stalled() -> ModelManagerError {
+    ModelManagerError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the model server stopped responding",
+    ))
+}
+
+fn verify_checksum(model: &ModelSpec, actual: String) -> Result<(), ModelManagerError> {
+    if actual.eq_ignore_ascii_case(&model.sha256) {
+        return Ok(());
+    }
+    Err(ModelManagerError::ChecksumMismatch {
+        id: model.id.clone(),
+        expected: model.sha256.clone(),
+        actual,
+    })
 }
 
 fn validate_spec(model: &ModelSpec) -> Result<(), ModelManagerError> {
@@ -495,6 +577,79 @@ mod tests {
         assert!(matches!(error, ModelManagerError::ChecksumMismatch { .. }));
         assert!(!temp.path().join("ggml-tiny.bin.part").exists());
         assert!(!temp.path().join("ggml-tiny.bin").exists());
+    }
+
+    fn chunks(
+        parts: &[&'static [u8]],
+    ) -> impl futures_util::Stream<Item = Result<&'static [u8], ModelManagerError>> + Unpin {
+        futures_util::stream::iter(parts.iter().map(|part| Ok(*part)).collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn fr_1_2_streamed_download_reports_progress_and_promotes_the_model() {
+        let (temp, manager) = manager();
+        let mut progress = Vec::new();
+        manager
+            .install_from_stream(
+                "tiny",
+                chunks(&[b"12", b"34"]),
+                None,
+                STALL_TIMEOUT,
+                |update| progress.push((update.received, update.total)),
+            )
+            .await
+            .expect("verified model installs");
+        assert_eq!(progress, [(2, 4), (4, 4)]);
+        assert_eq!(
+            fs::read(temp.path().join("ggml-tiny.bin")).unwrap(),
+            b"1234"
+        );
+        assert!(!temp.path().join("ggml-tiny.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_a_stalled_download_fails_and_removes_the_part() {
+        let (temp, manager) = manager();
+        let stalled = chunks(&[b"12"]).chain(futures_util::stream::pending());
+        let stall = std::time::Duration::from_millis(50);
+        let install = manager.install_from_stream("tiny", stalled, None, stall, |_| {});
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), install)
+            .await
+            .expect("a stalled server must not block forever")
+            .unwrap_err();
+        assert!(
+            matches!(error, ModelManagerError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(!temp.path().join("ggml-tiny.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_an_oversized_download_stops_at_the_limit() {
+        let (temp, manager) = manager();
+        let mut received = 0;
+        let endless = futures_util::stream::repeat_with(|| Ok([0_u8; 64]));
+        let error = manager
+            .install_from_stream("tiny", endless, None, STALL_TIMEOUT, |update| {
+                received = update.received
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelManagerError::Io(_)), "{error}");
+        assert_eq!(received, 0, "nothing beyond the limit is accepted");
+        assert!(!temp.path().join("ggml-tiny.bin.part").exists());
+    }
+
+    #[test]
+    fn ec_1_2_an_upper_case_manifest_checksum_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let json = FIXTURE_MANIFEST.replace(
+            "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4",
+            "03AC674216F3E15C761EE1A5E255F067953623C8B388B4459E13F978D7C846F4",
+        );
+        ModelManager::from_manifest_json(temp.path(), &json)
+            .unwrap()
+            .install_from_reader("tiny", Cursor::new(b"1234"), |_| {})
+            .expect("hexadecimal digits have no case");
     }
 
     #[test]

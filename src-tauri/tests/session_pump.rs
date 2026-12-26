@@ -368,10 +368,10 @@ async fn fr_1_1_audio_held_by_an_aborted_utterance_never_leaks_into_the_next() {
     assert_eq!(fed.lock().unwrap().concat(), next);
 }
 
-/// The production runtime opens the microphone before the model is loaded, so
-/// nothing polls the queue until engine setup is over.
+/// Nothing polls the queue while a cloud stream reconnects or the local model
+/// of a fallback loads.
 #[test]
-fn fr_1_1_audio_captured_during_a_slow_engine_start_reaches_the_first_poll() {
+fn fr_1_1_audio_captured_while_polling_pauses_reaches_the_next_poll() {
     // Five seconds of 48 kHz callbacks arrive before anything polls.
     let capacity = QueueCapacity::from(CAPTURE_QUEUE_HEADROOM).frames(48_000);
     let (mut producer, consumer) = capture_queue(capacity);
@@ -388,16 +388,20 @@ fn fr_1_1_audio_captured_during_a_slow_engine_start_reaches_the_first_poll() {
         "{} samples",
         samples.len()
     );
-    // The runtime is macOS-only, so its wiring is checked in the source.
-    let runtime = include_str!("../src/pipeline/session.rs");
+    // The real microphone needs a device, so its wiring is checked in the source.
+    let runtime = include_str!("../src/pipeline/session_runtime.rs");
     assert!(runtime.contains("CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM)"));
+    assert!(
+        !runtime.contains("CAPTURE_QUEUE_FRAMES"),
+        "a fixed frame count is a different duration on every device"
+    );
 }
 
 #[tokio::test]
 async fn fr_1_1_stop_delivers_the_audio_still_inside_the_resampler() {
     let recognizer = recognizer();
     let fed = Arc::clone(&recognizer.fed);
-    let (events, _events) = mpsc::channel(8);
+    let (events, _events) = mpsc::unbounded_channel();
     let (mut producer, consumer) = capture_queue(8_192);
     let mut session = LiveCaptureSession::new(
         CapturePoller::new(CaptureProcessor::new(consumer, 48_000), 160_000),
@@ -406,7 +410,7 @@ async fn fr_1_1_stop_delivers_the_audio_still_inside_the_resampler() {
     session.start(AsrConfig::local("tiny")).await.unwrap();
 
     // The last 100 ms captured before the session stops.
-    session.begin_release();
+    session.begin_release(Instant::now()).unwrap();
     producer.push_interleaved(&[0.25_f32; 4_800], 1);
     session.poll(Instant::now()).unwrap();
     session.stop().await.unwrap();

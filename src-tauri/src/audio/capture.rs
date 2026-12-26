@@ -34,10 +34,10 @@ pub struct AudioInputDevice {
     pub default: bool,
 }
 
-/// Queue headroom of a dictation session. The stream is opened before the
-/// engine is set up and nothing polls until the model has loaded, so the queue
-/// must hold all of that audio. It stays below the session's 10 s decoder ring,
-/// which receives the whole backlog in one poll.
+/// Queue headroom of a dictation session. Nothing polls while a cloud stream
+/// reconnects or the local model of a fallback loads, so the queue must hold
+/// all of that audio. It stays below the session's 10 s decoder ring, which
+/// receives the whole backlog in one poll.
 pub const CAPTURE_QUEUE_HEADROOM: Duration = Duration::from_secs(8);
 
 /// Size of the callback queue. The queue holds native-rate mono frames, so a

@@ -8,13 +8,31 @@ use super::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer};
 use crate::{error::Error, ipc::events::WordTiming};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::{collections::VecDeque, time::Duration};
-use tokio::{sync::mpsc, time::sleep};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    time::sleep,
+};
+use tokio_tungstenite::{
+    tungstenite::{protocol::frame::coding::CloseCode, Message},
+    WebSocketStream,
+};
 
 const SAMPLE_RATE_HZ: usize = 16_000;
 const MAX_REPLAY_SAMPLES: usize = SAMPLE_RATE_HZ * 10;
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(300);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(8);
+/// Longest wait for the provider's last results once `CloseStream` is sent.
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+const FINALIZE_POLL: Duration = Duration::from_millis(10);
+/// Audio without a final result that is still accepted as fully transcribed
+/// when the stream ends without the provider's own completion message.
+const ACKNOWLEDGE_SLACK_SAMPLES: u64 = SAMPLE_RATE_HZ as u64 / 4;
 const KEEPALIVE: &str = r#"{"type":"KeepAlive"}"#;
 const CLOSE_STREAM: &str = r#"{"type":"CloseStream"}"#;
 
@@ -24,6 +42,12 @@ pub trait DeepgramSocket: Send {
     fn send_binary(&mut self, bytes: &[u8]) -> Result<(), Error>;
     fn send_text(&mut self, text: &str) -> Result<(), Error>;
     fn try_receive(&mut self) -> Result<Option<String>, Error>;
+    /// True once the provider ended the stream in an orderly way and every
+    /// received message was consumed. Transport failures are `Err` from
+    /// [`Self::try_receive`] instead.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 /// Opens a TLS websocket with the supplied endpoint and Authorization value.
@@ -45,6 +69,24 @@ impl DeepgramOptions {
     }
 }
 
+/// Stream pacing. The defaults are the §10.2 values; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTimings {
+    pub reconnect_backoff: Duration,
+    pub keepalive_idle: Duration,
+    pub finalize_timeout: Duration,
+}
+
+impl Default for StreamTimings {
+    fn default() -> Self {
+        Self {
+            reconnect_backoff: RECONNECT_BACKOFF,
+            keepalive_idle: KEEPALIVE_IDLE,
+            finalize_timeout: FINALIZE_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketState {
     Disconnected,
@@ -60,7 +102,20 @@ pub struct DeepgramEngine<C: SocketConnector> {
     socket: Option<Box<dyn DeepgramSocket>>,
     state: SocketState,
     retried: bool,
+    timings: StreamTimings,
+    /// Newest fed audio that no final result covers yet, bounded to 10 s.
     replay: VecDeque<f32>,
+    /// Samples fed since the session started.
+    fed_samples: u64,
+    /// Session position up to which final results cover the audio.
+    acknowledged_samples: u64,
+    /// Session position of the current connection's time zero.
+    connection_base: u64,
+    /// Unacknowledged audio fell out of `replay` before it could be resent.
+    audio_lost: bool,
+    /// The provider confirmed that no further results will follow.
+    stream_complete: bool,
+    last_sent: Instant,
     transcript: FinalTranscript,
     sender: Option<mpsc::Sender<AsrEvent>>,
     request: Option<String>,
@@ -86,7 +141,14 @@ impl<C: SocketConnector> DeepgramEngine<C> {
             socket: None,
             state: SocketState::Disconnected,
             retried: false,
+            timings: StreamTimings::default(),
             replay: VecDeque::new(),
+            fed_samples: 0,
+            acknowledged_samples: 0,
+            connection_base: 0,
+            audio_lost: false,
+            stream_complete: false,
+            last_sent: Instant::now(),
             transcript: FinalTranscript {
                 text: String::new(),
                 words: Vec::new(),
@@ -99,6 +161,11 @@ impl<C: SocketConnector> DeepgramEngine<C> {
         }
     }
 
+    pub fn with_timings(mut self, timings: StreamTimings) -> Self {
+        self.timings = timings;
+        self
+    }
+
     pub fn socket_state(&self) -> SocketState {
         self.state
     }
@@ -109,21 +176,26 @@ impl<C: SocketConnector> DeepgramEngine<C> {
         self.sent_control.iter().map(String::as_str).collect()
     }
 
-    /// Service incoming provider frames and a pending reconnect. The session
-    /// runtime calls this while listening; `feed` itself remains non-blocking.
+    /// Service incoming provider frames, a pending reconnect, and the idle
+    /// keepalive. The session runtime calls this while listening; `feed`
+    /// itself remains non-blocking.
     pub async fn service(&mut self) -> Result<(), Error> {
-        self.service_after_idle(Duration::ZERO).await
+        self.service_after_idle(self.last_sent.elapsed()).await
     }
 
-    /// Sends a keepalive once a caller has observed at least eight seconds of
-    /// silence. Exposed so the runtime can use its authoritative audio clock.
+    /// Sends a keepalive once at least eight seconds passed without outbound
+    /// audio (the VAD gate suppresses silence, so pauses send nothing).
     pub async fn service_after_idle(&mut self, idle: Duration) -> Result<(), Error> {
         if self.state == SocketState::ReconnectPending {
-            sleep(RECONNECT_BACKOFF).await;
-            self.reconnect_and_replay().await?;
+            sleep(self.timings.reconnect_backoff).await;
+            if let Err(error) = self.reconnect_and_replay() {
+                self.surface_terminal_failure(error).await;
+            }
         }
-        if idle >= KEEPALIVE_IDLE && self.state == SocketState::Connected {
-            self.send_control(KEEPALIVE)?;
+        if idle >= self.timings.keepalive_idle && self.state == SocketState::Connected {
+            if let Err(error) = self.send_control(KEEPALIVE) {
+                self.absorb_transport_failure(error).await;
+            }
         }
         self.drain_inbound().await
     }
@@ -146,14 +218,43 @@ impl<C: SocketConnector> DeepgramEngine<C> {
             .ok_or_else(|| Error::NetStream("Deepgram socket is not connected".into()))?;
         socket.send_text(value)?;
         self.sent_control.push(value.to_owned());
+        self.last_sent = Instant::now();
         Ok(())
     }
 
     fn record_audio(&mut self, samples: &[f32]) {
+        self.fed_samples += samples.len() as u64;
         self.replay.extend(samples.iter().copied());
-        while self.replay.len() > MAX_REPLAY_SAMPLES {
-            self.replay.pop_front();
+        let excess = self.replay.len().saturating_sub(MAX_REPLAY_SAMPLES);
+        self.replay.drain(..excess);
+    }
+
+    /// Session position of the oldest sample that can still be replayed.
+    fn replay_start(&self) -> u64 {
+        self.fed_samples - self.replay.len() as u64
+    }
+
+    /// Final results cover this connection's audio up to `end_seconds`, so a
+    /// reconnect must not send (and transcribe) that part again.
+    fn acknowledge(&mut self, end_seconds: f64) {
+        if !end_seconds.is_finite() || end_seconds <= 0.0 {
+            return;
         }
+        let end = (end_seconds * SAMPLE_RATE_HZ as f64).round() as u64;
+        let position = self
+            .connection_base
+            .saturating_add(end)
+            .min(self.fed_samples);
+        self.acknowledged_samples = self.acknowledged_samples.max(position);
+        let covered = self
+            .acknowledged_samples
+            .saturating_sub(self.replay_start())
+            .min(self.replay.len() as u64) as usize;
+        self.replay.drain(..covered);
+    }
+
+    fn unacknowledged_samples(&self) -> u64 {
+        self.fed_samples - self.acknowledged_samples
     }
 
     fn transport_failed(&mut self, error: Error) -> Result<(), Error> {
@@ -167,22 +268,33 @@ impl<C: SocketConnector> DeepgramEngine<C> {
         Err(error)
     }
 
-    async fn reconnect_and_replay(&mut self) -> Result<(), Error> {
-        if let Err(error) = self.connect() {
-            return self.surface_terminal_failure(error).await;
+    /// Record a failure seen while listening: the first one schedules the single
+    /// reconnect, the second is terminal and reported on the event channel.
+    async fn absorb_transport_failure(&mut self, error: Error) {
+        if let Err(error) = self.transport_failed(error) {
+            self.surface_terminal_failure(error).await;
         }
+    }
+
+    fn reconnect_and_replay(&mut self) -> Result<(), Error> {
+        self.connect()?;
+        self.connection_base = self.replay_start();
+        self.audio_lost |= self.connection_base > self.acknowledged_samples;
         let samples: Vec<f32> = self.replay.iter().copied().collect();
         self.replayed_samples = samples.len();
+        if samples.is_empty() {
+            return Ok(());
+        }
         let bytes = pcm_to_linear16(&samples);
         if let Some(socket) = self.socket.as_mut() {
-            if let Err(error) = socket.send_binary(&bytes) {
-                return self.surface_terminal_failure(error).await;
-            }
+            socket.send_binary(&bytes)?;
+            self.last_sent = Instant::now();
         }
         Ok(())
     }
 
-    async fn surface_terminal_failure(&mut self, error: Error) -> Result<(), Error> {
+    async fn surface_terminal_failure(&mut self, error: Error) {
+        self.socket = None;
         self.state = SocketState::Disconnected;
         if let Some(sender) = &self.sender {
             let _ = sender
@@ -191,7 +303,48 @@ impl<C: SocketConnector> DeepgramEngine<C> {
                 })
                 .await;
         }
-        Ok(())
+    }
+
+    /// Send `CloseStream` and collect results until the provider is done.
+    async fn finish_stream(&mut self) -> Result<(), Error> {
+        self.send_control(CLOSE_STREAM)?;
+        let deadline = Instant::now() + self.timings.finalize_timeout;
+        loop {
+            let received = match self.socket.as_mut() {
+                Some(socket) => socket.try_receive(),
+                None => return Err(Error::NetStream("Deepgram socket is not connected".into())),
+            };
+            match received {
+                Ok(Some(json)) => self.apply_message(&json).await?,
+                Ok(None) => {
+                    let closed = self
+                        .socket
+                        .as_ref()
+                        .is_some_and(|socket| socket.is_closed());
+                    if closed || self.stream_complete || self.unacknowledged_samples() == 0 {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        // A silent provider would only stall the user again.
+                        self.retried = true;
+                        return self.accept_if_transcribed(Error::NetStream(
+                            "Deepgram did not deliver final results in time".into(),
+                        ));
+                    }
+                    sleep(FINALIZE_POLL).await;
+                }
+                Err(error) => return self.accept_if_transcribed(error),
+            }
+        }
+    }
+
+    /// A stream that ends abruptly is only a failure when speech is missing.
+    fn accept_if_transcribed(&self, error: Error) -> Result<(), Error> {
+        if self.stream_complete || self.unacknowledged_samples() <= ACKNOWLEDGE_SLACK_SAMPLES {
+            Ok(())
+        } else {
+            Err(error)
+        }
     }
 
     async fn drain_inbound(&mut self) -> Result<(), Error> {
@@ -202,14 +355,21 @@ impl<C: SocketConnector> DeepgramEngine<C> {
             };
             match received {
                 Ok(Some(json)) => self.apply_message(&json).await?,
-                Ok(None) => return Ok(()),
-                Err(error) => {
+                Ok(None) => {
                     if self
-                        .transport_failed(Error::NetStream(error.to_string()))
-                        .is_err()
+                        .socket
+                        .as_ref()
+                        .is_some_and(|socket| socket.is_closed())
                     {
-                        self.surface_terminal_failure(error).await?;
+                        self.absorb_transport_failure(Error::NetStream(
+                            "Deepgram closed the stream while listening".into(),
+                        ))
+                        .await;
                     }
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.absorb_transport_failure(error).await;
                     return Ok(());
                 }
             }
@@ -219,8 +379,14 @@ impl<C: SocketConnector> DeepgramEngine<C> {
     async fn apply_message(&mut self, json: &str) -> Result<(), Error> {
         let value: Value = serde_json::from_str(json)
             .map_err(|error| Error::NetStream(format!("invalid Deepgram JSON: {error}")))?;
-        if value.get("type").and_then(Value::as_str) != Some("Results") {
-            return Ok(());
+        match value.get("type").and_then(Value::as_str) {
+            Some("Results") => {}
+            // Sent once, after the results that `CloseStream` flushed.
+            Some("Metadata") => {
+                self.stream_complete = true;
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let Some(alt) = value.pointer("/channel/alternatives/0") else {
             return Ok(());
@@ -235,7 +401,12 @@ impl<C: SocketConnector> DeepgramEngine<C> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if is_final {
-            let words = parse_words(alt.get("words"));
+            let base_ms = u32::try_from(self.connection_base * 1_000 / SAMPLE_RATE_HZ as u64)
+                .unwrap_or(u32::MAX);
+            let words = parse_words(alt.get("words"), base_ms);
+            if let Some(end) = covered_until(&value, alt) {
+                self.acknowledge(end);
+            }
             if !text.is_empty() {
                 if !self.transcript.text.is_empty() {
                     self.transcript.text.push(' ');
@@ -277,6 +448,12 @@ impl<C: SocketConnector> SpeechRecognizer for DeepgramEngine<C> {
         self.state = SocketState::Disconnected;
         self.retried = false;
         self.replay.clear();
+        self.fed_samples = 0;
+        self.acknowledged_samples = 0;
+        self.connection_base = 0;
+        self.audio_lost = false;
+        self.stream_complete = false;
+        self.last_sent = Instant::now();
         self.replayed_samples = 0;
         self.sent_control.clear();
         self.transcript = FinalTranscript {
@@ -299,20 +476,42 @@ impl<C: SocketConnector> SpeechRecognizer for DeepgramEngine<C> {
         }
         let bytes = pcm_to_linear16(pcm_16k_mono);
         if let Some(socket) = self.socket.as_mut() {
-            if let Err(error) = socket.send_binary(&bytes) {
-                self.transport_failed(error)?;
+            match socket.send_binary(&bytes) {
+                Ok(()) => self.last_sent = Instant::now(),
+                Err(error) => self.transport_failed(error)?,
             }
         }
         Ok(())
     }
 
+    async fn service(&mut self) -> Result<(), Error> {
+        DeepgramEngine::service(self).await
+    }
+
     async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
-        if self.state == SocketState::Connected {
-            if let Err(error) = self.send_control(CLOSE_STREAM) {
-                self.surface_terminal_failure(error).await?;
+        loop {
+            if self.state == SocketState::ReconnectPending {
+                sleep(self.timings.reconnect_backoff).await;
+                if let Err(error) = self.reconnect_and_replay() {
+                    self.transport_failed(error)?;
+                }
+            }
+            if self.state != SocketState::Connected {
+                return Err(Error::NetStream("the Deepgram stream was lost".into()));
+            }
+            self.stream_complete = false;
+            match self.finish_stream().await {
+                Ok(()) => break,
+                Err(error) => self.transport_failed(error)?,
             }
         }
-        self.drain_inbound().await?;
+        self.socket = None;
+        self.state = SocketState::Disconnected;
+        if self.audio_lost {
+            return Err(Error::NetStream(
+                "speech was lost while the Deepgram stream was down".into(),
+            ));
+        }
         Ok(self.transcript.clone())
     }
 
@@ -370,7 +569,23 @@ fn pcm_to_linear16(samples: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn parse_words(value: Option<&Value>) -> Vec<WordTiming> {
+/// End of the audio one final Results frame covers, in connection seconds.
+fn covered_until(frame: &Value, alternative: &Value) -> Option<f64> {
+    let number = |key: &str| frame.get(key).and_then(Value::as_f64);
+    match (number("start"), number("duration")) {
+        (Some(start), Some(duration)) => Some(start + duration),
+        _ => alternative
+            .get("words")?
+            .as_array()?
+            .last()?
+            .get("end")?
+            .as_f64(),
+    }
+}
+
+/// Word times are relative to the connection; `base_ms` moves them onto the
+/// session timeline after a reconnect.
+fn parse_words(value: Option<&Value>, base_ms: u32) -> Vec<WordTiming> {
     value
         .and_then(Value::as_array)
         .into_iter()
@@ -378,8 +593,8 @@ fn parse_words(value: Option<&Value>) -> Vec<WordTiming> {
         .filter_map(|word| {
             Some(WordTiming {
                 w: word.get("word")?.as_str()?.to_owned(),
-                s: seconds_to_ms(word.get("start")?.as_f64()?),
-                e: seconds_to_ms(word.get("end")?.as_f64()?),
+                s: base_ms.saturating_add(seconds_to_ms(word.get("start")?.as_f64()?)),
+                e: base_ms.saturating_add(seconds_to_ms(word.get("end")?.as_f64()?)),
             })
         })
         .collect()
@@ -396,6 +611,7 @@ fn seconds_to_ms(seconds: f64) -> u32 {
 /// tokio-tungstenite with rustls native roots. Endpoint validation mirrors the
 /// network guard policy and runs BEFORE any I/O so off-host or cleartext
 /// targets fail fast with the closed §14 code.
+#[derive(Debug, Clone)]
 pub struct TlsSocketConnector;
 
 impl Default for TlsSocketConnector {
@@ -439,40 +655,149 @@ pub fn engine_from_store<C: SocketConnector>(
     Ok(DeepgramEngine::new(connector, key, options))
 }
 
+/// Outbound frames that may wait for a slow socket: about twelve seconds of
+/// 30 ms audio frames, slightly more than a reconnect could replay.
+const OUTBOUND_QUEUE_FRAMES: usize = 400;
+
 /// Sync facade over the spawned tungstenite pump. Outbound frames funnel
-/// through a tokio unbounded channel; inbound text drains a std queue so
+/// through a bounded tokio channel; inbound text drains a std queue so
 /// `try_receive` stays non-blocking exactly like the deterministic double.
+/// Dropping the socket stops the pump, so audio still queued is never sent.
 struct LiveSocket {
-    outbound: tokio::sync::mpsc::UnboundedSender<Frame>,
-    inbound: std::sync::mpsc::Receiver<Result<String, Error>>,
+    outbound: mpsc::Sender<Frame>,
+    inbound: std::sync::mpsc::Receiver<Inbound>,
+    closed: bool,
+    pump: tokio::task::JoinHandle<()>,
 }
 
 enum Frame {
     Binary(Vec<u8>),
     Text(String),
-    #[allow(dead_code)] // reserved for the CloseStream drain path in slice 3
-    Close,
+}
+
+enum Inbound {
+    Text(String),
+    /// The provider completed the closing handshake normally.
+    Closed,
+    Failed(Error),
+}
+
+impl LiveSocket {
+    /// Must be called inside the session's Tokio runtime.
+    fn open<S>(
+        connect: impl Future<Output = Result<WebSocketStream<S>, Error>> + Send + 'static,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (outbound, frames) = mpsc::channel(OUTBOUND_QUEUE_FRAMES);
+        let (messages, inbound) = std::sync::mpsc::channel();
+        let pump = tokio::spawn(async move {
+            let last = match connect.await {
+                Ok(socket) => pump_socket(socket, frames, &messages).await,
+                Err(error) => Inbound::Failed(error),
+            };
+            let _ = messages.send(last);
+        });
+        Self {
+            outbound,
+            inbound,
+            closed: false,
+            pump,
+        }
+    }
+
+    fn enqueue(&mut self, frame: Frame) -> Result<(), Error> {
+        self.outbound.try_send(frame).map_err(|error| {
+            Error::NetStream(match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    "the Deepgram connection cannot keep up with the audio".into()
+                }
+                mpsc::error::TrySendError::Closed(_) => "websocket pump is gone".into(),
+            })
+        })
+    }
+}
+
+impl Drop for LiveSocket {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
 }
 
 impl DeepgramSocket for LiveSocket {
     fn send_binary(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.outbound
-            .send(Frame::Binary(bytes.to_vec()))
-            .map_err(|_| Error::NetStream("websocket pump is gone".into()))
+        self.enqueue(Frame::Binary(bytes.to_vec()))
     }
 
     fn send_text(&mut self, text: &str) -> Result<(), Error> {
-        self.outbound
-            .send(Frame::Text(text.to_string()))
-            .map_err(|_| Error::NetStream("websocket pump is gone".into()))
+        self.enqueue(Frame::Text(text.to_string()))
     }
 
     fn try_receive(&mut self) -> Result<Option<String>, Error> {
+        if self.closed {
+            return Ok(None);
+        }
         match self.inbound.try_recv() {
-            Ok(message) => message.map(Some),
+            Ok(Inbound::Text(text)) => Ok(Some(text)),
+            Ok(Inbound::Closed) => {
+                self.closed = true;
+                Ok(None)
+            }
+            Ok(Inbound::Failed(error)) => Err(error),
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 Err(Error::NetStream("websocket closed".into()))
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+/// Moves frames in both directions until the stream ends, and says how it did.
+async fn pump_socket<S>(
+    mut socket: WebSocketStream<S>,
+    mut frames: mpsc::Receiver<Frame>,
+    messages: &std::sync::mpsc::Sender<Inbound>,
+) -> Inbound
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use futures_util::{SinkExt, StreamExt};
+    let failed = |detail: String| Inbound::Failed(Error::NetStream(detail));
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let message = match frame {
+                    Some(Frame::Binary(bytes)) => Message::Binary(bytes),
+                    Some(Frame::Text(text)) => Message::Text(text),
+                    None => return Inbound::Closed,
+                };
+                if let Err(error) = socket.send(message).await {
+                    return failed(format!("deepgram send failed: {error}"));
+                }
+            }
+            message = socket.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    if messages.send(Inbound::Text(text)).is_err() {
+                        return Inbound::Closed;
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return match frame {
+                        Some(frame) if frame.code != CloseCode::Normal => failed(format!(
+                            "deepgram closed the stream: {} {}",
+                            frame.code, frame.reason
+                        )),
+                        _ => Inbound::Closed,
+                    };
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return failed(format!("deepgram stream failed: {error}")),
+                None => return failed("deepgram stream ended without a close frame".into()),
             }
         }
     }
@@ -485,77 +810,16 @@ impl SocketConnector for TlsSocketConnector {
         authorization: &str,
     ) -> Result<Box<dyn DeepgramSocket>, Error> {
         self.validate_endpoint(request)?;
-        // Caller must already sit inside the session's Tokio runtime
-        // (MacSessionRuntime owns one); we only spawn from here.
+        // The session thread keeps its runtime entered; we only spawn from here.
         let _handle = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::NetStream("cloud connector requires the session runtime".into()))?;
-        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Frame>();
-        let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<Result<String, Error>>();
-        let request = request.to_string();
-        let authorization = authorization.to_string();
-        tokio::spawn(async move {
-            use futures_util::{SinkExt, StreamExt};
-            let ws_request = match tungstenite_request(&request, &authorization) {
-                Ok(request) => request,
-                Err(error) => {
-                    let _ = inbound_tx.send(Err(error));
-                    return;
-                }
-            };
-            let (mut ws, _) = match tokio_tungstenite::connect_async(ws_request).await {
-                Ok(pair) => pair,
-                Err(error) => {
-                    let _ = inbound_tx.send(Err(Error::NetStream(format!(
-                        "deepgram connect failed: {error}"
-                    ))));
-                    return;
-                }
-            };
-            loop {
-                tokio::select! {
-                    frame = outbound_rx.recv() => {
-                        match frame {
-                            Some(Frame::Binary(bytes)) => {
-                                if ws.send(tokio_tungstenite::tungstenite::Message::Binary(bytes)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(Frame::Text(text)) => {
-                                if ws.send(tokio_tungstenite::tungstenite::Message::Text(text)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(Frame::Close) | None => {
-                                let _ = ws.close(None).await;
-                                break;
-                            }
-                        }
-                    }
-                    message = ws.next() => {
-                        match message {
-                            Some(Ok(msg)) => {
-                                if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
-                                    if inbound_tx.send(Ok(text)).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Some(Err(error)) => {
-                                let _ = inbound_tx.send(Err(Error::NetStream(format!(
-                                    "deepgram stream failed: {error}"
-                                ))));
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Box::new(LiveSocket {
-            outbound: outbound_tx,
-            inbound: inbound_rx,
-        }))
+        let request = tungstenite_request(request, authorization)?;
+        Ok(Box::new(LiveSocket::open(async move {
+            tokio_tungstenite::connect_async(request)
+                .await
+                .map(|(socket, _)| socket)
+                .map_err(|error| Error::NetStream(format!("deepgram connect failed: {error}")))
+        })))
     }
 }
 
@@ -573,4 +837,109 @@ fn tungstenite_request(
             );
             Ok(request)
         })?
+}
+
+#[cfg(test)]
+mod live_socket {
+    //! The real pump over a real loopback websocket; only TLS is left out.
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn listener() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    fn open(url: String) -> LiveSocket {
+        LiveSocket::open(async move {
+            tokio_tungstenite::connect_async(url)
+                .await
+                .map(|(socket, _)| socket)
+                .map_err(|error| Error::NetStream(error.to_string()))
+        })
+    }
+
+    async fn receive(socket: &mut LiveSocket) -> Result<Option<String>, Error> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match socket.try_receive() {
+                Ok(None) if !socket.is_closed() && Instant::now() < deadline => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_flow_both_ways_and_a_normal_close_is_not_a_failure() {
+        let (listener, url) = listener().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let audio = ws.next().await.unwrap().unwrap();
+            assert_eq!(audio, Message::Binary(vec![1, 2, 3]));
+            ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text("results".into())).await.unwrap();
+            ws.close(None).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let mut socket = open(url);
+        socket.send_binary(&[1, 2, 3]).unwrap();
+        socket.send_text(CLOSE_STREAM).unwrap();
+        assert_eq!(
+            receive(&mut socket).await.unwrap().as_deref(),
+            Some("results")
+        );
+        assert_eq!(receive(&mut socket).await.unwrap(), None);
+        assert!(socket.is_closed());
+        drop(socket);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_abrupt_disconnect_is_a_failure() {
+        let (listener, url) = listener().await;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(tokio_tungstenite::accept_async(stream).await.unwrap());
+        });
+        let mut socket = open(url);
+        assert!(receive(&mut socket).await.is_err());
+        assert!(!socket.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_socket_discards_queued_audio() {
+        let (listener, url) = listener().await;
+        let (ready, accepted) = tokio::sync::oneshot::channel();
+        let mut socket = LiveSocket::open(async move {
+            // Hold the handshake until the user has already cancelled.
+            let _ = accepted.await;
+            tokio_tungstenite::connect_async(url)
+                .await
+                .map(|(socket, _)| socket)
+                .map_err(|error| Error::NetStream(error.to_string()))
+        });
+        for _ in 0..100 {
+            socket.send_binary(&[0; 960]).unwrap();
+        }
+        drop(socket);
+        let _ = ready.send(());
+        let contact = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(contact.is_err(), "a cancelled utterance reached the server");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_connection_cannot_queue_audio_without_bound() {
+        let mut socket = LiveSocket::open(std::future::pending::<
+            Result<WebSocketStream<TcpStream>, Error>,
+        >());
+        let accepted = (0..10_000)
+            .take_while(|_| socket.send_binary(&[0; 960]).is_ok())
+            .count();
+        assert_eq!(accepted, OUTBOUND_QUEUE_FRAMES);
+    }
 }

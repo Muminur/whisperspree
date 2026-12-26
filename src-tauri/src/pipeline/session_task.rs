@@ -23,7 +23,9 @@ pub enum SessionTaskEvent {
 /// feed arbitrary capture batches until `stop` or `cancel` is selected.
 pub struct SessionTask<R, G> {
     pump: SessionPump<R, G>,
-    events: mpsc::Sender<SessionTaskEvent>,
+    /// Unbounded on purpose: the owner reads it only between two calls, so a
+    /// full channel would block the very call that has to return first.
+    events: mpsc::UnboundedSender<SessionTaskEvent>,
     started: bool,
     forwarder: Option<tokio::task::JoinHandle<()>>,
     flush: Option<mpsc::Sender<oneshot::Sender<()>>>,
@@ -74,37 +76,30 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
         Ok(level)
     }
 
+    /// SM-4 keeps the first 300 ms after the release.
     fn extend_tail(&mut self, samples: &[f32]) {
-        self.tail.extend_from_slice(samples);
-        if self.tail.len() > TAIL_SAMPLES {
-            let drop_count = self.tail.len() - TAIL_SAMPLES;
-            self.tail.drain(..drop_count);
-        }
+        let room = TAIL_SAMPLES.saturating_sub(self.tail.len());
+        self.tail
+            .extend_from_slice(&samples[..samples.len().min(room)]);
     }
 
-    /// EC-1.1 seam: mid-session recognizer replacement (cloud drop -> local).
-    pub fn recognizer_mut(&mut self) -> &mut R {
-        self.task.recognizer_mut()
+    /// EC-1.1: continue this utterance with another recognizer. Works while
+    /// listening and also after a failed `stop`, which can then be repeated.
+    pub async fn switch_recognizer(
+        &mut self,
+        recognizer: R,
+        config: AsrConfig,
+    ) -> Result<(), Error> {
+        self.task.switch_recognizer(recognizer, config).await
     }
 
-    /// EC-1.1: replay retained gated audio into the replacement recognizer.
-    pub fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
-        self.task.push_samples(samples)
-    }
-
-    /// EC-1.1: discard the dead recognizer without publishing anything.
-    pub async fn abort(&mut self) {
-        let _ = self.task.cancel().await;
-    }
-
-    /// EC-1.1: gated audio already delivered to the current recognizer.
-    pub fn utterance_samples(&self) -> &[f32] {
-        self.task.utterance_samples()
-    }
-
-    pub fn begin_release(&mut self) {
+    /// Enter tail mode. Audio captured before this moment is still speech and
+    /// goes through the pump, not into the tail.
+    pub fn begin_release(&mut self, now: std::time::Instant) -> Result<(), Error> {
+        let flushed = self.poll(now);
         self.releasing = true;
         self.tail.clear();
+        flushed
     }
 
     pub async fn service(&mut self) -> Result<(), Error> {
@@ -115,10 +110,9 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
         if let Some(rest) = self.capture.finish() {
             self.extend_tail(&rest);
         }
-        let tail = std::mem::take(&mut self.tail);
-        let result = self.task.stop(&tail).await;
-        self.tail.clear();
-        result
+        // The tail stays available: after a lost stream the same audio is
+        // finalized again by another recognizer.
+        self.task.stop(&self.tail).await
     }
 
     pub async fn cancel(&mut self) -> Result<(), Error> {
@@ -127,13 +121,12 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
     }
 
     pub async fn fail(&mut self, error: Error) {
-        self.tail.clear();
         self.task.fail(error).await;
     }
 }
 
 impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
-    pub fn new(recognizer: R, gate: G, events: mpsc::Sender<SessionTaskEvent>) -> Self {
+    pub fn new(recognizer: R, gate: G, events: mpsc::UnboundedSender<SessionTaskEvent>) -> Self {
         Self {
             pump: SessionPump::new(recognizer, gate),
             events,
@@ -149,10 +142,42 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         if self.started {
             return Err(Error::IllegalTransition("session already started".into()));
         }
-        let (asr_tx, mut asr_rx) = mpsc::channel(32);
+        let (asr_tx, asr_rx) = mpsc::channel(32);
         self.pump.start(config, asr_tx).await?;
         self.started = true;
         self.speech_reported = false;
+        self.spawn_forwarder(asr_rx);
+        Ok(())
+    }
+
+    /// EC-1.1: replace a dead recognizer. The new one first hears all gated
+    /// audio its predecessor received; capture and VAD state are kept.
+    pub async fn switch_recognizer(
+        &mut self,
+        recognizer: R,
+        config: AsrConfig,
+    ) -> Result<(), Error> {
+        self.pump.recognizer_mut().abort().await;
+        // Whatever the dead recognizer still had to say is transcribed again.
+        self.flush = None;
+        if let Some(forwarder) = self.forwarder.take() {
+            forwarder.abort();
+            let _ = forwarder.await;
+        }
+        *self.pump.recognizer_mut() = recognizer;
+        let (asr_tx, asr_rx) = mpsc::channel(32);
+        if self.started {
+            self.pump.recognizer_mut().start(config, asr_tx).await?;
+        } else {
+            self.pump.start(config, asr_tx).await?;
+            self.started = true;
+        }
+        self.spawn_forwarder(asr_rx);
+        let utterance = self.pump.utterance_samples().to_vec();
+        self.pump.recognizer_mut().feed(&utterance)
+    }
+
+    fn spawn_forwarder(&mut self, mut asr_rx: mpsc::Receiver<AsrEvent>) {
         let events = self.events.clone();
         let (flush_tx, mut flush_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
         self.flush = Some(flush_tx);
@@ -161,14 +186,14 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
                 tokio::select! {
                     event = asr_rx.recv() => {
                         let Some(event) = event else { break };
-                        if events.send(SessionTaskEvent::Asr(event)).await.is_err() {
+                        if events.send(SessionTaskEvent::Asr(event)).is_err() {
                             break;
                         }
                     }
                     ack = flush_rx.recv() => {
                         let Some(ack) = ack else { break };
                         while let Ok(event) = asr_rx.try_recv() {
-                            if events.send(SessionTaskEvent::Asr(event)).await.is_err() {
+                            if events.send(SessionTaskEvent::Asr(event)).is_err() {
                                 break;
                             }
                         }
@@ -178,7 +203,6 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
                 }
             }
         }));
-        Ok(())
     }
 
     async fn flush_forwarder(&mut self) {
@@ -191,16 +215,6 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         if let Some(forwarder) = self.forwarder.take() {
             let _ = forwarder.await;
         }
-    }
-
-    /// EC-1.1 seam: mid-session recognizer replacement (cloud drop -> local).
-    pub fn recognizer_mut(&mut self) -> &mut R {
-        self.pump.recognizer_mut()
-    }
-
-    /// EC-1.1: gated audio already delivered to the current recognizer.
-    pub fn utterance_samples(&self) -> &[f32] {
-        self.pump.utterance_samples()
     }
 
     pub fn push_samples(&mut self, samples: &[f32]) -> Result<(), Error> {
@@ -246,24 +260,19 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         self.flush_forwarder().await;
         match result {
             Ok(transcript) => {
-                if !silence_only {
-                    self.events
-                        .send(SessionTaskEvent::Final(transcript.clone()))
-                        .await
-                        .map_err(|_| Error::DbIo("session event receiver dropped".into()))?;
+                // Noise can pass the VAD and still contain no words.
+                let event = if silence_only || transcript.text.trim().is_empty() {
+                    SessionTaskEvent::SilenceOnly
                 } else {
-                    self.events
-                        .send(SessionTaskEvent::SilenceOnly)
-                        .await
-                        .map_err(|_| Error::DbIo("session event receiver dropped".into()))?;
-                }
+                    SessionTaskEvent::Final(transcript.clone())
+                };
+                self.events
+                    .send(event)
+                    .map_err(|_| Error::DbIo("session event receiver dropped".into()))?;
                 Ok(transcript)
             }
             Err(error) => {
-                let _ = self
-                    .events
-                    .send(SessionTaskEvent::Failed(error.clone()))
-                    .await;
+                let _ = self.events.send(SessionTaskEvent::Failed(error.clone()));
                 Err(error)
             }
         }
@@ -278,7 +287,6 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         self.flush_forwarder().await;
         self.events
             .send(SessionTaskEvent::Cancelled)
-            .await
             .map_err(|_| Error::DbIo("session event receiver dropped".into()))
     }
 
@@ -292,6 +300,6 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         }
         self.speech_reported = false;
         self.flush_forwarder().await;
-        let _ = self.events.send(SessionTaskEvent::Failed(error)).await;
+        let _ = self.events.send(SessionTaskEvent::Failed(error));
     }
 }

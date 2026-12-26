@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 pub mod deepgram;
+pub mod engines;
 pub mod local_whisper;
 #[cfg(target_os = "macos")]
 mod macos;

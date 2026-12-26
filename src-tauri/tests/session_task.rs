@@ -110,7 +110,7 @@ impl SpeechRecognizer for Rec {
 
 #[tokio::test]
 async fn fr_1_1_session_task_forwards_final_and_bounds_release_tail() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let fed_samples = Arc::new(AtomicUsize::new(0));
     let mut task = SessionTask::new(
         Rec {
@@ -131,7 +131,7 @@ async fn fr_1_1_session_task_forwards_final_and_bounds_release_tail() {
 
 #[tokio::test]
 async fn fr_1_3_vad_speech_is_reported_before_short_release() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed_for_task = std::sync::Arc::clone(&observed);
     let mut task = SessionTask::new(
@@ -153,7 +153,7 @@ async fn fr_1_3_vad_speech_is_reported_before_short_release() {
 
 #[tokio::test]
 async fn fr_1_1_session_task_cancel_emits_cancelled_without_final() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut task = SessionTask::new(
         Rec {
             fed_samples: Arc::default(),
@@ -169,7 +169,7 @@ async fn fr_1_1_session_task_cancel_emits_cancelled_without_final() {
 
 #[tokio::test]
 async fn fr_1_1_silence_only_session_emits_distinct_notice_outcome() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut task = SessionTask::new(
         Rec {
             fed_samples: Arc::default(),
@@ -189,7 +189,7 @@ async fn fr_1_1_silence_only_session_emits_distinct_notice_outcome() {
 
 #[tokio::test]
 async fn fr_1_1_finalize_forwards_last_asr_segment_before_final_event() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut task = SessionTask::new(SegmentOnFinalize { events: None }, Gate(vec![]), tx);
     task.start(AsrConfig::local("small")).await.unwrap();
     task.stop(&[]).await.unwrap();
@@ -204,7 +204,7 @@ async fn fr_1_1_finalize_forwards_last_asr_segment_before_final_event() {
 async fn fr_1_1_live_capture_session_drains_capture_into_vad_and_asr() {
     let (mut producer, consumer) = capture_queue(2_000);
     let capture = CapturePoller::new(CaptureProcessor::new(consumer, 16_000), 4_000);
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut session = LiveCaptureSession::new(
         capture,
         SessionTask::new(
@@ -225,4 +225,127 @@ async fn fr_1_1_live_capture_session_drains_capture_into_vad_and_asr() {
     let result = session.stop().await.unwrap();
     assert_eq!(result.text, "ok");
     assert!(matches!(rx.recv().await, Some(SessionTaskEvent::Final(_))));
+}
+
+/// Records exactly which samples reached the recognizer.
+#[derive(Clone, Default)]
+struct Heard {
+    samples: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    text: &'static str,
+    fail_finalize: bool,
+    events_on_finalize: usize,
+    events: Option<mpsc::Sender<AsrEvent>>,
+}
+
+impl Heard {
+    fn count(&self, value: f32) -> usize {
+        let samples = self.samples.lock().unwrap();
+        samples.iter().filter(|sample| **sample == value).count()
+    }
+}
+
+#[async_trait]
+impl SpeechRecognizer for Heard {
+    async fn start(&mut self, _: AsrConfig, tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        self.events = Some(tx);
+        Ok(())
+    }
+    fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.samples.lock().unwrap().extend_from_slice(samples);
+        Ok(())
+    }
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        if let Some(events) = &self.events {
+            for _ in 0..self.events_on_finalize {
+                let text = String::new();
+                events.send(AsrEvent::Partial { text }).await.unwrap();
+            }
+        }
+        if self.fail_finalize {
+            return Err(Error::NetStream("stream lost".into()));
+        }
+        Ok(FinalTranscript {
+            text: self.text.into(),
+            words: vec![],
+            language: None,
+        })
+    }
+    async fn abort(&mut self) {}
+}
+
+struct AlwaysSpeech;
+impl FrameGate for AlwaysSpeech {
+    fn classify(&mut self, _: &[f32]) -> Result<VadDecision, Error> {
+        Ok(VadDecision::Feed)
+    }
+}
+
+#[tokio::test]
+async fn sm_4_release_tail_is_limited_to_300_ms() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let heard = Heard::default();
+    let mut task = SessionTask::new(heard.clone(), AlwaysSpeech, tx);
+    task.start(AsrConfig::local("small")).await.unwrap();
+    task.push_samples(&vec![0.1; 480]).unwrap();
+    task.stop(&vec![0.5; 9_000]).await.unwrap();
+    assert_eq!((heard.count(0.1), heard.count(0.5)), (480, 4_800));
+}
+
+#[tokio::test]
+async fn sm_4_audio_captured_just_before_release_reaches_the_recognizer() {
+    let (mut producer, consumer) = capture_queue(20_000);
+    let capture = CapturePoller::new(CaptureProcessor::new(consumer, 16_000), 20_000);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let heard = Heard::default();
+    let mut session =
+        LiveCaptureSession::new(capture, SessionTask::new(heard.clone(), AlwaysSpeech, tx));
+    session.start(AsrConfig::local("small")).await.unwrap();
+    producer.push_interleaved(&vec![0.1_f32; 480], 1);
+    session.poll(std::time::Instant::now()).unwrap();
+    producer.push_interleaved(&vec![0.2_f32; 480], 1);
+    session.begin_release(std::time::Instant::now()).unwrap();
+    producer.push_interleaved(&vec![0.3_f32; 4_000], 1);
+    session.poll(std::time::Instant::now()).unwrap();
+    producer.push_interleaved(&vec![0.4_f32; 1_000], 1);
+    session.poll(std::time::Instant::now()).unwrap();
+    session.stop().await.unwrap();
+    assert_eq!(heard.count(0.2), 480, "speech before the release was lost");
+    assert_eq!(
+        (heard.count(0.3), heard.count(0.4)),
+        (4_000, 800),
+        "the tail is the first 300 ms after the release"
+    );
+}
+
+#[tokio::test]
+async fn fr_1_1_a_burst_of_recognizer_events_never_blocks_the_stop() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let recognizer = Heard {
+        events_on_finalize: 100,
+        text: "ok",
+        ..Heard::default()
+    };
+    let mut task = SessionTask::new(recognizer, AlwaysSpeech, tx);
+    task.start(AsrConfig::local("small")).await.unwrap();
+    // The session thread reads events only after `stop` returned.
+    tokio::time::timeout(std::time::Duration::from_secs(2), task.stop(&[]))
+        .await
+        .expect("stop must not wait for its own event reader")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fr_1_1_a_blank_transcript_is_reported_as_silence() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let recognizer = Heard {
+        text: " \n",
+        ..Heard::default()
+    };
+    let mut task = SessionTask::new(recognizer, AlwaysSpeech, tx);
+    task.start(AsrConfig::local("small")).await.unwrap();
+    task.stop(&[]).await.unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(SessionTaskEvent::SilenceOnly)
+    ));
 }

@@ -9,7 +9,7 @@ use crate::{error::Error, ipc::events::WordTiming};
 use async_trait::async_trait;
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -78,15 +78,20 @@ pub trait LocalDecoder: Send + 'static {
 /// Persistence seam for `asr.effectiveLocalModel`. The session/settings owner
 /// supplies the real implementation; tests use a recording closure/object.
 pub trait EffectiveModelPersistence: Send + Sync {
+    /// Only an installed tier can serve the next session, so a slow decode
+    /// never selects one that would make every later start fail.
+    fn is_installed(&self, _model: &str) -> bool {
+        true
+    }
     fn set_effective_local_model(&self, model: &str) -> Result<(), Error>;
 }
 
 /// Production whisper.cpp adapter. Its constructor opens only an already
 /// installed local model path; it has no downloader or network dependency.
 pub struct WhisperRsDecoder {
-    // The state borrows native resources from this owning context; retain it
-    // for the decoder's full lifetime even though calls use `state` directly.
-    _context: whisper_rs::WhisperContext,
+    // The state borrows native resources from this owning context, so it must
+    // live as long as the decoder.
+    context: whisper_rs::WhisperContext,
     state: whisper_rs::WhisperState,
     language: Option<String>,
     translate_to_english: bool,
@@ -108,7 +113,7 @@ impl WhisperRsDecoder {
             .create_state()
             .map_err(|error| Error::AsrLoad(format!("creating local Whisper state: {error}")))?;
         Ok(Self {
-            _context: context,
+            context,
             state,
             language: None,
             translate_to_english: false,
@@ -133,6 +138,8 @@ impl LocalDecoder for WhisperRsDecoder {
         params.set_initial_prompt(initial_prompt);
         params.set_language(self.language.as_deref());
         params.set_translate(self.translate_to_english);
+        // The state outlives a session; only `initial_prompt` may carry text.
+        params.set_no_context(true);
         params.set_n_threads(self.n_threads);
         params.set_token_timestamps(true);
         params.set_single_segment(false);
@@ -145,6 +152,7 @@ impl LocalDecoder for WhisperRsDecoder {
             .full(params, samples)
             .map_err(|error| Error::AsrLoad(format!("decoding local Whisper audio: {error}")))?;
 
+        let end_of_text = self.context.token_eot();
         let mut text = String::new();
         let mut tokens = Vec::new();
         for segment in self.state.as_iter() {
@@ -152,11 +160,16 @@ impl LocalDecoder for WhisperRsDecoder {
             for index in 0..segment.n_tokens() {
                 if let Some(token) = segment.get_token(index) {
                     let data = token.token_data();
-                    tokens.push(TokenTiming {
-                        text: token.to_string(),
-                        start_ms: (data.t0.max(0) as u32).saturating_mul(10),
-                        end_ms: (data.t1.max(0) as u32).saturating_mul(10),
-                    });
+                    push_text_token(
+                        &mut tokens,
+                        token.token_id(),
+                        end_of_text,
+                        TokenTiming {
+                            text: token.to_string(),
+                            start_ms: (data.t0.max(0) as u32).saturating_mul(10),
+                            end_ms: (data.t1.max(0) as u32).saturating_mul(10),
+                        },
+                    );
                 }
             }
         }
@@ -167,6 +180,71 @@ impl LocalDecoder for WhisperRsDecoder {
             language_confidence: None,
         })
     }
+}
+
+/// Keeps the most recently loaded model in memory between sessions. Loading
+/// takes up to seconds, far too long to repeat on every hotkey press.
+pub struct DecoderCache<D> {
+    loaded: Option<(PathBuf, Arc<Mutex<D>>)>,
+}
+
+impl<D> Default for DecoderCache<D> {
+    fn default() -> Self {
+        Self { loaded: None }
+    }
+}
+
+impl<D> DecoderCache<D> {
+    /// Returns the cached decoder for `path`, or replaces it through `load`. A
+    /// decoder whose worker panicked is reloaded instead of failing forever.
+    pub fn get_or_load(
+        &mut self,
+        path: &Path,
+        load: impl FnOnce(&Path) -> Result<D, Error>,
+    ) -> Result<Arc<Mutex<D>>, Error> {
+        if let Some((loaded, decoder)) = &self.loaded {
+            if loaded == path && !decoder.is_poisoned() {
+                return Ok(Arc::clone(decoder));
+            }
+        }
+        // Release the old model first; two large ones may not fit in memory.
+        self.loaded = None;
+        let decoder = Arc::new(Mutex::new(load(path)?));
+        self.loaded = Some((path.to_path_buf(), Arc::clone(&decoder)));
+        Ok(decoder)
+    }
+}
+
+/// Whisper lists control tokens (`[_BEG_]`, `[_TT_n]`, end of text) next to the
+/// spoken ones. Their ids start at the end-of-text id; they are not words.
+fn push_text_token(tokens: &mut Vec<TokenTiming>, id: i32, end_of_text: i32, token: TokenTiming) {
+    if id < end_of_text {
+        tokens.push(token);
+    }
+}
+
+/// Runs one decode on the blocking pool. Session options are applied under the
+/// same lock, and the clock starts after it: a decoder still busy with a
+/// cancelled session must neither block the caller nor look like a slow model.
+async fn decode_blocking<D: LocalDecoder>(
+    decoder: Arc<Mutex<D>>,
+    config: Option<AsrConfig>,
+    samples: Vec<f32>,
+    prompt: String,
+) -> Result<(DecodedWindow, u64), Error> {
+    tokio::task::spawn_blocking(move || {
+        let mut decoder = decoder
+            .lock()
+            .map_err(|_| Error::AsrLoad("local decoder lock poisoned".into()))?;
+        if let Some(config) = &config {
+            decoder.configure(config)?;
+        }
+        let started = Instant::now();
+        let decoded = decoder.decode(&samples, &prompt)?;
+        Ok((decoded, started.elapsed().as_millis() as u64))
+    })
+    .await
+    .map_err(|error| Error::AsrLoad(format!("local decoder worker failed: {error}")))?
 }
 
 #[derive(Debug)]
@@ -204,8 +282,13 @@ pub struct LocalWhisperEngine<D: LocalDecoder> {
 
 impl<D: LocalDecoder> LocalWhisperEngine<D> {
     pub fn new(decoder: D) -> Self {
+        Self::with_shared_decoder(Arc::new(Mutex::new(decoder)))
+    }
+
+    /// Reuses a decoder that outlives this session (see [`DecoderCache`]).
+    pub fn with_shared_decoder(decoder: Arc<Mutex<D>>) -> Self {
         Self {
-            decoder: Arc::new(Mutex::new(decoder)),
+            decoder,
             pending: Vec::new(),
             queued: VecDeque::new(),
             dictionary_bias: String::new(),
@@ -270,8 +353,8 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
     /// This is bounded to work that is already finished: capture never waits
     /// for a decoder during the live session.
     pub async fn service_live(&mut self) -> Result<(), Error> {
-        if self.live_tasks.front().is_some_and(JoinHandle::is_finished) {
-            let task = self.live_tasks.pop_front().expect("checked front task");
+        let finished = self.live_tasks.front().is_some_and(JoinHandle::is_finished);
+        if let Some(task) = finished.then(|| self.live_tasks.pop_front()).flatten() {
             let completed = task.await.map_err(|error| {
                 Error::AsrLoad(format!("local decoder worker failed: {error}"))
             })??;
@@ -326,6 +409,7 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
         let serial_decode = Arc::clone(&self.serial_decode);
         let prompt_state = Arc::clone(&self.live_prompt);
         let dictionary_bias = self.dictionary_bias.clone();
+        let config = self.config.clone();
         let tx = self.sender.clone();
         self.live_tasks.push_back(tokio::spawn(async move {
             let _serial = serial_decode.lock().await;
@@ -339,16 +423,8 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
                 (bias, true) => bias.to_owned(),
                 (bias, false) => format!("{bias}\n{carry}"),
             };
-            let samples = window.samples.clone();
-            let started = Instant::now();
-            let decoded = tokio::task::spawn_blocking(move || {
-                decoder
-                    .lock()
-                    .map_err(|_| Error::AsrLoad("local decoder lock poisoned".into()))?
-                    .decode(&samples, &prompt)
-            })
-            .await
-            .map_err(|error| Error::AsrLoad(format!("local decoder worker failed: {error}")))??;
+            let (decoded, elapsed_ms) =
+                decode_blocking(decoder, config, window.samples.clone(), prompt).await?;
             *prompt_state
                 .lock()
                 .map_err(|_| Error::AsrLoad("local prompt lock poisoned".into()))? =
@@ -365,7 +441,7 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
             Ok(CompletedWindow {
                 window,
                 decoded,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms,
             })
         }));
     }
@@ -414,19 +490,15 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
     async fn decode_window(&mut self, window: Window) -> Result<(), Error> {
         let prompt = self.initial_prompt();
         let duration_ms = samples_to_ms(window.samples.len());
-        let decoder = Arc::clone(&self.decoder);
-        let started = Instant::now();
-        let decoded = tokio::task::spawn_blocking(move || {
-            let mut decoder = decoder
-                .lock()
-                .map_err(|_| Error::AsrLoad("local decoder lock poisoned".into()))?;
-            decoder.decode(&window.samples, &prompt)
-        })
-        .await
-        .map_err(|error| Error::AsrLoad(format!("local decoder worker failed: {error}")))??;
-        let elapsed = started.elapsed();
+        let (decoded, elapsed_ms) = decode_blocking(
+            Arc::clone(&self.decoder),
+            self.config.clone(),
+            window.samples,
+            prompt,
+        )
+        .await?;
 
-        self.record_decode_speed(elapsed.as_millis() as u64, duration_ms as u64)
+        self.record_decode_speed(elapsed_ms, duration_ms as u64)
             .await;
         let words = words_from_tokens(
             &decoded.text,
@@ -480,7 +552,7 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
 
     async fn record_decode_speed(&mut self, elapsed_ms: u64, duration_ms: u64) {
         if elapsed_ms > duration_ms.saturating_mul(3) / 2 {
-            self.consecutive_slow_decodes += 1;
+            self.consecutive_slow_decodes = self.consecutive_slow_decodes.saturating_add(1);
         } else {
             self.consecutive_slow_decodes = 0;
         }
@@ -495,7 +567,11 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
                 .await;
         }
         if let Some(model) = self.config.as_ref().map(|cfg| cfg.local_model.as_str()) {
-            self.effective_model_next_session = lower_model_tier(model).map(str::to_owned);
+            let persistence = self.effective_model_persistence.as_deref();
+            self.effective_model_next_session =
+                std::iter::successors(lower_model_tier(model), |tier| lower_model_tier(tier))
+                    .find(|tier| persistence.map_or(true, |models| models.is_installed(tier)))
+                    .map(str::to_owned);
             if let (Some(persistence), Some(effective_model)) = (
                 &self.effective_model_persistence,
                 &self.effective_model_next_session,
@@ -531,10 +607,6 @@ impl<D: LocalDecoder> SpeechRecognizer for LocalWhisperEngine<D> {
             language: cfg.language.clone(),
         };
         self.consecutive_slow_decodes = 0;
-        self.decoder
-            .lock()
-            .map_err(|_| Error::AsrLoad("local decoder lock poisoned".into()))?
-            .configure(&cfg)?;
         self.config = Some(cfg);
         self.sender = Some(tx);
         Ok(())
@@ -687,6 +759,120 @@ mod window_logic {
                 language_confidence: None,
             })
         }
+    }
+
+    /// Real models directory: only the files written there are installed.
+    struct InstalledPersistence {
+        models: crate::asr::model_manager::ModelManager,
+        persisted: Mutex<Vec<String>>,
+    }
+    impl EffectiveModelPersistence for InstalledPersistence {
+        fn is_installed(&self, model: &str) -> bool {
+            self.models.resolve_installed(model).is_ok()
+        }
+        fn set_effective_local_model(&self, model: &str) -> Result<(), Error> {
+            self.persisted.lock().unwrap().push(model.to_owned());
+            Ok(())
+        }
+    }
+
+    async fn downgrade_with_installed(files: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files {
+            std::fs::write(dir.path().join(file), b"model").unwrap();
+        }
+        let persistence = Arc::new(InstalledPersistence {
+            models: crate::asr::model_manager::ModelManager::new(dir.path()).unwrap(),
+            persisted: Mutex::default(),
+        });
+        let (tx, _rx) = mpsc::channel(4);
+        let mut engine = LocalWhisperEngine::new(Decoder);
+        engine.set_effective_model_persistence(persistence.clone());
+        engine.start(AsrConfig::local("medium"), tx).await.unwrap();
+        engine.record_decode_speed(6_001, 4_000).await;
+        engine.record_decode_speed(6_001, 4_000).await;
+        let persisted = persistence.persisted.lock().unwrap().clone();
+        persisted
+    }
+
+    #[tokio::test]
+    async fn slow_decodes_never_select_a_model_that_is_not_installed() {
+        assert!(downgrade_with_installed(&["ggml-medium.bin"])
+            .await
+            .is_empty());
+        assert_eq!(
+            downgrade_with_installed(&["ggml-medium.bin", "ggml-base.bin"]).await,
+            ["base"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_run_of_slow_decodes_reports_once_without_overflow() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut engine = LocalWhisperEngine::new(Decoder);
+        engine.start(AsrConfig::local("medium"), tx).await.unwrap();
+        for _ in 0..600 {
+            engine.record_decode_speed(6_001, 4_000).await;
+        }
+        assert!(matches!(rx.try_recv(), Ok(AsrEvent::Error { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn control_tokens_do_not_become_words() {
+        const EOT: i32 = 50_257;
+        let mut tokens = Vec::new();
+        for (id, text, start_ms, end_ms) in [
+            (EOT + 107, "[_BEG_]", 0, 0),
+            (18_435, " Hello", 0, 400),
+            (1_002, " world", 400, 800),
+            (13, ".", 800, 820),
+            (EOT + 207, "[_TT_100]", 1_000, 1_000),
+            (EOT, "<|endoftext|>", 1_000, 1_000),
+        ] {
+            let text = text.to_owned();
+            push_text_token(
+                &mut tokens,
+                id,
+                EOT,
+                TokenTiming {
+                    text,
+                    start_ms,
+                    end_ms,
+                },
+            );
+        }
+        let words = words_from_tokens(" Hello world.", &tokens, 0, &[]);
+        let words: Vec<_> = words.iter().map(|word| word.w.as_str()).collect();
+        assert_eq!(words, ["Hello", "world."]);
+    }
+
+    #[test]
+    fn decoder_cache_loads_a_model_once_until_the_path_changes_or_it_breaks() {
+        let loads = std::cell::RefCell::new(Vec::new());
+        let mut cache = DecoderCache::default();
+        let mut load = |path: &str| {
+            cache
+                .get_or_load(Path::new(path), |path| {
+                    loads.borrow_mut().push(path.to_path_buf());
+                    Ok(Decoder)
+                })
+                .unwrap()
+        };
+        load("small");
+        let small = load("small");
+        assert_eq!(loads.borrow().len(), 1);
+        load("base");
+        assert_eq!(loads.borrow().len(), 2);
+        drop(small);
+        let base = load("base");
+        let _ = std::thread::spawn(move || {
+            let _held = base.lock().unwrap();
+            panic!("decoder worker crashed");
+        })
+        .join();
+        load("base");
+        assert_eq!(loads.borrow().len(), 3, "a broken decoder is reloaded");
     }
 
     #[derive(Default)]
