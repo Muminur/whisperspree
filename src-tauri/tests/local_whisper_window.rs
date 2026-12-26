@@ -173,7 +173,8 @@ async fn fr_1_1_live_service_reaps_completed_window_before_finalize() {
 
     engine.feed(&samples(8_000)).unwrap();
     let mut segments = 0;
-    for _ in 0..100 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         engine.service_live().await.unwrap();
         while let Ok(event) = events.try_recv() {
             if matches!(event, AsrEvent::Segment { .. }) {
@@ -183,7 +184,7 @@ async fn fr_1_1_live_service_reaps_completed_window_before_finalize() {
         if segments >= 2 {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     assert_eq!(
@@ -430,4 +431,57 @@ async fn fr_1_1_corrupt_model_decoder_returns_asr_load_without_network() {
     engine.feed(&samples(240)).unwrap();
 
     assert!(matches!(engine.finalize().await, Err(Error::AsrLoad(_))));
+}
+
+/// Shares its configured language so tests can see which session is active.
+struct SlowConfigurableDecoder {
+    language: Option<String>,
+    delay: Duration,
+}
+
+impl LocalDecoder for SlowConfigurableDecoder {
+    fn configure(&mut self, cfg: &AsrConfig) -> Result<(), Error> {
+        self.language = cfg.language.clone();
+        Ok(())
+    }
+    fn decode(&mut self, _: &[f32], _: &str) -> Result<DecodedWindow, Error> {
+        std::thread::sleep(self.delay);
+        Ok(DecodedWindow {
+            text: self.language.clone().unwrap_or_default(),
+            tokens: vec![],
+            language: self.language.clone(),
+            language_confidence: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_new_session_does_not_wait_for_the_cancelled_sessions_decode() {
+    let decoder = Arc::new(Mutex::new(SlowConfigurableDecoder {
+        language: None,
+        delay: Duration::from_millis(400),
+    }));
+    let session = |language: &str| AsrConfig {
+        language: Some(language.into()),
+        ..AsrConfig::local("small")
+    };
+    let (tx, _rx) = mpsc::channel(16);
+    let mut first = LocalWhisperEngine::with_shared_decoder(decoder.clone());
+    first.start(session("en"), tx.clone()).await.unwrap();
+    first.feed(&samples(4_000)).unwrap();
+    // Let the worker take the decoder before cancelling.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while decoder.try_lock().is_ok() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    first.abort().await;
+
+    let mut second = LocalWhisperEngine::with_shared_decoder(decoder.clone());
+    second.start(session("de"), tx).await.unwrap();
+    assert!(
+        decoder.try_lock().is_err(),
+        "start returned while the old decode was still running"
+    );
+    second.feed(&samples(1_000)).unwrap();
+    assert_eq!(second.finalize().await.unwrap().text, "de");
 }

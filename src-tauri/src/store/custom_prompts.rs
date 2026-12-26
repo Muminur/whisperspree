@@ -58,14 +58,16 @@ pub fn insert_custom_prompt(conn: &Connection, row: &CustomPromptRow) -> Result<
     Ok(())
 }
 
-/// §9.1 `update_custom_prompt`.
+/// §9.1 `update_custom_prompt`; `DB-IO` if `row.id` matches nothing.
+/// `created_at` is never rewritten.
 pub fn update_custom_prompt(conn: &Connection, row: &CustomPromptRow) -> Result<(), Error> {
-    conn.execute(
-        "UPDATE custom_prompts SET name = ?2, prompt_text = ?3, created_at = ?4 WHERE id = ?1",
-        rusqlite::params![row.id, row.name, row.prompt_text, row.created_at],
-    )
-    .map_err(|e| super::db_io("update_custom_prompt", e))?;
-    Ok(())
+    let changed = conn
+        .execute(
+            "UPDATE custom_prompts SET name = ?2, prompt_text = ?3 WHERE id = ?1",
+            rusqlite::params![row.id, row.name, row.prompt_text],
+        )
+        .map_err(|e| super::db_io("update_custom_prompt", e))?;
+    super::require_updated("update_custom_prompt", changed)
 }
 
 /// §9.1 `delete_custom_prompt`. Returns whether a row was actually deleted.
@@ -131,5 +133,43 @@ mod tests {
         let deleted_again =
             delete_custom_prompt(&conn, "prompt-1").expect("delete on a missing id must not error");
         assert!(!deleted_again);
+    }
+
+    /// AC: §9.1 — an edit changes what the user edits, not when the prompt was
+    /// created.
+    #[test]
+    fn update_keeps_created_at() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let row = sample("prompt-1", "Follow-up email");
+        insert_custom_prompt(&conn, &row).expect("insert_custom_prompt");
+
+        let edit = CustomPromptRow {
+            name: "Reply".to_string(),
+            created_at: "2030-01-01T00:00:00Z".to_string(),
+            ..row.clone()
+        };
+        update_custom_prompt(&conn, &edit).expect("update_custom_prompt");
+
+        assert_eq!(
+            list_custom_prompts(&conn).expect("list"),
+            vec![CustomPromptRow {
+                name: "Reply".to_string(),
+                ..row
+            }]
+        );
+    }
+
+    /// AC: §9.1 — editing an id that no longer exists is reported instead of
+    /// "succeeding" while the edit is lost.
+    #[test]
+    fn update_of_a_missing_id_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+
+        let err = update_custom_prompt(&conn, &sample("missing", "Follow-up email"))
+            .expect_err("no row matched the id");
+        assert_eq!(err.code(), "DB-IO");
+        assert!(list_custom_prompts(&conn).expect("list").is_empty());
     }
 }

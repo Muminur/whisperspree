@@ -1,45 +1,381 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="WhisperSpree: hold the right Option key, speak, and release to insert the text" width="100%">
+</p>
+
 # WhisperSpree
 
-System-wide AI dictation for macOS. Hold a hotkey in **any** app, speak, release — clean, polished text appears in the focused text field.
+A macOS menu-bar app for system-wide push-to-talk dictation: hold a key, speak, release, and the text goes into the app you are using.
 
-> **Status: v0.1.0 in development** — foundations underway: the Tauri 2 app shell (menu-bar app, HUD/Settings/History/Onboarding windows), the full CI test gate, the core error taxonomy with redacted rolling-file logging, the settings store (atomic writes, keychain-backed API keys), and the local SQLite history/dictionary/snippet stores with a retention job are in place. Pre-built releases and the one-line installer will ship with the first tagged release. Until then, build from source (below).
+[![CI](https://github.com/Muminur/whisperspree/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Muminur/whisperspree/actions/workflows/ci.yml)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555555?logo=apple&logoColor=white)
+![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-stable-B7410E?logo=rust&logoColor=white)
+![React 18](https://img.shields.io/badge/React-18-20232A?logo=react&logoColor=61DAFB)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
 
-## What it does
+> [!WARNING]
+> **v0.1.0 is in development and not ready for daily use.** There is no release or installer. The foundations and runtime slices are in the code, end-to-end dictation is still being stabilised, and a hardening pass is in progress.
 
-- **Real-time speech-to-text** — cloud streaming (Deepgram) or fully local (whisper.cpp). Local mode is first-class: everything works offline.
-- **Writes like you type, not like you talk** — an AI cleanup pass removes "um/uh", false starts, and self-corrections, and fixes grammar and punctuation.
-- **Knows where it's typing** — the frontmost app sets the style: casual for Slack, professional for email, verbatim-safe for code editors and terminals.
-- **Programmable** — personal dictionary, spoken snippet macros, custom prompts, tone personas, and 17 transform templates ("turn that into a follow-up email").
-- **Multilingual** — ~99 languages with auto-detect and optional live translation.
-- **Private by default** — no telemetry, mic opens only while dictating, API keys live in the macOS keychain, no audio stored unless you opt in. Local mode with post-processing off sends zero bytes off the machine.
+Where it stands today:
 
-## Requirements
+- The app connects the hotkey, microphone capture, speech detection, a speech-to-text engine and text insertion.
+- The text it inserts is the raw transcript with spoken commands applied. The LLM cleanup step is written but not connected.
+- No dictation history is recorded, and there are no screens for API keys or model downloads.
+- Validation on real hardware is still open (see Q15 in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md)).
 
-- macOS 13+ (Apple Silicon or Intel)
-- Permissions: Microphone, Accessibility, Input Monitoring (guided onboarding on first run)
-- Optional: Deepgram API key (cloud transcription), Anthropic API key (text polish)
+**Contents:** [How it works](#how-it-works) · [Features](#features) · [Tech stack](#tech-stack) · [Project structure](#project-structure) · [Getting started](#getting-started) · [Development](#development) · [Privacy and security](#privacy-and-security) · [Contributing](#contributing)
 
-## Installation
+## How it works
 
-**Releases:** coming with v0.1.0 — a signed `.dmg` and a one-line installer script will be published on the Releases page.
+### Modules
 
-**Build from source (current):**
+Solid arrows are connected in the running app. The dashed arrow leads to code that is written but not connected yet.
+
+```mermaid
+flowchart TD
+    HK["Global hotkey (hotkey/)"] --> SM
+    TRAY["Menu-bar menu (lib.rs)"] --> SM
+    UI["React windows (src/)"] <-->|"commands and events (ipc/)"| SM
+    STORE[("Settings, Keychain (store/), model files")] --> SM
+    SM["Session pipeline (pipeline/)"] --> AUDIO["Capture and speech detection (audio/)"]
+    AUDIO --> MODE["Engine choice (asr/)"]
+    MODE -->|"cloud"| DG["Deepgram"]
+    MODE -->|"local"| WH["whisper.cpp"]
+    DG --> TEXT["Transcript"]
+    WH --> TEXT
+    TEXT --> CMD["Voice commands (pipeline/)"]
+    CMD --> INJ["Insert: type, paste or clipboard (inject/)"]
+    CTX["Frontmost app check (context/)"] --> INJ
+    INJ --> APP["Focused app"]
+    TEXT -.-> LATER
+
+    subgraph LATER["Written, not connected yet"]
+        direction TB
+        LLM["LLM cleanup (llm/)"] ~~~ STYLE["Per-app styles (context/)"]
+        STYLE ~~~ DB[("SQLite history and lists (store/)")]
+    end
+```
+
+### One push-to-talk dictation
+
+Messages to the HUD are IPC events. A bare name such as `listening` is a `session:state` value.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as You
+    participant S as WhisperSpree
+    participant M as Microphone
+    participant A as Speech engine
+    participant T as Focused app
+    participant H as HUD
+
+    U->>S: Hold right Option
+    S->>T: Note frontmost app
+    S->>M: Open input
+    S->>A: Start
+    S-->>H: listening
+    loop While the key is held
+        M->>S: Audio
+        S->>A: Speech frames
+        S-->>H: audio:level
+    end
+    U->>S: Release the key
+    S-->>H: finalizing
+    Note over S,M: Collect 300 ms tail
+    S->>M: Close input
+    alt Under 600 ms of speech
+        S->>A: Abort
+        S-->>H: cancelled
+        Note over S,T: Nothing is inserted
+    else Speech detected
+        S->>A: Send tail, finalize
+        A-->>S: Transcript
+        S-->>H: transcript:final
+        S-->>H: post_processing
+        Note over S: No LLM call yet
+        S->>T: Check target and secure field
+        S-->>H: injecting
+        S->>T: Type, paste or copy
+        S-->>H: inject:done
+    end
+    S-->>H: idle
+```
+
+### Session states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Listening: HotkeyDown
+    Listening --> Listening: HotkeyDown (no second session)
+    Listening --> Finalizing: Release
+    Listening --> Cancelled: Escape
+    Listening --> Idle: Reset (no speech)
+    Finalizing --> PostProcessing: Finalized
+    PostProcessing --> Injecting: Processed
+    Injecting --> Idle: InjectDone
+    Cancelled --> Idle: Reset
+    Listening --> Error: Failed
+    Finalizing --> Error: Failed
+    PostProcessing --> Error: Failed
+    Injecting --> Error: Failed
+    Error --> Idle: Reset
+```
+
+These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`](src-tauri/src/pipeline/session.rs). `Reset` is also accepted from the other non-idle states. In `session:state` events the names are lower snake case, for example `post_processing`.
+
+## Features
+
+| State | Meaning |
+|---|---|
+| Implemented | Connected in the app, with automated tests. Not yet signed off on real hardware. |
+| In progress | Working parts exist, but the feature is incomplete, not connected to dictation, or not verified end to end. |
+| Planned | Groundwork only, such as tables, storage code, stubs or placeholder windows. |
+
+| Feature | State | Notes |
+|---|---|---|
+| Menu-bar app: single instance, tray menu, launch at login | Implemented | |
+| Global hotkey: push-to-talk or toggle | Implemented | Hold right Option by default. Toggle mode (Ctrl+Option+Space) is chosen in `settings.json`. Esc cancels while listening. |
+| Microphone capture, 16 kHz resampling, speech detection | Implemented | WebRTC VAD |
+| Text insertion | Implemented | By default types up to 200 characters and pastes longer text; in secure fields it only copies to the clipboard |
+| Session state machine and events | Implemented | |
+| Settings file and Keychain key storage | Implemented | |
+| Onboarding: permission status and System Settings shortcuts | Implemented | Opened from the menu |
+| Local speech-to-text (whisper.cpp) | In progress | Needs a model file placed by hand |
+| Cloud speech-to-text (Deepgram) | In progress | Needs a key in the Keychain |
+| Cloud-to-local fallback when the stream drops | In progress | |
+| Model download, checksum, cancel and delete | In progress | Backend commands only, no screen |
+| HUD overlay: state, level meter, engine badge | In progress | |
+| Settings window | In progress | Engine mode selector only |
+| LLM cleanup, personas, 17 transform templates | In progress | Prompts, Anthropic client and output checks are written; dictation does not call them |
+| Voice commands ("new line", "scratch that", "cancel dictation") | Implemented | On by default; `commands.enabled` in `settings.json` turns them off |
+| Per-app writing styles | In progress | Rule matching written, not called |
+| Dictation history | Planned | SQLite store and retention code exist; nothing is recorded and the window is a placeholder |
+| Dictionary, snippets, custom prompts | Planned | Tables and store code; their commands return `TODO` |
+| Language selection | In progress | `asr.language` in `settings.json` is passed to both engines; no screen |
+| Translation | Planned | Settings keys exist; dictation does not use them |
+| Packaged releases | Planned | None published |
+
+The UI and core share 42 typed commands and 10 events. 17 commands do real work; the other 25 are `TODO` stubs.
+
+## Tech stack
+
+| Area | Technology |
+|---|---|
+| App shell | Tauri 2, with the single-instance, autostart, global-shortcut and opener plugins |
+| Core | Rust (2021 edition), Tokio |
+| Audio | cpal (capture), rubato (resampling), webrtc-vad (speech detection) |
+| Speech-to-text | whisper.cpp through whisper-rs (Metal on Apple Silicon); Deepgram over tokio-tungstenite with rustls |
+| Text cleanup (not connected) | Anthropic Messages API over reqwest |
+| macOS integration | rdev, enigo, AppKit pasteboard through objc2, active-win-pos-rs |
+| Storage | SQLite through rusqlite (bundled), macOS Keychain through keyring, JSON settings through serde |
+| Errors and logs | thiserror, tracing, tracing-appender |
+| UI | React 18, TypeScript, Vite, Tailwind CSS 4 |
+| Tests | cargo test, cargo-llvm-cov, Vitest, Testing Library, Playwright |
+
+[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) records why individual dependencies and CI actions were added.
+
+## Project structure
+
+```text
+whisperspree/
+├── src-tauri/                  Rust core (Tauri app)
+│   ├── src/
+│   │   ├── lib.rs              startup: plugins, tray menu, logging, event bridge
+│   │   ├── main.rs             launcher
+│   │   ├── state.rs            state shared by the commands
+│   │   ├── error.rs            error codes and log redaction
+│   │   ├── hotkey/             global hotkey listener and rules
+│   │   ├── pipeline/           state machine, session runtime, voice commands
+│   │   ├── audio/              capture, resampling, buffers, speech detection
+│   │   ├── asr/                Deepgram, local Whisper, model manager, engine choice
+│   │   ├── llm/                prompts, Anthropic client, output checks
+│   │   ├── context/            frontmost app and style rules
+│   │   ├── inject/             typing, pasting, clipboard handling
+│   │   ├── ipc/                commands and events
+│   │   ├── store/              settings, Keychain, SQLite stores
+│   │   ├── network/            HTTPS-only request guard
+│   │   └── testutil/           test doubles and word-error-rate helpers
+│   ├── tests/                  integration and contract tests
+│   ├── migrations/             SQLite schema
+│   └── resources/              Whisper model manifest
+├── src/                        React and TypeScript windows
+│   ├── windows/                hud, settings, history, onboarding
+│   └── lib/                    typed IPC client and browser mock
+├── e2e/                        Playwright tests against the mock
+├── fixtures/                   audio and transcripts for speech tests
+├── scripts/                    repository policy, IPC sync, fixture generator
+├── testutil/                   repository policy regression tests
+├── docs/                       dependency notes and README assets
+└── .github/workflows/          CI and pull request policy
+```
+
+## Getting started
+
+WhisperSpree runs only on macOS, and for now you build it from source.
+
+### Requirements
+
+| Tool | Version | Notes |
+|---|---|---|
+| macOS | 13 or later | Whisper uses Metal on Apple Silicon and the CPU on Intel |
+| Xcode Command Line Tools | | `xcode-select --install` |
+| CMake | | Needed to build whisper.cpp |
+| Rust | stable | Install with rustup |
+| Node.js | 20 | The version CI uses |
+| pnpm | 10.34.0 | Pinned in `package.json`; `corepack enable` provides it |
+
+### Build and run
 
 ```bash
-# prerequisites: Xcode CLT, cmake, Rust (stable), Node 22+, pnpm 11+
 git clone https://github.com/Muminur/whisperspree.git
 cd whisperspree
-pnpm i
-pnpm tauri dev     # run in development
-pnpm tauri build   # produce a release .dmg
+corepack enable
+pnpm install --frozen-lockfile
+pnpm tauri dev
 ```
+
+No window opens at launch; use the menu-bar icon. `pnpm tauri build` makes a release build with a `.dmg` target (no signing identity is configured).
+
+### macOS permissions
+
+| Permission | Used for |
+|---|---|
+| Microphone | Capturing speech during a session |
+| Input Monitoring | The global push-to-talk key |
+| Accessibility | Typing or pasting into other apps, and checking for secure fields |
+
+Choose **Open Onboarding** in the menu to see each permission's status and jump to the matching System Settings pane. It does not open by itself.
+
+### Set up a speech engine
+
+The default mode is `auto`: cloud if a Deepgram key is stored, otherwise local. You can change it in the Settings window or the menu.
+
+- **Local:** copy a model file into `~/Library/Application Support/WhisperSpree/models/`. The default model is `small` (`ggml-small.bin`). File names, source and SHA-256 sums are in [`model_manifest.json`](src-tauri/resources/model_manifest.json). A file you copy by hand is not checked by the app, so verify it with `shasum -a 256`.
+- **Cloud:** store your Deepgram API key in the macOS Keychain as a generic password with service `whisperspree` and account `deepgram_api_key`.
 
 ## Development
 
-- Rust core in `src-tauri/` (audio, ASR, LLM post-processing, injection, storage)
-- React + TypeScript windows in `src/` (HUD, Settings, History, Onboarding)
-- Full test gate before every commit: `pnpm typecheck && pnpm test` plus `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` in `src-tauri/`
+### The CI gate
+
+[`ci.yml`](.github/workflows/ci.yml) runs on pull requests and on pushes to `main` and `v*` tags, using `macos-15` and Node 20. To run the same checks locally:
+
+```bash
+rustup component add rustfmt clippy llvm-tools-preview
+cargo install cargo-llvm-cov
+pnpm install --frozen-lockfile
+
+# Repository policy regression tests (needs python3)
+PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_GLOBAL=/dev/null sh testutil/repo_policy/test_t0_0_remediation.sh
+
+# Frontend
+pnpm typecheck
+pnpm test
+pnpm exec vitest run --coverage      # 85% threshold
+
+# Rust
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo llvm-cov --manifest-path src-tauri/Cargo.toml --fail-under-lines 85 \
+  --ignore-filename-regex '(^|/)(hotkey/|inject/macos|context/macos|audio/capture)|(^|/)(lib\.rs|main\.rs)$'
+
+# Hygiene: each command should print nothing
+grep -rnI --exclude-dir=target "danger_accept_invalid_certs" src-tauri/src src
+grep -rn "std::process::Command" src-tauri/src
+grep -rnE 'println!|eprintln!|dbg!' src-tauri/src
+grep -rnE 'eval\(|new Function\(|dangerouslySetInnerHTML' src
+
+# End to end (the tests drive your installed Google Chrome)
+pnpm exec playwright install chromium
+pnpm e2e
+```
+
+CI also does the following, which the commands above do not cover:
+
+- The hygiene step checks tracked file names.
+- On pushes, it scans commit metadata and checks for secrets. Pull requests get similar checks from [`pr-policy.yml`](.github/workflows/pr-policy.yml).
+- On `v*` tags, a separate job runs `pnpm tauri build`.
+
+### Opt-in tests
+
+These are ignored by default.
+
+```bash
+# Accuracy on the fixtures with a real local model
+WHISPERSPREE_TEST_MODEL=/path/to/ggml-tiny.bin \
+  cargo test --manifest-path src-tauri/Cargo.toml asr_golden -- --ignored
+
+# Live Deepgram smoke test
+WHISPERSPREE_LIVE_DG=1 WHISPERSPREE_DG_KEY=your-deepgram-key \
+  cargo test --manifest-path src-tauri/Cargo.toml --test deepgram -- --ignored
+```
+
+Set `WHISPERSPREE_LOG=debug` for more detailed logs.
+
+## Privacy and security
+
+### What leaves your Mac
+
+```mermaid
+flowchart TD
+    subgraph MAC["Your Mac"]
+        MIC["Microphone"] --> VAD["Speech detection"]
+        VAD -->|"local mode"| WH["whisper.cpp"]
+        MODELS[("Model files")] --> WH
+        WH --> TEXT["Transcript"]
+        KEYS[("Keychain")]
+        TEXT --> APP["Focused app"]
+    end
+
+    VAD -->|"cloud mode: audio"| DG["api.deepgram.com"]
+    KEYS -->|"cloud mode: API key"| DG
+    DG -->|"text"| TEXT
+    HF["huggingface.co and its hf.co storage"] -->|"model download, only on request"| MODELS
+    TEXT -.->|"not connected yet"| AN["api.anthropic.com"]
+```
+
+| During a dictation | Local mode | Cloud mode |
+|---|---|---|
+| Speech recognition | On your Mac | Deepgram |
+| Audio sent off the Mac | None | Detected speech plus the 300 ms tail, over TLS |
+| Network connections | None | `api.deepgram.com` |
+
+To keep audio on your Mac, set the mode to `local`; `auto` uses the cloud whenever a Deepgram key is stored.
+
+### Data on disk
+
+App data lives in `~/Library/Application Support/WhisperSpree/`.
+
+- **API keys** are kept in the macOS Keychain, not in app files. Fields that look like secrets are stripped from settings updates.
+- **Settings** (`settings.json`) are written atomically with owner-only permissions.
+- **Logs** (`logs/`) rotate daily, keep seven files, and redact saved API keys and common key, token and authorization header patterns.
+- **Audio** is held in memory during a session. The current code does not write it to disk.
+- **History** is not recorded: the app never opens the history database yet.
+
+### Clipboard and secure fields
+
+- After a paste, the previous clipboard text is restored, unless the clipboard changed in the meantime.
+- When inserting into a normal field, an image or file on the clipboard is not overwritten; the text is typed instead.
+- In a secure input field, or with no valid target app, nothing is typed or pasted. The text is placed on the clipboard, replacing what was there.
+
+### Guard rails
+
+- The web UI's content security policy limits it to app content and the Tauri IPC channel.
+- Model downloads use HTTPS, follow redirects only to the model host and its storage domains, and must match a pinned SHA-256 before they are installed.
+- CI fails if `danger_accept_invalid_certs` appears in the source, if the Rust core uses `std::process::Command` or print macros, or if the UI uses `eval` or `dangerouslySetInnerHTML`.
+- There is no analytics or crash-reporting code.
+
+## Contributing
+
+- Name branches `milestone<N>/t<N>-<n>-<slug>`, for example `milestone3/t3-1-short-description`.
+- `main` changes only through pull requests.
+- Write [Conventional Commits](https://www.conventionalcommits.org/), for example `feat(asr): ...` or `fix(ci): ...`.
+- Run the CI gate before opening a pull request.
+- Record the reason for a new dependency in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) and in the commit body.
+- Design questions and the decisions taken on them are in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md).
 
 ## License
 
-TBD (pre-release).
+To be decided. The repository has no license file yet.

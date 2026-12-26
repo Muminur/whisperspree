@@ -42,11 +42,18 @@ impl CapturePoller {
         now: std::time::Instant,
     ) -> (Option<Vec<f32>>, Option<AudioLevel>) {
         let level = self.processor.poll(now, &mut self.ring);
-        if self.ring.is_empty() {
-            (None, level)
-        } else {
-            (Some(self.ring.pop_frames(self.ring.len())), level)
-        }
+        (self.take_samples(), level)
+    }
+
+    /// The end of the capture, still held by the resampler. Call once no more
+    /// audio will be polled.
+    pub fn finish(&mut self) -> Option<Vec<f32>> {
+        self.processor.finish(&mut self.ring);
+        self.take_samples()
+    }
+
+    fn take_samples(&mut self) -> Option<Vec<f32>> {
+        (!self.ring.is_empty()).then(|| self.ring.pop_frames(self.ring.len()))
     }
 }
 
@@ -78,6 +85,10 @@ pub struct SessionPump<R, G> {
     gate: G,
     pending_samples: Vec<f32>,
     pre_speech: VecDeque<Vec<f32>>,
+    /// Non-speech frames seen since the last speech frame of the open
+    /// utterance. They are fed once speech resumes, so the recognizer never
+    /// hears a hole inside a word, and dropped if the endpoint fires instead.
+    held_non_speech: Vec<f32>,
     in_speech: bool,
     speech_observed: bool,
     started: bool,
@@ -85,10 +96,24 @@ pub struct SessionPump<R, G> {
     /// newest 30 s so a mid-session cloud->local swap can replay the utterance
     /// without unbounded memory.
     utterance: Vec<f32>,
+    /// All gated samples since the current recognizer started.
+    gated_samples: u64,
+}
+
+/// Where a replacement recognizer picks up the utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handover {
+    /// Position of the first replayed sample, on the predecessor's timeline.
+    pub replay_from: u64,
+    /// Samples at the start of the release tail that are already transcribed.
+    pub tail_covered: u64,
 }
 
 /// 30 s of 16 kHz mono — the EC-1.1 replay ceiling.
 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 30;
+/// How far the replay buffer overshoots the ceiling before it is trimmed, so
+/// that 30 s of audio is not shifted for every 30 ms frame.
+const UTTERANCE_TRIM_SAMPLES: usize = 16_000;
 
 impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     pub fn new(recognizer: R, gate: G) -> Self {
@@ -97,10 +122,12 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             gate,
             pending_samples: Vec::new(),
             pre_speech: VecDeque::with_capacity(3),
+            held_non_speech: Vec::new(),
             in_speech: false,
             speech_observed: false,
             started: false,
             utterance: Vec::new(),
+            gated_samples: 0,
         }
     }
 
@@ -110,9 +137,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         events: mpsc::Sender<AsrEvent>,
     ) -> Result<(), Error> {
         self.recognizer.start(config, events).await?;
-        self.pending_samples.clear();
-        self.pre_speech.clear();
-        self.in_speech = false;
+        self.clear_buffers();
         self.speech_observed = false;
         self.started = true;
         Ok(())
@@ -127,11 +152,19 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             ));
         }
         self.pending_samples.extend_from_slice(samples);
-        while self.pending_samples.len() >= VAD_FRAME_SAMPLES {
-            let frame: Vec<f32> = self.pending_samples.drain(..VAD_FRAME_SAMPLES).collect();
-            self.process_frame(frame)?;
-        }
-        Ok(())
+        // Frames are read in place and the buffer is compacted once: shifting
+        // the backlog after every frame is quadratic for a long one.
+        let mut pending = std::mem::take(&mut self.pending_samples);
+        let mut consumed = 0;
+        let result = pending
+            .chunks_exact(VAD_FRAME_SAMPLES)
+            .try_for_each(|frame| {
+                consumed += frame.len();
+                self.process_frame(frame)
+            });
+        pending.drain(..consumed);
+        self.pending_samples = pending;
+        result
     }
 
     pub async fn service(&mut self) -> Result<(), Error> {
@@ -143,48 +176,108 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         self.recognizer.service().await
     }
 
-    fn process_frame(&mut self, frame: Vec<f32>) -> Result<(), Error> {
-        let decision = self.gate.classify(&frame)?;
+    fn process_frame(&mut self, frame: &[f32]) -> Result<(), Error> {
+        let decision = self.gate.classify(frame)?;
         match decision {
             VadDecision::Suppress if !self.in_speech => {
                 if self.pre_speech.len() == 3 {
                     self.pre_speech.pop_front();
                 }
-                self.pre_speech.push_back(frame);
+                self.pre_speech.push_back(frame.to_vec());
             }
             VadDecision::SpeechStarted { buffered_frames } => {
                 self.in_speech = true;
                 self.speech_observed = true;
                 let buffered_frames = buffered_frames.saturating_sub(1) as usize;
                 let skip = self.pre_speech.len().saturating_sub(buffered_frames);
-                let priming: Vec<Vec<f32>> = self.pre_speech.drain(..).skip(skip).collect();
-                for buffered in priming {
-                    self.retain_utterance(&buffered);
-                    self.recognizer.feed(&buffered)?;
-                }
-                self.retain_utterance(&frame);
-                self.recognizer.feed(&frame)?;
+                let mut onset: Vec<f32> = self.pre_speech.drain(..).skip(skip).flatten().collect();
+                onset.extend_from_slice(frame);
+                self.feed_gated(&onset)?;
             }
             VadDecision::Feed => {
                 self.in_speech = true;
                 self.speech_observed = true;
-                self.retain_utterance(&frame);
-                self.recognizer.feed(&frame)?;
+                self.held_non_speech.extend_from_slice(frame);
+                self.feed_held()?;
             }
             VadDecision::Endpoint => {
                 self.in_speech = false;
                 self.pre_speech.clear();
+                self.held_non_speech.clear();
                 self.recognizer
                     .endpoint_silence(crate::audio::vad::ENDPOINT_SILENCE_MS)?;
             }
-            VadDecision::Suppress => {}
+            VadDecision::Suppress => self.held_non_speech.extend_from_slice(frame),
         }
         Ok(())
     }
 
+    /// Delivers utterance audio to the replay buffer and the recognizer. All of
+    /// it is retained first: whatever a dying recognizer refuses is replayed.
+    fn feed_gated(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.retain_utterance(samples);
+        samples
+            .chunks(VAD_FRAME_SAMPLES)
+            .try_for_each(|frame| self.recognizer.feed(frame))
+    }
+
+    fn feed_held(&mut self) -> Result<(), Error> {
+        let mut held = std::mem::take(&mut self.held_non_speech);
+        let result = self.feed_gated(&held);
+        held.clear();
+        self.held_non_speech = held;
+        result
+    }
+
+    /// The tail continues exactly where polling stopped, so everything still
+    /// buffered goes first: the quiet frames of an open utterance, a word too
+    /// young for the VAD, and the unfinished frame.
+    fn feed_buffered(&mut self) -> Result<(), Error> {
+        let mut buffered: Vec<f32> = self.pre_speech.drain(..).flatten().collect();
+        buffered.append(&mut self.held_non_speech);
+        buffered.append(&mut self.pending_samples);
+        self.feed_gated(&buffered)
+    }
+
+    fn clear_buffers(&mut self) {
+        self.pending_samples.clear();
+        self.pre_speech.clear();
+        self.held_non_speech.clear();
+        self.in_speech = false;
+    }
+
+    /// Ends the current utterance; further audio needs a new `start`.
+    fn close(&mut self) {
+        self.started = false;
+        self.clear_buffers();
+    }
+
     /// EC-1.1 replay buffer: the gated frames the current recognizer received.
     pub fn utterance_samples(&self) -> &[f32] {
-        &self.utterance
+        let start = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
+        &self.utterance[start..]
+    }
+
+    /// EC-1.1: drops the start of the replay buffer, of which the recognizer
+    /// already transcribed the first `covered` samples it was fed.
+    pub fn hand_over(&mut self, covered: u64) -> Handover {
+        let open = self.gated_samples.saturating_sub(covered);
+        let kept = usize::try_from(open)
+            .unwrap_or(usize::MAX)
+            .min(self.utterance_samples().len());
+        let handover = Handover {
+            replay_from: self.gated_samples - kept as u64,
+            tail_covered: covered.saturating_sub(self.gated_samples),
+        };
+        if open > kept as u64 {
+            tracing::warn!(
+                lost_samples = open - kept as u64,
+                "the replay buffer no longer holds all unrecognized speech"
+            );
+        }
+        self.utterance.drain(..self.utterance.len() - kept);
+        self.gated_samples = kept as u64;
+        handover
     }
 
     /// EC-1.1 seam: replace the recognizer mid-session (cloud drop -> local).
@@ -193,9 +286,10 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     }
 
     fn retain_utterance(&mut self, frame: &[f32]) {
+        self.gated_samples += frame.len() as u64;
         self.utterance.extend_from_slice(frame);
         let excess = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
-        if excess > 0 {
+        if excess > UTTERANCE_TRIM_SAMPLES {
             self.utterance.drain(..excess);
         }
     }
@@ -218,10 +312,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         }
         if self.gate.is_silence_only() {
             self.recognizer.abort().await;
-            self.started = false;
-            self.pending_samples.clear();
-            self.pre_speech.clear();
-            self.in_speech = false;
+            self.close();
             return Ok(FinalTranscript {
                 text: String::new(),
                 words: Vec::new(),
@@ -229,21 +320,18 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             });
         }
         let accepted = tail_samples.len().min(TAIL_SAMPLES);
-        for chunk in tail_samples[..accepted].chunks(VAD_FRAME_SAMPLES) {
-            if let Err(error) = self.recognizer.feed(chunk) {
-                self.recognizer.abort().await;
-                self.started = false;
-                self.pending_samples.clear();
-                self.pre_speech.clear();
-                self.in_speech = false;
-                return Err(error);
-            }
+        let fed = self.feed_buffered().and_then(|()| {
+            tail_samples[..accepted]
+                .chunks(VAD_FRAME_SAMPLES)
+                .try_for_each(|chunk| self.recognizer.feed(chunk))
+        });
+        if let Err(error) = fed {
+            self.recognizer.abort().await;
+            self.close();
+            return Err(error);
         }
         let result = self.recognizer.finalize().await;
-        self.started = false;
-        self.pending_samples.clear();
-        self.pre_speech.clear();
-        self.in_speech = false;
+        self.close();
         result
     }
 
@@ -253,10 +341,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
 
     pub async fn abort(&mut self) {
         self.recognizer.abort().await;
-        self.started = false;
-        self.pending_samples.clear();
-        self.pre_speech.clear();
-        self.in_speech = false;
+        self.close();
     }
 }
 

@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 pub mod deepgram;
+pub mod engines;
 pub mod local_whisper;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -56,6 +57,16 @@ pub struct FinalTranscript {
     pub language: Option<String>,
 }
 
+/// The final results a recognizer has already delivered. They stay valid when
+/// another recognizer takes over the utterance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinalizedSpeech {
+    pub segments: Vec<String>,
+    pub words: Vec<WordTiming>,
+    /// How many of the samples fed since `start` these results cover.
+    pub samples: u64,
+}
+
 /// The shared recognizer contract used by the session state machine (§9.3).
 #[async_trait]
 pub trait SpeechRecognizer: Send {
@@ -71,5 +82,10 @@ pub trait SpeechRecognizer: Send {
         Ok(())
     }
     async fn finalize(&mut self) -> Result<FinalTranscript, Error>;
+    /// What a successor need not recognize again (EC-1.1). By default nothing:
+    /// the successor then hears the utterance from its start.
+    fn finalized(&self) -> FinalizedSpeech {
+        FinalizedSpeech::default()
+    }
     async fn abort(&mut self);
 }

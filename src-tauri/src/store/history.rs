@@ -141,10 +141,16 @@ fn escape_like_term(term: &str) -> String {
     escaped
 }
 
+/// Chronological sort key for `dictations.created_at`. Comparing the strings
+/// would order `…:00.5Z` before `…:00Z` (`.` < `Z`); `julianday` parses both.
+/// An unparseable value sorts oldest instead of dropping out of the pages.
+const CREATED_KEY: &str = "COALESCE(julianday(created_at), 0)";
+
 /// §9.1 `list_dictations`: `LIKE` search on BOTH `raw_transcript` and
-/// `processed_text` when `q` is `Some`; `limit` bounds the result count;
-/// `before_id` keyset-pages strictly before that row's `created_at`
-/// (`idx_dictations_created`, newest-first).
+/// `processed_text` when `q` is `Some`; `limit` bounds the result count.
+/// Newest-first by `(created_at, id)`, and `before_id` keyset-pages strictly
+/// after that row in this order, so rows sharing a timestamp are never skipped
+/// or repeated. A `before_id` that matches no row is `DB-IO`.
 pub fn list_dictations(
     conn: &Connection,
     q: Option<&str>,
@@ -164,8 +170,15 @@ pub fn list_dictations(
         params.push(Box::new(format!("%{}%", escape_like_term(term))));
     }
     if let Some(id) = before_id {
+        // An unknown cursor would compare against NULL and return an empty page
+        // that reads as the end of history.
+        if get_dictation(conn, id)?.is_none() {
+            return Err(Error::DbIo(
+                "list_dictations: before_id matches no dictation".to_string(),
+            ));
+        }
         clauses.push(format!(
-            "created_at < (SELECT created_at FROM dictations WHERE id = ?{})",
+            "({CREATED_KEY}, id) < (SELECT {CREATED_KEY}, id FROM dictations WHERE id = ?{})",
             params.len() + 1
         ));
         params.push(Box::new(id.to_string()));
@@ -187,7 +200,7 @@ pub fn list_dictations(
 
     let sql = format!(
         "SELECT {DICTATION_COLUMNS} FROM dictations {where_clause} \
-         ORDER BY created_at DESC LIMIT ?{limit_placeholder}"
+         ORDER BY {CREATED_KEY} DESC, id DESC LIMIT ?{limit_placeholder}"
     );
 
     let mut stmt = conn
@@ -205,9 +218,13 @@ pub fn list_dictations(
     Ok(out)
 }
 
-/// §9.1 `delete_dictation` / §12 P-6: delete the row (transforms cascade via
-/// FK, §8.1) and return its `audio_path` (if any) so the caller can unlink it.
-/// `None` if the id did not exist.
+/// §9.1 `delete_dictation` / §12 P-6: unlink the row's audio and delete the
+/// row (transforms cascade via FK, §8.1); see [`delete_rows_with_audio`]. If
+/// the audio cannot be removed the row is kept and this returns `DB-IO`.
+///
+/// The returned `audio_path` is informational: the file is already dealt with,
+/// so callers must not unlink it again. `None` if the row had no audio or the
+/// id did not exist.
 pub fn delete_dictation(conn: &Connection, id: &str) -> Result<Option<PathBuf>, Error> {
     let audio_path: Option<Option<String>> = conn
         .query_row(
@@ -222,30 +239,30 @@ pub fn delete_dictation(conn: &Connection, id: &str) -> Result<Option<PathBuf>, 
         return Ok(None);
     };
 
-    conn.execute("DELETE FROM dictations WHERE id = ?1", [id])
-        .map_err(|e| super::db_io("delete_dictation", e))?;
-
-    Ok(audio_path.map(PathBuf::from))
+    let mut removed = delete_rows_with_audio(conn, vec![(id.to_string(), audio_path)])?;
+    Ok(removed.pop())
 }
 
-/// §9.1 `clear_history` / §12 P-6: delete every `dictations` row (transforms
-/// cascade) and return every non-null `audio_path` for the caller to unlink.
+/// §9.1 `clear_history` / §12 P-6: unlink all dictation audio and delete every
+/// `dictations` row (transforms cascade); see [`delete_rows_with_audio`]. Rows
+/// whose audio cannot be removed are kept and this returns `DB-IO`.
+///
+/// Returns the `audio_path` of each deleted row (informational, see
+/// [`delete_dictation`]).
 pub fn clear_history(conn: &Connection) -> Result<Vec<PathBuf>, Error> {
     let mut stmt = conn
-        .prepare("SELECT audio_path FROM dictations WHERE audio_path IS NOT NULL")
+        .prepare("SELECT id, audio_path FROM dictations")
         .map_err(|e| super::db_io("clear_history select", e))?;
-    let paths: Vec<PathBuf> = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
         .map_err(|e| super::db_io("clear_history select", e))?
-        .map(|r| r.map(PathBuf::from))
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| super::db_io("clear_history select", e))?;
     drop(stmt);
 
-    conn.execute("DELETE FROM dictations", [])
-        .map_err(|e| super::db_io("clear_history delete", e))?;
-
-    Ok(paths)
+    delete_rows_with_audio(conn, rows)
 }
 
 /// Insert one `dictation_transforms` row (FR-2.6 `reprocess_dictation`
@@ -317,9 +334,11 @@ pub fn export_history(conn: &Connection, w: &mut dyn std::io::Write) -> Result<u
 
 /// §8.1 retention job: delete `dictations` rows older than `retention_days`
 /// (cascading `dictation_transforms` — requires `foreign_keys=ON`, see the
-/// module doc), returning every collected `audio_path` for the caller/logger
-/// (best-effort unlink happens here too, confined to the app's own audio
-/// directory — see [`confine_to_audio_dir`]; scheduling itself is T0.5+).
+/// module doc), returning the `audio_path` of every deleted row for the
+/// caller/logger. Audio is unlinked here, confined to the app's own audio
+/// directory (see [`delete_rows_with_audio`]); a row whose audio cannot be
+/// removed is kept and reported without holding back the others. Scheduling
+/// itself is T0.5+.
 ///
 // PRD-QUESTION(Q11): §8.1 doesn't define what `retentionDays = 0` means.
 // Conservative resolution (OPEN_QUESTIONS Q11): 0 = retention DISABLED, a
@@ -358,38 +377,85 @@ pub fn retention_sweep(conn: &Connection, retention_days: u32) -> Result<Vec<Pat
         .map_err(|e| super::db_io("retention_sweep select", e))?;
     drop(stmt);
 
-    let mut expired_ids: Vec<String> = Vec::new();
-    let mut audio_paths: Vec<PathBuf> = Vec::new();
+    let mut expired: Vec<(String, Option<String>)> = Vec::new();
     for (id, created_at, audio_path) in rows {
         let Some(secs) = parse_iso8601_utc_seconds(&created_at) else {
             continue; // unparseable: never destroy data we can't prove is old
         };
         if secs < cutoff_secs {
-            expired_ids.push(id);
-            if let Some(p) = audio_path {
-                audio_paths.push(PathBuf::from(p));
-            }
+            expired.push((id, audio_path));
         }
     }
 
-    // Unlink before deleting the database row. If a confined audio asset cannot
-    // be removed, preserve the row so a later sweep can retry instead of
-    // orphaning private audio with no database reference (§12 P-6).
-    for path in &audio_paths {
-        if let Some(confined) = confine_to_audio_dir(conn, &path.to_string_lossy()) {
-            if let Err(error) = std::fs::remove_file(confined) {
-                tracing::warn!(code = "DB-IO", %error, "history audio unlink failed");
-                return Err(Error::DbIo(format!("history audio unlink failed: {error}")));
+    delete_rows_with_audio(conn, expired)
+}
+
+/// Delete `(id, audio_path)` dictation rows together with their audio (§12
+/// P-6). Each row is handled on its own: its confined audio is unlinked first,
+/// and only the rows whose audio is gone are then deleted, in one transaction.
+/// A row whose audio cannot be removed is kept, so a later delete/sweep can
+/// retry instead of orphaning private audio with no database reference, and is
+/// reported as `DB-IO` once every other row has been dealt with.
+///
+/// Returns the `audio_path` of each deleted row.
+fn delete_rows_with_audio(
+    conn: &Connection,
+    rows: Vec<(String, Option<String>)>,
+) -> Result<Vec<PathBuf>, Error> {
+    let mut deletable: Vec<String> = Vec::with_capacity(rows.len());
+    let mut audio_paths: Vec<PathBuf> = Vec::new();
+    let mut failed = 0usize;
+    let mut first_error = None;
+    for (id, audio_path) in rows {
+        if let Some(path) = audio_path {
+            if let Err(error) = remove_confined_audio(conn, &path) {
+                failed += 1;
+                first_error.get_or_insert(error);
+                continue;
             }
+            audio_paths.push(PathBuf::from(path));
+        }
+        deletable.push(id);
+    }
+
+    if !deletable.is_empty() {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| super::db_io("begin history delete", e))?;
+        for id in &deletable {
+            tx.execute("DELETE FROM dictations WHERE id = ?1", [id])
+                .map_err(|e| super::db_io("delete dictation", e))?;
+        }
+        tx.commit()
+            .map_err(|e| super::db_io("commit history delete", e))?;
+    }
+
+    match first_error {
+        None => Ok(audio_paths),
+        Some(error) => {
+            tracing::warn!(code = "DB-IO", %error, failed, "history audio unlink failed");
+            Err(Error::DbIo(format!(
+                "history audio unlink failed for {failed} dictation(s): {error}"
+            )))
         }
     }
+}
 
-    for id in &expired_ids {
-        conn.execute("DELETE FROM dictations WHERE id = ?1", [id])
-            .map_err(|e| super::db_io("retention_sweep delete", e))?;
+/// Unlink the audio a row points at, if it is ours to unlink (see
+/// [`confine_to_audio_dir`]).
+fn remove_confined_audio(conn: &Connection, audio_path: &str) -> std::io::Result<()> {
+    match confine_to_audio_dir(conn, audio_path)? {
+        Some(confined) => remove_if_present(&confined),
+        None => Ok(()),
     }
+}
 
-    Ok(audio_paths)
+/// `remove_file` for which "already gone" is success.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Security review B1 (BLOCKING): confine a DB-supplied candidate path to the
@@ -397,21 +463,37 @@ pub fn retention_sweep(conn: &Connection, retention_days: u32) -> Result<Vec<Pat
 /// caller unlinks it. Canonicalizes BOTH the audio directory and the
 /// candidate — this resolves `..` traversal and symlinks — and returns the
 /// canonicalized candidate only if it lies under the canonicalized audio
-/// directory. Returns `None` (skip the unlink, never error) if: the
+/// directory. Returns `Ok(None)` (nothing of ours to unlink) if: the
 /// connection has no known file path, the audio directory doesn't exist, the
 /// candidate doesn't exist, or the resolved candidate escapes the audio
-/// directory. Every unlink site in this module (and any future caller that
-/// unlinks a `delete_dictation`/`clear_history`-returned `audio_path`) MUST
-/// route through this guard rather than calling `std::fs::remove_file`
-/// directly on a DB-supplied path.
-pub(crate) fn confine_to_audio_dir(conn: &Connection, candidate: &str) -> Option<PathBuf> {
-    let audio_dir = audio_dir_for(conn)?;
-    let canonical_dir = std::fs::canonicalize(audio_dir).ok()?;
-    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
-    if canonical_candidate.starts_with(&canonical_dir) {
-        Some(canonical_candidate)
-    } else {
-        None
+/// directory. Any other failure to resolve either path is `Err`: it does not
+/// show that the audio is gone. Every unlink site MUST route through this
+/// guard rather than calling `std::fs::remove_file` directly on a DB-supplied
+/// path.
+pub(crate) fn confine_to_audio_dir(
+    conn: &Connection,
+    candidate: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(audio_dir) = audio_dir_for(conn) else {
+        return Ok(None);
+    };
+    let (Some(canonical_dir), Some(canonical_candidate)) = (
+        canonicalize_if_present(&audio_dir)?,
+        canonicalize_if_present(Path::new(candidate))?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(canonical_candidate
+        .starts_with(&canonical_dir)
+        .then_some(canonical_candidate))
+}
+
+/// `canonicalize` for which a missing path is `Ok(None)`.
+fn canonicalize_if_present(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -779,9 +861,66 @@ mod tests {
         );
     }
 
+    /// Follow `before_id` through every page, returning the ids in page order.
+    fn page_through(conn: &Connection, limit: i64) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            let cursor = seen.last().cloned();
+            let page = list_dictations(conn, None, limit, cursor.as_deref()).expect("page");
+            if page.is_empty() {
+                return seen;
+            }
+            seen.extend(page.into_iter().map(|row| row.id));
+            assert!(seen.len() <= 10, "paging must terminate: {seen:?}");
+        }
+    }
+
+    /// AC: §9.1 keyset paging — rows sharing the cursor's `created_at` are
+    /// neither skipped nor repeated, and ties have a fixed order.
+    #[test]
+    fn list_dictations_pages_through_rows_sharing_created_at() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        for id in ["b", "c", "a"] {
+            insert_dictation(&conn, &sample_dictation(id, "2026-01-01T00:00:00Z")).expect("insert");
+        }
+
+        assert_eq!(page_through(&conn, 2), vec!["c", "b", "a"]);
+    }
+
+    /// AC: §9.1 newest-first — whole-second and fractional `created_at` values
+    /// are ordered by time, not as strings (`.` sorts before `Z`).
+    #[test]
+    fn list_dictations_orders_mixed_precision_timestamps_by_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        for (id, ts) in [
+            ("whole", "2026-01-01T00:00:00Z"),
+            ("fraction", "2026-01-01T00:00:00.500Z"),
+            ("next", "2026-01-01T00:00:01Z"),
+        ] {
+            insert_dictation(&conn, &sample_dictation(id, ts)).expect("insert");
+        }
+
+        assert_eq!(page_through(&conn, 1), vec!["next", "fraction", "whole"]);
+    }
+
+    /// AC: §9.1 — a cursor that matches no row (e.g. just deleted) is an error,
+    /// not an empty page that reads as "end of history".
+    #[test]
+    fn list_dictations_rejects_an_unknown_before_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        insert_dictation(&conn, &sample_dictation("d1", "2026-01-01T00:00:00Z")).expect("insert");
+
+        let err = list_dictations(&conn, None, 2, Some("gone"))
+            .expect_err("an unknown cursor must be reported");
+        assert_eq!(err.code(), "DB-IO");
+    }
+
     /// AC: §9.1 `delete_dictation` / §12 P-6 — returns the deleted row's
-    /// `audio_path` so the caller can unlink it; `None` for a row with no
-    /// saved audio, and `None` (not an error) for a missing id.
+    /// `audio_path`; `None` for a row with no saved audio, and `None` (not an
+    /// error) for a missing id.
     #[test]
     fn delete_dictation_returns_audio_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -839,6 +978,92 @@ mod tests {
         assert!(list_dictations(&conn, None, 50, None)
             .expect("list after clear")
             .is_empty());
+    }
+
+    /// Insert a row whose `audio_path` is `audio`.
+    fn insert_with_audio(conn: &Connection, id: &str, audio: &Path) {
+        let mut row = sample_dictation(id, "2026-01-01T00:00:00Z");
+        row.audio_path = Some(audio.to_string_lossy().into_owned());
+        insert_dictation(conn, &row).expect("insert row with audio");
+    }
+
+    /// AC: §9.1 `delete_dictation` / §12 P-6 — the store unlinks the audio
+    /// itself instead of leaving that to whoever receives the path.
+    #[test]
+    fn delete_dictation_unlinks_audio_before_dropping_the_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        std::fs::create_dir_all(&audio_dir).expect("create audio dir");
+        let audio = audio_dir.join("mine.wav");
+        std::fs::write(&audio, b"wav").expect("write audio");
+        insert_with_audio(&conn, "dict-mine", &audio);
+
+        let removed = delete_dictation(&conn, "dict-mine").expect("delete_dictation");
+
+        assert_eq!(removed, Some(audio.clone()));
+        assert!(!audio.exists(), "delete must unlink the audio itself");
+        assert!(get_dictation(&conn, "dict-mine").expect("get").is_none());
+    }
+
+    /// AC: §12 P-6 — when the audio cannot be removed, or its path cannot even
+    /// be resolved, the row stays: a recording is never left on disk with
+    /// nothing pointing at it.
+    #[test]
+    fn delete_dictation_keeps_the_row_when_audio_cannot_be_removed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        let stuck = audio_dir.join("stuck");
+        std::fs::create_dir_all(&stuck).expect("create directory at audio path");
+        insert_with_audio(&conn, "dict-stuck", &stuck);
+        // Not a missing file: the OS refuses to resolve this path at all.
+        insert_with_audio(&conn, "dict-unresolvable", &audio_dir.join("bad\0.wav"));
+
+        for id in ["dict-stuck", "dict-unresolvable"] {
+            let err = delete_dictation(&conn, id).expect_err("unremoved audio must be reported");
+            assert_eq!(err.code(), "DB-IO");
+            assert!(
+                get_dictation(&conn, id).expect("get").is_some(),
+                "{id} must be kept for a later retry"
+            );
+        }
+    }
+
+    /// AC: §9.1 `clear_history` / §12 P-6 — audio is unlinked (never outside
+    /// `audio/`) and only the rows that could not be cleaned survive.
+    #[test]
+    fn clear_history_unlinks_audio_and_keeps_only_rows_it_could_not_clean() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        let stuck = audio_dir.join("stuck");
+        std::fs::create_dir_all(&stuck).expect("create directory at audio path");
+        let mine = audio_dir.join("mine.wav");
+        std::fs::write(&mine, b"wav").expect("write audio");
+        let outside = tmp.path().join("not_app_audio.wav");
+        std::fs::write(&outside, b"not ours").expect("write outside file");
+
+        insert_with_audio(&conn, "dict-mine", &mine);
+        insert_with_audio(&conn, "dict-stuck", &stuck);
+        insert_with_audio(&conn, "dict-outside", &outside);
+        insert_dictation(
+            &conn,
+            &sample_dictation("dict-text", "2026-01-01T00:00:00Z"),
+        )
+        .expect("insert text-only row");
+
+        let err = clear_history(&conn).expect_err("the stuck audio must be reported");
+        assert_eq!(err.code(), "DB-IO");
+
+        assert!(!mine.exists(), "clear must unlink app audio itself");
+        assert!(outside.exists(), "clear must never unlink outside audio/");
+        let left: Vec<String> = list_dictations(&conn, None, 50, None)
+            .expect("list after clear")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(left, vec!["dict-stuck".to_string()]);
     }
 
     /// AC: §9.1 `export_history` — writes exactly N JSON-lines for N rows,
@@ -996,6 +1221,56 @@ mod tests {
             "an unlink failure must preserve the DB row so retention can retry"
         );
         assert!(directory.exists());
+    }
+
+    /// AC: §8.1 retention job — one undeletable audio file costs only its own
+    /// row: every other expired row is still swept, and the failure is still
+    /// reported.
+    #[test]
+    fn retention_undeletable_audio_does_not_block_other_expired_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let conn = open_test_db(tmp.path());
+        let audio_dir = tmp.path().join("audio");
+        // `remove_file` on a directory fails on every platform.
+        let stuck = audio_dir.join("stuck");
+        std::fs::create_dir_all(&stuck).expect("create directory at audio path");
+        let removable = audio_dir.join("ok.wav");
+        std::fs::write(&removable, b"wav").expect("write removable audio");
+
+        for (id, audio) in [
+            ("dict-stuck", Some(&stuck)),
+            ("dict-text-only", None),
+            ("dict-removable", Some(&removable)),
+        ] {
+            let mut row = sample_dictation(id, "2000-01-01T00:00:00Z");
+            row.audio_path = audio.map(|path| path.to_string_lossy().into_owned());
+            insert_dictation(&conn, &row).expect("insert expired row");
+        }
+
+        let err = retention_sweep(&conn, 30).expect_err("the unlink failure must be reported");
+        assert_eq!(err.code(), "DB-IO");
+
+        for swept in ["dict-text-only", "dict-removable"] {
+            assert!(
+                get_dictation(&conn, swept).expect("get swept").is_none(),
+                "{swept} must be deleted even though another row's audio is stuck"
+            );
+        }
+        assert!(!removable.exists(), "removable audio must be unlinked");
+        assert!(
+            get_dictation(&conn, "dict-stuck")
+                .expect("get stuck")
+                .is_some(),
+            "the stuck row stays for a later retry"
+        );
+    }
+
+    /// A file that disappears between the confinement check and the unlink is
+    /// already in the state retention wants.
+    #[test]
+    fn removing_an_already_missing_audio_file_succeeds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        remove_if_present(&tmp.path().join("gone.wav")).expect("already gone is success");
     }
 
     /// AC: §8.1 retention job — dictations older than the cutoff are deleted

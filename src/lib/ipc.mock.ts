@@ -8,26 +8,42 @@
 
 export interface IpcMock {
   emit: (event: string, payload: unknown) => void;
+  /** Live subscriptions, so specs can wait for a window to start listening. */
+  listenerCount: (event: string) => number;
   invoked: Array<{ cmd: string; args: unknown }>;
 }
 
 export function installIpcMock(): IpcMock {
   const w = window as unknown as {
     __TAURI_INTERNALS__?: unknown;
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown;
     __TAURI_MOCK__?: IpcMock;
   };
   if (w.__TAURI_INTERNALS__ && w.__TAURI_MOCK__) return w.__TAURI_MOCK__;
 
-  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  // Subscriptions by event id, which is what unlisten hands back.
+  const subscriptions = new Map<number, { event: string; deliver: (payload: unknown) => void }>();
+  const subscribersOf = (event: string) =>
+    [...subscriptions.values()].filter((subscription) => subscription.event === event);
+  let nextEventId = 1;
   const invoked: Array<{ cmd: string; args: unknown }> = [];
-  let snapshot = {
-    microphone: "undetermined",
+  // Deliberately mixed: "undetermined" everywhere is also what the UI shows
+  // when the check never reached the adapter.
+  let snapshot: Record<string, string> = {
+    microphone: "granted",
     accessibility: "undetermined",
-    inputMonitoring: "undetermined",
+    inputMonitoring: "denied",
   };
 
   const label =
     new URLSearchParams(window.location.search).get("window") ?? "main";
+
+  // @tauri-apps/api calls this from unlisten() before invoking the command.
+  w.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: (_event: string, eventId: number) => {
+      subscriptions.delete(eventId);
+    },
+  };
 
   w.__TAURI_INTERNALS__ = {
     metadata: {
@@ -43,27 +59,34 @@ export function installIpcMock(): IpcMock {
     invoke: async (cmd: string, args?: { event?: string; payload?: unknown }) => {
       if (cmd === "plugin:event|listen") {
         const event = args?.event ?? "";
-        if (!listeners.has(event)) listeners.set(event, new Set());
+        const eventId = nextEventId++;
         const callbackId = (args as { handler?: number })?.handler;
         // @tauri-apps/api v2 passes the transformed callback id; resolve it.
         const cb = (
           window as unknown as Record<string, ((e: unknown) => void) | undefined>
         )[`_callback_${callbackId}`];
         if (cb) {
-          listeners.get(event)!.add((payload: unknown) =>
-            cb({ event, id: 0, payload }),
-          );
+          subscriptions.set(eventId, {
+            event,
+            deliver: (payload) => cb({ event, id: eventId, payload }),
+          });
         }
+        return eventId;
+      }
+      if (cmd === "plugin:event|unlisten") {
+        subscriptions.delete((args as unknown as { eventId: number }).eventId);
         return null;
       }
-      if (cmd === "plugin:event|unlisten") return null;
       invoked.push({ cmd, args });
       switch (cmd) {
         case "check_permissions":
           return snapshot;
-        case "open_permission_pane":
-          snapshot = { ...snapshot };
+        case "open_permission_pane": {
+          // Stands in for the user granting it in System Settings.
+          const { kind } = args as unknown as { kind: string };
+          snapshot = { ...snapshot, [kind]: "granted" };
           return null;
+        }
         default:
           throw new Error(`ipc.mock: no handler for ${cmd}`);
       }
@@ -72,8 +95,9 @@ export function installIpcMock(): IpcMock {
 
   w.__TAURI_MOCK__ = {
     invoked,
+    listenerCount: (event: string) => subscribersOf(event).length,
     emit: (event: string, payload: unknown) => {
-      for (const listener of listeners.get(event) ?? []) listener(payload);
+      for (const subscription of subscribersOf(event)) subscription.deliver(payload);
     },
   };
   return w.__TAURI_MOCK__;

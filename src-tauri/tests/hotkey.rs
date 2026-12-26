@@ -337,3 +337,238 @@ fn runtime_control_commands_rebind_permission_and_idle_boundary() {
     );
     assert_eq!(receiver.recv().unwrap(), HotkeyAction::Start);
 }
+
+fn collected(receiver: &mpsc::Receiver<HotkeyAction>) -> Vec<HotkeyAction> {
+    receiver.try_iter().collect()
+}
+
+#[test]
+fn escape_still_cancels_while_the_session_has_not_confirmed_idle() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    let released = start + Duration::from_millis(300);
+    manager.handle(KeyEvent::up(Key::AltRight), released);
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+
+    // The runtime never reports Idle (e.g. the cloud fallback kept recording).
+    manager.handle(
+        KeyEvent::down(Key::Escape),
+        released + Duration::from_secs(1),
+    );
+    assert_eq!(collected(&receiver), vec![HotkeyAction::Cancel]);
+}
+
+#[test]
+fn a_session_that_never_reports_idle_cannot_disable_the_hotkey_forever() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    let released = start + Duration::from_millis(300);
+    manager.handle(KeyEvent::up(Key::AltRight), released);
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+
+    let recovery = released + Duration::from_secs(30);
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        recovery - Duration::from_millis(1),
+    );
+    manager.handle(
+        KeyEvent::up(Key::AltRight),
+        recovery - Duration::from_millis(1),
+    );
+    assert!(collected(&receiver).is_empty());
+    manager.handle(KeyEvent::down(Key::AltRight), recovery);
+    assert_eq!(collected(&receiver), vec![HotkeyAction::Start]);
+}
+
+#[test]
+fn held_ptt_key_auto_repeat_does_not_restart_a_cancelled_session() {
+    let (mut manager, receiver) = manager();
+    manager
+        .rebind(HotkeyConfig {
+            push_to_talk_key: Key::F5,
+            ..HotkeyConfig::default()
+        })
+        .unwrap();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::F5), start);
+    let cancelled = start + Duration::from_secs(1);
+    manager.handle(KeyEvent::down(Key::Escape), cancelled);
+    manager.session_became_idle(cancelled);
+    manager.handle(
+        KeyEvent::down(Key::F5),
+        cancelled + Duration::from_millis(300),
+    );
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Cancel]
+    );
+
+    manager.handle(
+        KeyEvent::up(Key::F5),
+        cancelled + Duration::from_millis(400),
+    );
+    manager.handle(
+        KeyEvent::down(Key::F5),
+        cancelled + Duration::from_millis(500),
+    );
+    assert_eq!(collected(&receiver), vec![HotkeyAction::Start]);
+}
+
+#[test]
+fn rebinding_toggle_to_ptt_mid_session_leaves_a_working_stop() {
+    let (sender, receiver) = mpsc::channel();
+    let toggle = HotkeyConfig {
+        mode: HotkeyMode::Toggle,
+        ..HotkeyConfig::default()
+    };
+    let mut manager = HotkeyManager::new(toggle, PermissionState::Granted, sender);
+    let start = Instant::now();
+    manager.handle_toggle(start);
+    manager.rebind(HotkeyConfig::default()).unwrap();
+    manager.handle_toggle(start + Duration::from_secs(1));
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(2),
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(3));
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+}
+
+#[test]
+fn rebinding_ptt_to_toggle_while_held_still_stops_on_release() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    manager
+        .rebind(HotkeyConfig {
+            mode: HotkeyMode::Toggle,
+            ..HotkeyConfig::default()
+        })
+        .unwrap();
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(1));
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+}
+
+#[test]
+fn a_session_resumed_after_stop_can_be_stopped_by_the_next_ptt_press() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(1));
+    // Cloud fallback: the runtime answers Stop by listening again.
+    manager
+        .apply_control(HotkeyControl::SessionBecameActive)
+        .unwrap();
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(2),
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(3));
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop, HotkeyAction::Stop]
+    );
+}
+
+#[test]
+fn listening_confirmation_of_a_ptt_start_keeps_release_semantics() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    manager
+        .apply_control(HotkeyControl::SessionBecameActive)
+        .unwrap();
+    manager.handle(
+        KeyEvent::up(Key::AltRight),
+        start + Duration::from_millis(100),
+    );
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::CancelSilent]
+    );
+}
+
+#[test]
+fn pausing_hotkeys_is_reversible_and_does_not_discard_the_dictation() {
+    let (mut manager, receiver) = manager();
+    let start = Instant::now();
+    manager.handle(KeyEvent::down(Key::AltRight), start);
+    manager
+        .apply_control(HotkeyControl::SetPaused(true))
+        .unwrap();
+    assert_eq!(
+        collected(&receiver),
+        vec![HotkeyAction::Start, HotkeyAction::Stop]
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(1));
+    manager.session_became_idle(start + Duration::from_secs(1));
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(2),
+    );
+    manager.handle(KeyEvent::up(Key::AltRight), start + Duration::from_secs(3));
+    assert!(collected(&receiver).is_empty());
+    // A user pause is not a missing permission.
+    assert!(!manager.is_degraded());
+
+    manager
+        .apply_control(HotkeyControl::SetPaused(false))
+        .unwrap();
+    manager.handle(
+        KeyEvent::down(Key::AltRight),
+        start + Duration::from_secs(4),
+    );
+    assert_eq!(collected(&receiver), vec![HotkeyAction::Start]);
+}
+
+#[test]
+fn permission_recovery_does_not_undo_a_user_pause() {
+    let (mut manager, receiver) = manager();
+    for control in [
+        HotkeyControl::SetPaused(true),
+        HotkeyControl::SetPermission(PermissionState::Denied),
+        HotkeyControl::SetPermission(PermissionState::Granted),
+    ] {
+        manager.apply_control(control).unwrap();
+    }
+    manager.handle(KeyEvent::down(Key::AltRight), Instant::now());
+    assert!(collected(&receiver).is_empty());
+}
+
+#[test]
+fn escape_is_rejected_as_a_ptt_key() {
+    assert!(HotkeyConfig::from_wire("push_to_talk", "Escape", "Ctrl+Alt+Space", true).is_err());
+}
+
+#[test]
+fn invalid_wire_values_name_the_actual_problem() {
+    let mode = HotkeyConfig::from_wire("hold", "AltRight", "Ctrl+Alt+Space", true).unwrap_err();
+    assert_eq!(
+        mode,
+        whisperspree_lib::hotkey::HotkeyError::InvalidMode("hold".into())
+    );
+    assert_eq!(mode.to_string(), "unknown hotkey mode \"hold\"");
+    let key = HotkeyConfig::from_wire("push_to_talk", "F13", "Ctrl+Alt+Space", true).unwrap_err();
+    assert_eq!(
+        key,
+        whisperspree_lib::hotkey::HotkeyError::UnsupportedKey("F13".into())
+    );
+    assert_eq!(
+        key.to_string(),
+        "\"F13\" is not a supported push-to-talk key"
+    );
+}
