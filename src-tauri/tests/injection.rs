@@ -136,6 +136,63 @@ impl PasteVerifier for TestVerifier {
     }
 }
 
+/// A target that reads the clipboard on its own run loop, some time after the
+/// paste shortcut was posted.
+#[derive(Clone)]
+struct SlowTarget {
+    clipboard: TestClipboard,
+    pasted: std::sync::mpsc::Sender<ClipboardContents>,
+}
+
+impl Typist for SlowTarget {
+    fn type_text(&self, _text: &str, _delay: u64) -> Result<(), whisperspree_lib::error::Error> {
+        Ok(())
+    }
+
+    fn paste(&self) -> Result<(), whisperspree_lib::error::Error> {
+        let target = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let contents = target.clipboard.inner.lock().unwrap().contents.clone();
+            target.pasted.send(contents).unwrap();
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn short_restore_delays_still_let_the_target_read_the_dictation() {
+    for delay in [0, 1] {
+        let clipboard = TestClipboard::with_contents(ClipboardContents::Text {
+            plain: "old clipboard".into(),
+            rtf: None,
+        });
+        let (pasted, received) = std::sync::mpsc::channel();
+        let dictation = "x".repeat(201);
+        InjectionService::new(
+            clipboard.clone(),
+            SlowTarget { clipboard, pasted },
+            TestVerifier::default(),
+            InjectionSettings {
+                restore_clipboard_delay_ms: delay,
+                ..InjectionSettings::default()
+            },
+        )
+        .inject(&dictation, &normal_context())
+        .unwrap();
+        assert_eq!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            ClipboardContents::Text {
+                plain: dictation,
+                rtf: None
+            },
+            "restore delay {delay} ms"
+        );
+    }
+}
+
 fn normal_context() -> InjectContext {
     InjectContext::default()
 }
@@ -472,4 +529,39 @@ fn pasteboard_mixed_text_and_non_text_takes_the_guard() {
         "NSStringPboardType",
         "public.file-url",
     ]));
+}
+
+#[test]
+fn pasteboard_legacy_aliases_of_text_flavors_are_restorable() {
+    assert!(pasteboard_carries_restorable_text(&[
+        "public.rtf",
+        "NeXT Rich Text Format v1.0 pasteboard type",
+        "public.utf8-plain-text",
+        "NSStringPboardType",
+        "public.utf16-external-plain-text",
+    ]));
+    // Without public.rtf the rich payload could not be put back.
+    assert!(!pasteboard_carries_restorable_text(&[
+        "NeXT Rich Text Format v1.0 pasteboard type",
+        "public.utf8-plain-text",
+    ]));
+}
+
+#[test]
+fn restore_action_replays_non_utf8_rtf_bytes_unchanged() {
+    let rtf = b"{\\rtf1 don\x92t}".to_vec();
+    let snapshot = ClipboardSnapshot {
+        contents: ClipboardContents::Text {
+            plain: "don\u{2019}t".into(),
+            rtf: Some(rtf.clone()),
+        },
+        revision: 1,
+    };
+    assert_eq!(
+        restore_action(&snapshot).unwrap(),
+        RestoreAction::SetText {
+            plain: "don\u{2019}t".into(),
+            rtf: Some(rtf),
+        }
+    );
 }

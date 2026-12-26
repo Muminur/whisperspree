@@ -229,6 +229,7 @@ fn fr_1_3_session_event_bridge_reports_idle_and_speech_to_hotkey_policy() {
     assert!(session.contains("fn session_became_idle") && session.contains("fn speech_observed"));
     assert!(
         shell.contains("HotkeyControl::SessionBecameIdle")
+            && shell.contains("HotkeyControl::SessionBecameActive")
             && shell.contains("mark_speech_observed"),
         "production event sink must feed coordinator lifecycle signals back to hotkey policy"
     );
@@ -262,6 +263,23 @@ fn fr_1_3_toggle_registration_failure_rolls_back_persisted_combo() {
         commands.contains("could not unregister previous toggle shortcut")
             && commands.matches("\"toggleCombo\": previous_combo").count() >= 2,
         "OS registration failures must restore the previous persisted toggle combo"
+    );
+}
+
+/// Pausing must be reversible from the same tray item, and must not be
+/// confused with a missing OS permission.
+#[test]
+fn fr_5_2_tray_pause_can_be_undone() {
+    let shell = source("src/lib.rs");
+    let flat = shell.split_whitespace().collect::<String>();
+    assert!(
+        flat.contains("CheckMenuItem::with_id(app,\"pause_hotkeys\""),
+        "the pause item must show whether hotkeys are paused"
+    );
+    assert!(
+        flat.contains("HotkeyControl::SetPaused(paused)")
+            && !shell.contains("HotkeyControl::SetPermission"),
+        "the tray must pause and resume, never fake a permission denial"
     );
 }
 
