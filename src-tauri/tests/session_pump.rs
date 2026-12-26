@@ -340,6 +340,36 @@ async fn fr_1_1_release_during_a_pause_feeds_the_whole_utterance_before_the_tail
 }
 
 #[tokio::test]
+async fn fr_1_1_a_word_begun_just_before_the_release_is_not_cut_at_the_tail() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let mut pump = SessionPump::new(
+        recognizer,
+        ScriptedGate {
+            decisions: vec![
+                VadDecision::SpeechStarted { buffered_frames: 1 },
+                VadDecision::Endpoint,
+                VadDecision::Suppress,
+            ],
+        },
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+
+    // After a pause, one frame and a part of the next: too little for the VAD
+    // to call it speech, but the tail continues right there.
+    let mut audio = numbered_frames(3);
+    audio.extend([0.5; 100]);
+    pump.push_samples(&audio).unwrap();
+    let tail = vec![0.75; VAD_FRAME_SAMPLES];
+    pump.finalize_with_tail(&tail).await.unwrap();
+
+    audio.drain(VAD_FRAME_SAMPLES..2 * VAD_FRAME_SAMPLES);
+    audio.extend_from_slice(&tail);
+    assert_eq!(fed.lock().unwrap().concat(), audio);
+}
+
+#[tokio::test]
 async fn fr_1_1_audio_held_by_an_aborted_utterance_never_leaks_into_the_next() {
     let recognizer = recognizer();
     let fed = Arc::clone(&recognizer.fed);

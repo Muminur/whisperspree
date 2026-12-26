@@ -178,17 +178,15 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
                 self.speech_observed = true;
                 let buffered_frames = buffered_frames.saturating_sub(1) as usize;
                 let skip = self.pre_speech.len().saturating_sub(buffered_frames);
-                let priming: Vec<Vec<f32>> = self.pre_speech.drain(..).skip(skip).collect();
-                for buffered in priming {
-                    self.feed_gated(&buffered)?;
-                }
-                self.feed_gated(frame)?;
+                let mut onset: Vec<f32> = self.pre_speech.drain(..).skip(skip).flatten().collect();
+                onset.extend_from_slice(frame);
+                self.feed_gated(&onset)?;
             }
             VadDecision::Feed => {
                 self.in_speech = true;
                 self.speech_observed = true;
+                self.held_non_speech.extend_from_slice(frame);
                 self.feed_held()?;
-                self.feed_gated(frame)?;
             }
             VadDecision::Endpoint => {
                 self.in_speech = false;
@@ -202,34 +200,31 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         Ok(())
     }
 
-    /// Delivers utterance audio to the recognizer and the replay buffer.
+    /// Delivers utterance audio to the replay buffer and the recognizer. All of
+    /// it is retained first: whatever a dying recognizer refuses is replayed.
     fn feed_gated(&mut self, samples: &[f32]) -> Result<(), Error> {
         self.retain_utterance(samples);
-        self.recognizer.feed(samples)
+        samples
+            .chunks(VAD_FRAME_SAMPLES)
+            .try_for_each(|frame| self.recognizer.feed(frame))
     }
 
     fn feed_held(&mut self) -> Result<(), Error> {
         let mut held = std::mem::take(&mut self.held_non_speech);
-        let result = held
-            .chunks(VAD_FRAME_SAMPLES)
-            .try_for_each(|frame| self.feed_gated(frame));
+        let result = self.feed_gated(&held);
         held.clear();
         self.held_non_speech = held;
         result
     }
 
-    /// Releasing mid-utterance: everything captured before the tail still
-    /// belongs to it, the quiet frames and the unfinished frame included.
-    fn feed_open_utterance(&mut self) -> Result<(), Error> {
-        if !self.in_speech {
-            return Ok(());
-        }
-        self.feed_held()?;
-        let partial = std::mem::take(&mut self.pending_samples);
-        if partial.is_empty() {
-            return Ok(());
-        }
-        self.feed_gated(&partial)
+    /// The tail continues exactly where polling stopped, so everything still
+    /// buffered goes first: the quiet frames of an open utterance, a word too
+    /// young for the VAD, and the unfinished frame.
+    fn feed_buffered(&mut self) -> Result<(), Error> {
+        let mut buffered: Vec<f32> = self.pre_speech.drain(..).flatten().collect();
+        buffered.append(&mut self.held_non_speech);
+        buffered.append(&mut self.pending_samples);
+        self.feed_gated(&buffered)
     }
 
     fn clear_buffers(&mut self) {
@@ -290,7 +285,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             });
         }
         let accepted = tail_samples.len().min(TAIL_SAMPLES);
-        let fed = self.feed_open_utterance().and_then(|()| {
+        let fed = self.feed_buffered().and_then(|()| {
             tail_samples[..accepted]
                 .chunks(VAD_FRAME_SAMPLES)
                 .try_for_each(|chunk| self.recognizer.feed(chunk))
