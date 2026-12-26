@@ -12,16 +12,26 @@ struct Policy {
     connect_timeout: Duration,
     /// Longest silence while waiting for the response or for its next chunk.
     read_timeout: Option<Duration>,
-    /// Whether redirects are followed; each followed hop must pass [`is_safe`].
-    follow_redirects: bool,
+    redirects: Redirects,
 }
 
-/// Model downloads: no overall deadline, but a stalled socket must fail. The
-/// model host redirects to its CDN.
+#[derive(Debug, Clone, Copy)]
+enum Redirects {
+    Refuse,
+    /// Follow hops that pass [`is_safe`] and stay on the requested host or on
+    /// one of these domains, subdomains included.
+    Within(&'static [&'static str]),
+}
+
+/// The domains of the model host. `huggingface.co` answers every model request
+/// with a redirect to its storage network below `hf.co`.
+const MODEL_DOMAINS: &[&str] = &["huggingface.co", "hf.co"];
+
+/// Model downloads: no overall deadline, but a stalled socket must fail.
 const DOWNLOAD: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: Some(Duration::from_secs(30)),
-    follow_redirects: true,
+    redirects: Redirects::Within(MODEL_DOMAINS),
 };
 
 /// API calls under the caller's own deadline. A non-streaming completion stays
@@ -30,7 +40,7 @@ const DOWNLOAD: Policy = Policy {
 const API: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: None,
-    follow_redirects: false,
+    redirects: Redirects::Refuse,
 };
 
 /// The outbound invariant, for the first URL and every redirect hop alike.
@@ -39,6 +49,13 @@ fn is_safe(url: &reqwest::Url) -> bool {
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+fn is_within(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +69,8 @@ pub enum NetworkGuardError {
     Client(#[from] reqwest::Error),
     #[error("outbound URL must be credential-free HTTPS")]
     UnsafeUrl,
+    #[error("the server redirected to a host that is not trusted")]
+    UntrustedRedirect,
 }
 
 impl NetworkGuard {
@@ -69,16 +88,20 @@ impl NetworkGuard {
     // `NetworkGuard::request`, so the crate-wide lint remains enforced elsewhere.
     #[allow(clippy::disallowed_methods)]
     fn with_policy(policy: Policy) -> Result<Self, NetworkGuardError> {
-        let redirects = if policy.follow_redirects {
-            redirect::Policy::custom(|attempt| {
-                if is_safe(attempt.url()) {
+        let redirects = match policy.redirects {
+            Redirects::Refuse => redirect::Policy::none(),
+            Redirects::Within(domains) => redirect::Policy::custom(move |attempt| {
+                if !is_safe(attempt.url()) {
+                    return attempt.error(NetworkGuardError::UnsafeUrl);
+                }
+                let host = attempt.url().host_str();
+                let requested = attempt.previous().first().and_then(|url| url.host_str());
+                if host == requested || host.is_some_and(|host| is_within(host, domains)) {
                     redirect::Policy::default().redirect(attempt)
                 } else {
-                    attempt.error(NetworkGuardError::UnsafeUrl)
+                    attempt.error(NetworkGuardError::UntrustedRedirect)
                 }
-            })
-        } else {
-            redirect::Policy::none()
+            }),
         };
         let mut builder = reqwest::Client::builder()
             .connect_timeout(policy.connect_timeout)
@@ -110,7 +133,7 @@ impl NetworkGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{NetworkGuard, Policy};
+    use super::{is_within, NetworkGuard, Policy, Redirects, MODEL_DOMAINS};
     use std::{fs, net::SocketAddr, path::Path, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -126,7 +149,7 @@ mod tests {
         NetworkGuard::with_policy(Policy {
             connect_timeout,
             read_timeout,
-            follow_redirects: true,
+            redirects: Redirects::Within(&[]),
         })
         .unwrap()
     }
@@ -268,6 +291,46 @@ mod tests {
         let hello = tokio::time::timeout(HUNG, reached).await;
         let hello = hello.expect("hop was not made").unwrap();
         assert_eq!(hello.first(), Some(&0x16), "expected a TLS handshake");
+    }
+
+    #[tokio::test]
+    async fn a_download_refuses_a_redirect_to_a_host_that_is_not_the_model_hosts() {
+        let (target, reached) = answer_once(OK.into()).await;
+        let elsewhere = format!("https://localhost:{}/x", target.port());
+        let (source, _) = answer_once(redirect_to(&elsewhere)).await;
+        let outcome = NetworkGuard::new()
+            .unwrap()
+            .client
+            .get(format!("http://{source}/"))
+            .send()
+            .await;
+        let error = outcome.unwrap_err();
+        assert!(error.is_redirect(), "{error:?}");
+        let hop = tokio::time::timeout(SHORT, reached).await;
+        assert!(hop.is_err(), "the hop was made");
+    }
+
+    #[test]
+    fn the_model_domains_cover_the_storage_network_but_no_lookalikes() {
+        for host in [
+            "huggingface.co",
+            "us.aws.cdn.hf.co",
+            "cdn-lfs.huggingface.co",
+        ] {
+            assert!(is_within(host, MODEL_DOMAINS), "{host}");
+        }
+        for host in ["evilhf.co", "hf.co.example", "huggingface.co.example", "co"] {
+            assert!(!is_within(host, MODEL_DOMAINS), "{host}");
+        }
+    }
+
+    /// The guard protects model downloads only if they go through it. Clippy
+    /// forbids every other client; this pins the policy that is chosen.
+    #[test]
+    fn model_downloads_use_the_guarded_download_client() {
+        let source = include_str!("../asr/model_manager.rs");
+        assert!(source.contains("NetworkGuard::new()?.request(&url)?.send()"));
+        assert_eq!(source.matches(".send()").count(), 1);
     }
 
     #[tokio::test]
