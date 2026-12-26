@@ -369,21 +369,23 @@ mod tests {
     #[test]
     fn a_saved_key_is_redacted_without_a_recognisable_shape() {
         let ks = InMemoryKeyStore::new();
-        let key = "5d41402abc4b2a76b9719d911017c5925d41402a";
-        set_api_key(&ks, Provider::Deepgram, key).unwrap();
+        // Built at run time so no key-shaped literal sits in the source. All
+        // tests share the registered secrets, so each needs its own value.
+        let key = "5d41".repeat(10);
+        set_api_key(&ks, Provider::Deepgram, &key).unwrap();
 
         let out = crate::error::redact(&format!("handshake rejected {key}"));
-        assert!(!out.contains(key), "saved key leaked: {out}");
+        assert!(!out.contains(&key), "saved key leaked: {out}");
     }
 
     /// AC: §12 P-3 — a key saved in an earlier run never passes through
     /// `set_api_key` in this one; reading it back registers it too.
     #[test]
     fn a_key_read_back_from_the_keychain_is_redacted() {
-        let key = "7c211433f02071597741e6ff5a8ea34789abbf43";
-        assert_eq!(register_loaded(key.to_string()), key);
+        let key = "7c21".repeat(10);
+        assert_eq!(register_loaded(key.clone()), key);
 
         let out = crate::error::redact(&format!("handshake rejected {key}"));
-        assert!(!out.contains(key), "loaded key leaked: {out}");
+        assert!(!out.contains(&key), "loaded key leaked: {out}");
     }
 }

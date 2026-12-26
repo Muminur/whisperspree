@@ -593,8 +593,8 @@ mod tests {
     /// would mask ordinary text.
     #[test]
     fn redaction_masks_registered_secrets_verbatim() {
-        let bare = "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c";
-        register_secret(bare);
+        let bare = "9f8e".repeat(10);
+        register_secret(&bare);
         assert_eq!(
             redact(&format!("socket closed for {bare} (1008)")),
             "socket closed for [REDACTED] (1008)"

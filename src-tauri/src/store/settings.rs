@@ -1067,7 +1067,7 @@ mod tests {
     fn update_never_persists_provider_key_fields() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SettingsStore::new(tmp.path().to_path_buf());
-        let value = "0123456789abcdef0123456789abcdef01234567";
+        let value = "0a1b".repeat(10);
 
         store
             .update(serde_json::json!({
@@ -1083,7 +1083,7 @@ mod tests {
             .expect("secret-bearing fields are dropped, not rejected");
 
         let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
-        assert!(!text.contains(value), "provider key persisted: {text}");
+        assert!(!text.contains(&value), "provider key persisted: {text}");
         let on_disk: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(on_disk["asr"]["language"], "en");
         assert_eq!(on_disk["providers"]["deepgram"]["region"], "eu");
@@ -1097,15 +1097,18 @@ mod tests {
     fn update_never_persists_a_registered_secret() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = SettingsStore::new(tmp.path().to_path_buf());
-        let value = "a3f1c9e07b524d6e8190fb2c4d5e6a7b8c9d0e1f";
-        crate::error::register_secret(value);
+        let value = "a3f1".repeat(10);
+        crate::error::register_secret(&value);
 
         store
             .update(serde_json::json!({ "asr": { "note": value } }))
             .expect("secret-bearing values are dropped, not rejected");
 
         let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
-        assert!(!text.contains(value), "registered secret persisted: {text}");
+        assert!(
+            !text.contains(&value),
+            "registered secret persisted: {text}"
+        );
     }
 
     /// AC: §8.3 — a value that no longer fits the schema (hand edit, another
