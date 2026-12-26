@@ -228,6 +228,39 @@ impl HotkeyController {
     pub fn mark_speech_observed(&self) {
         self.speech_signal.store(true, Ordering::Release);
     }
+
+    /// The real manager loop without the OS-level rdev listener.
+    #[cfg(test)]
+    pub(crate) fn without_listener(
+        config: HotkeyConfig,
+        action_sender: Sender<HotkeyAction>,
+    ) -> Self {
+        let (controls, messages) = mpsc::channel();
+        let speech_signal = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&speech_signal);
+        thread::spawn(move || {
+            run_manager(
+                config,
+                PermissionState::Granted,
+                action_sender,
+                messages,
+                signal,
+            )
+        });
+        Self {
+            controls,
+            speech_signal,
+        }
+    }
+
+    /// A handle whose manager thread is gone, as after a manager crash.
+    #[cfg(test)]
+    pub(crate) fn stopped() -> Self {
+        Self {
+            controls: mpsc::channel().0,
+            speech_signal: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 /// The hotkey boundary must remain armed only after the session task confirms

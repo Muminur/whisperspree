@@ -32,9 +32,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub const COMMAND_GET_SETTINGS: &str = "get_settings";
@@ -391,6 +391,7 @@ impl IpcState {
             injector,
             injection_context_provider: default_injection_context_provider(),
             permission_probe: default_permission_probe(),
+            registered_toggle: Arc::default(),
         }
     }
 
@@ -455,17 +456,9 @@ impl IpcState {
         // A user reselecting the configured local model explicitly clears any
         // prior automatic slow-decode downgrade. The override is session-local
         // policy, not a permanent replacement for the user's setting.
-        if patch
-            .get("asr")
-            .and_then(Value::as_object)
-            .is_some_and(|asr| asr.contains_key("localModel"))
-        {
-            if let Some(asr) = patch.get_mut("asr").and_then(Value::as_object_mut) {
-                asr.insert("effectiveLocalModel".to_string(), Value::Null);
-            }
-        }
+        clear_effective_model_on_reselection(&mut patch);
         let previous = settings.get().map_err(map_ipc_error)?;
-        let updated = settings.update(patch).map_err(map_ipc_error)?;
+        let updated = settings.update(patch.clone()).map_err(map_ipc_error)?;
         drop(settings);
         if let Some(controller) = &self.hotkey_controller {
             if let Ok(config) = HotkeyConfig::from_wire(
@@ -477,28 +470,7 @@ impl IpcState {
                 if let Err(error) = controller.send(HotkeyControl::Rebind(config)) {
                     // Keep the persisted and live bindings atomic from the
                     // caller's perspective when the manager has gone away.
-                    let rollback_result = match self.settings.lock() {
-                        Ok(store) => {
-                            let rollback = serde_json::json!({
-                                "hotkey": {
-                                    "mode": previous.hotkey.mode,
-                                    "pushToTalkKey": previous.hotkey.push_to_talk_key,
-                                    "toggleCombo": previous.hotkey.toggle_combo,
-                                    "escCancels": previous.hotkey.esc_cancels,
-                                }
-                            });
-                            store.update(rollback).map(|_| ())
-                        }
-                        Err(_) => Err(Error::DbIo("hotkey settings rollback lock failed".into())),
-                    };
-                    if let Err(rollback_error) = rollback_result {
-                        tracing::warn!(
-                            code = %rollback_error.code(),
-                            %rollback_error,
-                            "hotkey settings rollback failed"
-                        );
-                        return Err(map_ipc_error(rollback_error));
-                    }
+                    self.restore_patched_settings(&patch, &previous)?;
                     return Err(map_ipc_error(Error::HkPerm(format!(
                         "hotkey manager unavailable: {error}"
                     ))));
@@ -600,7 +572,7 @@ impl IpcState {
         let task_id = id.clone();
         let handle = tauri::async_runtime::spawn(async move {
             let result = service
-                .download(task_id.clone(), Box::new(on_progress))
+                .download(task_id.clone(), Box::new(throttle_progress(on_progress)))
                 .await;
             if let Err(error) = result {
                 // Release this generation's reservation BEFORE reporting the
@@ -632,6 +604,117 @@ impl IpcState {
         Ok(())
     }
 
+    /// Apply the OS-side effects of freshly persisted settings. If the OS
+    /// refuses one, everything the patch changed is restored, so an `Err`
+    /// always means that nothing was saved.
+    fn finish_settings_update(
+        &self,
+        shell: &dyn ShellSettings,
+        registered: &mut Option<String>,
+        patch: &Value,
+        previous: &Settings,
+        updated: Settings,
+    ) -> Result<Settings, ApiError> {
+        let Err(error) = self.apply_shell_settings(shell, registered, previous, &updated) else {
+            return Ok(updated);
+        };
+        let restored = self.restore_patched_settings(patch, previous)?;
+        if let Some(controller) = &self.hotkey_controller {
+            if let Ok(config) = HotkeyConfig::from_wire(
+                &restored.hotkey.mode,
+                &restored.hotkey.push_to_talk_key,
+                &restored.hotkey.toggle_combo,
+                restored.hotkey.esc_cancels,
+            ) {
+                if let Err(error) = controller.send(HotkeyControl::Rebind(config)) {
+                    tracing::warn!(code = "HK-PERM", %error, "hotkey rebind rollback failed");
+                }
+            }
+        }
+        Err(map_ipc_error(error))
+    }
+
+    fn apply_shell_settings(
+        &self,
+        shell: &dyn ShellSettings,
+        registered: &mut Option<String>,
+        previous: &Settings,
+        updated: &Settings,
+    ) -> Result<(), Error> {
+        let login_changed = previous.launch_at_login != updated.launch_at_login;
+        if login_changed {
+            shell
+                .set_launch_at_login(updated.launch_at_login)
+                .map_err(|error| Error::DbIo(format!("autostart update failed: {error}")))?;
+        }
+        if previous.hotkey.toggle_combo == updated.hotkey.toggle_combo {
+            return Ok(());
+        }
+        let result = self.replace_toggle_shortcut(shell, registered, &updated.hotkey.toggle_combo);
+        if result.is_err() && login_changed {
+            if let Err(error) = shell.set_launch_at_login(previous.launch_at_login) {
+                tracing::warn!(code = "DB-IO", %error, "autostart rollback failed");
+            }
+        }
+        result
+    }
+
+    /// Swap the registered toggle shortcut. `registered` is what the OS really
+    /// holds, which differs from the saved combo after a startup fallback.
+    fn replace_toggle_shortcut(
+        &self,
+        shell: &dyn ShellSettings,
+        registered: &mut Option<String>,
+        combo: &str,
+    ) -> Result<(), Error> {
+        if self.hotkey_controller.is_none() {
+            return Err(Error::HkPerm("hotkey manager unavailable".into()));
+        }
+        if let Some(current) = registered.as_deref() {
+            shell.unregister_toggle(current).map_err(|error| {
+                Error::HkPerm(format!(
+                    "could not unregister previous toggle shortcut: {error}"
+                ))
+            })?;
+        }
+        let current = registered.take();
+        let Err(error) = shell.register_toggle(combo) else {
+            *registered = Some(combo.to_string());
+            return Ok(());
+        };
+        if let Some(current) = current {
+            shell.register_toggle(&current).map_err(|restore_error| {
+                Error::HkPerm(format!(
+                    "could not restore previous toggle shortcut: {restore_error}"
+                ))
+            })?;
+            *registered = Some(current);
+        }
+        Err(Error::HkPerm(format!(
+            "could not register toggle shortcut: {error}"
+        )))
+    }
+
+    /// Put back the previous value of every setting `patch` names. Settings
+    /// outside the patch are left alone: another writer may have changed them.
+    fn restore_patched_settings(
+        &self,
+        patch: &Value,
+        previous: &Settings,
+    ) -> Result<Settings, ApiError> {
+        let mut patch = patch.clone();
+        clear_effective_model_on_reselection(&mut patch);
+        serde_json::to_value(previous)
+            .map_err(|error| Error::DbIo(format!("settings rollback failed: {error}")))
+            .and_then(|previous| {
+                self.settings
+                    .lock()
+                    .map_err(|_| Error::DbIo("settings rollback lock failed".into()))?
+                    .update(undo_patch(&patch, &previous))
+            })
+            .map_err(map_ipc_error)
+    }
+
     async fn cancel_download(&self, id: &str) -> Result<(), ApiError> {
         let generation = {
             let mut reservations = self.download_reservations.lock().map_err(|_| {
@@ -639,21 +722,27 @@ impl IpcState {
                     "IPC model download reservation lock failed".to_string(),
                 ))
             })?;
-            if let Some(reservation) = reservations.get_mut(id) {
-                reservation.cancelling = true;
-                Some(reservation.generation)
-            } else {
-                let generation = self
-                    .next_download_generation
-                    .fetch_add(1, Ordering::Relaxed);
-                reservations.insert(
-                    id.to_string(),
-                    DownloadReservation {
-                        generation,
-                        cancelling: true,
-                    },
-                );
-                Some(generation)
+            match reservations.get_mut(id) {
+                // Another cancel owns this generation's cleanup. Repeating it
+                // here could unlink the `.part` of a download restarted since.
+                Some(reservation) if reservation.cancelling => return Ok(()),
+                Some(reservation) => {
+                    reservation.cancelling = true;
+                    reservation.generation
+                }
+                None => {
+                    let generation = self
+                        .next_download_generation
+                        .fetch_add(1, Ordering::Relaxed);
+                    reservations.insert(
+                        id.to_string(),
+                        DownloadReservation {
+                            generation,
+                            cancelling: true,
+                        },
+                    );
+                    generation
+                }
             }
         };
         let handle = self
@@ -671,9 +760,7 @@ impl IpcState {
             .model_service
             .remove_partial(id)
             .map_err(map_model_error);
-        if let (Some(generation), Ok(mut reservations)) =
-            (generation, self.download_reservations.lock())
-        {
+        if let Ok(mut reservations) = self.download_reservations.lock() {
             if reservations.get(id).is_some_and(|reservation| {
                 reservation.generation == generation && reservation.cancelling
             }) {
@@ -681,6 +768,101 @@ impl IpcState {
             }
         }
         cleanup
+    }
+}
+
+/// OS registrations driven by settings: the global toggle shortcut and the
+/// login item.
+trait ShellSettings {
+    fn register_toggle(&self, combo: &str) -> Result<(), String>;
+    fn unregister_toggle(&self, combo: &str) -> Result<(), String>;
+    fn set_launch_at_login(&self, enabled: bool) -> Result<(), String>;
+}
+
+struct TauriShell<R: Runtime> {
+    app: AppHandle<R>,
+    hotkey_controller: Option<HotkeyController>,
+}
+
+impl<R: Runtime> ShellSettings for TauriShell<R> {
+    fn register_toggle(&self, combo: &str) -> Result<(), String> {
+        let controller = self
+            .hotkey_controller
+            .clone()
+            .ok_or("hotkey manager unavailable")?;
+        self.app
+            .global_shortcut()
+            .on_shortcut(combo, move |_app, _shortcut, event| {
+                if event.state == ShortcutState::Pressed {
+                    if let Err(error) = controller.send(HotkeyControl::Toggle(Instant::now())) {
+                        tracing::warn!(
+                            code = "HK-PERM",
+                            ?error,
+                            "global shortcut toggle policy unavailable"
+                        );
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn unregister_toggle(&self, combo: &str) -> Result<(), String> {
+        self.app
+            .global_shortcut()
+            .unregister(combo)
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_launch_at_login(&self, enabled: bool) -> Result<(), String> {
+        let manager = self
+            .app
+            .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            .ok_or("autostart is unavailable")?;
+        if enabled {
+            manager.enable()
+        } else {
+            manager.disable()
+        }
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn clear_effective_model_on_reselection(patch: &mut Value) {
+    if let Some(asr) = patch.get_mut("asr").and_then(Value::as_object_mut) {
+        if asr.contains_key("localModel") {
+            asr.insert("effectiveLocalModel".to_string(), Value::Null);
+        }
+    }
+}
+
+/// The patch that reverts `patch`: the same known keys with their `previous`
+/// values. Keys the settings schema does not know have no effect and are
+/// skipped.
+fn undo_patch(patch: &Value, previous: &Value) -> Value {
+    let (Value::Object(patch), Value::Object(previous)) = (patch, previous) else {
+        return previous.clone();
+    };
+    patch
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), undo_patch(value, previous.get(key)?))))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Limits progress reports to one per [`PROGRESS_INTERVAL`], always letting the
+/// first and the completing chunk through.
+fn throttle_progress(
+    mut report: impl FnMut(DownloadProgress) + Send + 'static,
+) -> impl FnMut(DownloadProgress) + Send + 'static {
+    let mut last = None::<Instant>;
+    move |progress| {
+        let complete = progress.total > 0 && progress.received == progress.total;
+        if complete || last.map_or(true, |last| last.elapsed() >= PROGRESS_INTERVAL) {
+            last = Some(Instant::now());
+            report(progress);
+        }
     }
 }
 
@@ -808,82 +990,18 @@ pub async fn update_settings<R: Runtime>(
     patch: Value,
 ) -> Result<Settings, ApiError> {
     let state = state.inner().clone();
-    let state_for_rebind = state.clone();
-    let previous_combo = state_for_rebind.get_settings()?.hotkey.toggle_combo;
+    let service = state.clone();
+    // Held for the whole command: overlapping updates would otherwise compare
+    // against a combo that another call is already replacing.
+    let mut registered = service.registered_toggle.lock().await;
+    let shell = TauriShell {
+        app,
+        hotkey_controller: service.hotkey_controller.clone(),
+    };
+    let previous = service.get_settings()?;
+    let requested = patch.clone();
     let updated = run_blocking(move || state.update_settings(patch)).await?;
-    if previous_combo != updated.hotkey.toggle_combo {
-        let controller = state_for_rebind
-            .hotkey_controller
-            .clone()
-            .ok_or_else(|| map_ipc_error(Error::HkPerm("hotkey manager unavailable".into())))?;
-        if let Err(error) = app.global_shortcut().unregister(previous_combo.as_str()) {
-            let rollback = state_for_rebind.update_settings(serde_json::json!({
-                "hotkey": { "toggleCombo": previous_combo }
-            }));
-            if let Err(rollback_error) = rollback {
-                return Err(map_ipc_error(Error::HkPerm(format!(
-                    "could not restore previous toggle setting after unregister failure: {} {}",
-                    rollback_error.code, rollback_error.message
-                ))));
-            }
-            return Err(map_ipc_error(Error::HkPerm(format!(
-                "could not unregister previous toggle shortcut: {error}"
-            ))));
-        }
-        let combo = updated.hotkey.toggle_combo.clone();
-        if let Err(error) = app.global_shortcut().on_shortcut(combo.as_str(), {
-            let controller = controller.clone();
-            move |_app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    if let Err(error) = controller.send(HotkeyControl::Toggle(Instant::now())) {
-                        tracing::warn!(
-                            code = "HK-PERM",
-                            ?error,
-                            "global shortcut toggle policy unavailable"
-                        );
-                    }
-                }
-            }
-        }) {
-            // Restore the old registration and persisted setting when the OS
-            // rejects the new accelerator, preserving atomic live rebinding.
-            let restore_registration =
-                app.global_shortcut().on_shortcut(previous_combo.as_str(), {
-                    let controller = controller.clone();
-                    move |_app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            if let Err(error) =
-                                controller.send(HotkeyControl::Toggle(Instant::now()))
-                            {
-                                tracing::warn!(
-                                    code = "HK-PERM",
-                                    ?error,
-                                    "global shortcut toggle policy unavailable"
-                                );
-                            }
-                        }
-                    }
-                });
-            let rollback = state_for_rebind.update_settings(serde_json::json!({
-                "hotkey": { "toggleCombo": previous_combo }
-            }));
-            if let Err(restore_error) = restore_registration {
-                return Err(map_ipc_error(Error::HkPerm(format!(
-                    "could not restore previous toggle shortcut: {restore_error}"
-                ))));
-            }
-            if let Err(rollback_error) = rollback {
-                return Err(map_ipc_error(Error::HkPerm(format!(
-                    "could not restore previous toggle setting: {} {}",
-                    rollback_error.code, rollback_error.message
-                ))));
-            }
-            return Err(map_ipc_error(Error::HkPerm(format!(
-                "could not register toggle shortcut: {error}"
-            ))));
-        }
-    }
-    Ok(updated)
+    service.finish_settings_update(&shell, &mut registered, &requested, &previous, updated)
 }
 
 #[tauri::command]
@@ -1404,9 +1522,12 @@ mod tests {
         assert_eq!(persisted["concurrent"]["workerFour"], "four");
     }
 
-    #[test]
-    fn p3_ipc_error_mapper_warn_is_redacted_before_raw_subscriber() {
-        let secret = "sk-ant-log-test Token adapter-private-value";
+    /// `tracing` caches each callsite's interest globally on first use, and
+    /// while at most one subscriber exists it asks only the *registering
+    /// thread's* default. A parallel test without a subscriber that reaches the
+    /// `map_ipc_error` warning first could therefore cache "never" and mute it
+    /// for a scoped capture running on another thread.
+    fn capture_ipc_warnings<T>(operation: impl FnOnce() -> T) -> (T, String) {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(CaptureBuf(Arc::clone(&captured)))
@@ -1414,15 +1535,38 @@ mod tests {
             .with_ansi(false)
             .without_time()
             .finish();
-
-        let error = tracing::subscriber::with_default(subscriber, || {
-            map_ipc_error(Error::DbIo(secret.to_string()))
+        let result = tracing::subscriber::with_default(subscriber, || {
+            // Make sure the callsite is registered, then recompute its cached
+            // interest from this thread, where the capture is the default.
+            let _ = map_ipc_error(Error::DbIo("register the warning callsite".into()));
+            tracing::callsite::rebuild_interest_cache();
+            captured.lock().expect("scoped log capture lock").clear();
+            operation()
         });
+        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
+            .expect("tracing formatter emits UTF-8");
+        (result, logs)
+    }
+
+    #[test]
+    fn scoped_warning_capture_survives_a_subscriberless_thread_registering_first() {
+        let ((), logs) = capture_ipc_warnings(|| {
+            thread::spawn(|| map_ipc_error(Error::DbIo("other thread".into())))
+                .join()
+                .expect("subscriberless thread");
+            let _ = map_ipc_error(Error::DbIo("captured".into()));
+        });
+        assert_eq!(logs.matches(" WARN ").count(), 1);
+        assert!(logs.contains("captured"));
+    }
+
+    #[test]
+    fn p3_ipc_error_mapper_warn_is_redacted_before_raw_subscriber() {
+        let secret = "sk-ant-log-test Token adapter-private-value";
+        let (error, logs) = capture_ipc_warnings(|| map_ipc_error(Error::DbIo(secret.to_string())));
         assert_eq!(error.code, "DB-IO");
         assert!(error.message.contains("[REDACTED]"));
 
-        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
-            .expect("tracing formatter emits UTF-8");
         assert_eq!(
             logs.matches(" WARN ").count(),
             1,
@@ -1470,24 +1614,15 @@ mod tests {
             std::future::pending::<Result<(), Error>>().await
         });
         handle.abort();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureBuf(Arc::clone(&captured)))
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        let error = tracing::subscriber::with_default(subscriber, || {
-            tauri::async_runtime::block_on(await_blocking(handle))
-        })
-        .expect_err("a cancelled blocking join must map to the normal IPC error path");
+        let (result, logs) =
+            capture_ipc_warnings(|| tauri::async_runtime::block_on(await_blocking(handle)));
+        let error =
+            result.expect_err("a cancelled blocking join must map to the normal IPC error path");
         assert_eq!(error.code, "DB-IO");
         assert_eq!(
             error.message, "IPC blocking task failed",
             "the join error must map to a constant message instead of formatting runtime details"
         );
-        let logs = String::from_utf8(captured.lock().expect("scoped log capture lock").clone())
-            .expect("tracing formatter emits UTF-8");
         assert!(
             logs.matches(" WARN ").count() == 1,
             "cancelled join mapping must emit exactly one warning"
@@ -1511,6 +1646,8 @@ mod tests {
         cleanup_started: Mutex<Option<Arc<std::sync::Barrier>>>,
         cleanup_release: Mutex<Option<Arc<std::sync::Barrier>>>,
         fail_download: Mutex<bool>,
+        /// Report this many equal chunks and then complete the download.
+        chunks: Mutex<Option<u64>>,
     }
 
     impl ModelDownloadService for ControlledModelDownloads {
@@ -1535,11 +1672,22 @@ mod tests {
             mut on_progress: ModelProgressCallback,
         ) -> ModelDownloadFuture {
             let fail = *self.fail_download.lock().unwrap();
+            let chunks = *self.chunks.lock().unwrap();
             Box::pin(async move {
                 if fail {
                     return Err(crate::asr::model_manager::ModelManagerError::UnknownModel(
                         id,
                     ));
+                }
+                if let Some(total) = chunks {
+                    for received in 1..=total {
+                        on_progress(crate::asr::model_manager::DownloadProgress {
+                            id: id.clone(),
+                            received,
+                            total,
+                        });
+                    }
+                    return Ok(());
                 }
                 on_progress(crate::asr::model_manager::DownloadProgress {
                     id,
@@ -1745,5 +1893,237 @@ mod tests {
         tauri::async_runtime::block_on(cancel)
             .expect("cancel task must join")
             .unwrap_or_else(|_| panic!("cancel must complete cleanly"));
+    }
+
+    #[test]
+    fn fr_1_3_download_progress_is_throttled_but_always_reports_completion() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        *models.chunks.lock().unwrap() = Some(100_000);
+        let state = state_with_models(models);
+        let (sender, received) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        state
+            .start_download("tiny".into(), move |progress| {
+                let _ = sender.send(progress);
+            })
+            .unwrap_or_else(|_| panic!("download must start"));
+        // Ends once the finished task drops the sender.
+        let events = received.iter().collect::<Vec<_>>();
+        let intervals = started.elapsed().as_millis() / 100;
+        assert!(
+            events.len() as u128 <= intervals + 2,
+            "{} events for 100000 chunks",
+            events.len()
+        );
+        assert_eq!(events.first().map(|event| event.received), Some(1));
+        assert_eq!(events.last().map(|event| event.received), Some(100_000));
+    }
+
+    #[test]
+    fn ec_1_3_overlapping_cancel_does_not_release_or_clean_the_first_cancels_model() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *models.cleanup_started.lock().unwrap() = Some(Arc::clone(&started));
+        *models.cleanup_release.lock().unwrap() = Some(Arc::clone(&release));
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("first download must start"));
+        let cancel_state = state.clone();
+        let first =
+            tauri::async_runtime::spawn(async move { cancel_state.cancel_download("tiny").await });
+        started.wait();
+        *models.cleanup_started.lock().unwrap() = None;
+        *models.cleanup_release.lock().unwrap() = None;
+
+        let second = tauri::async_runtime::block_on(state.cancel_download("tiny"));
+        let restart = state.start_download("tiny".into(), |_| {});
+        let cleanups = models.partial_cleanups.lock().unwrap().len();
+        release.wait();
+        tauri::async_runtime::block_on(first)
+            .expect("cancel task must join")
+            .unwrap_or_else(|_| panic!("first cancel must complete"));
+
+        assert!(second.is_ok(), "a repeated cancel is a no-op");
+        assert_eq!(cleanups, 1, "only the owning cancel may unlink the .part");
+        assert!(
+            restart.is_err(),
+            "the model stays reserved until the owning cancel is done"
+        );
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("restart is allowed after the owning cancel"));
+    }
+
+    #[derive(Default)]
+    struct FakeShell {
+        calls: Mutex<Vec<String>>,
+        reject: Vec<&'static str>,
+    }
+
+    impl FakeShell {
+        fn call(&self, call: String) -> Result<(), String> {
+            let rejected = self.reject.contains(&call.as_str());
+            self.calls.lock().unwrap().push(call);
+            if rejected {
+                Err("refused by the OS".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl ShellSettings for FakeShell {
+        fn register_toggle(&self, combo: &str) -> Result<(), String> {
+            self.call(format!("register {combo}"))
+        }
+        fn unregister_toggle(&self, combo: &str) -> Result<(), String> {
+            self.call(format!("unregister {combo}"))
+        }
+        fn set_launch_at_login(&self, enabled: bool) -> Result<(), String> {
+            self.call(format!("login {enabled}"))
+        }
+    }
+
+    fn state_with_hotkeys(controller: HotkeyController) -> (tempfile::TempDir, IpcState) {
+        let temp = tempfile::tempdir().unwrap();
+        let state = IpcState::with_runtime_and_hotkey(
+            SettingsStore::new(temp.path().to_path_buf()),
+            Arc::new(InMemoryKeyStore::default()),
+            Arc::new(RecordingRuntime::default()),
+            controller,
+        );
+        (temp, state)
+    }
+
+    fn live_controller() -> HotkeyController {
+        HotkeyController::without_listener(HotkeyConfig::default(), std::sync::mpsc::channel().0)
+    }
+
+    fn settings_of(state: &IpcState) -> Settings {
+        state
+            .get_settings()
+            .unwrap_or_else(|error| panic!("settings must stay readable: {}", error.message))
+    }
+
+    fn update_with(
+        state: &IpcState,
+        shell: &FakeShell,
+        registered: &mut Option<String>,
+        patch: Value,
+    ) -> Result<Settings, ApiError> {
+        let previous = state.get_settings()?;
+        let updated = state.update_settings(patch.clone())?;
+        state.finish_settings_update(shell, registered, &patch, &previous, updated)
+    }
+
+    #[test]
+    fn ec_1_3_failed_rebind_restores_every_patched_setting() {
+        let (_temp, state) = state_with_hotkeys(HotkeyController::stopped());
+        let before = settings_of(&state);
+        let error = state
+            .update_settings(json!({
+                "mode": "cloud",
+                "asr": { "localModel": "tiny" },
+                "hotkey": { "toggleCombo": "Ctrl+Alt+K" }
+            }))
+            .expect_err("a stopped manager cannot rebind");
+        assert_eq!(error.code, "HK-PERM");
+        assert_eq!(settings_of(&state), before);
+    }
+
+    #[test]
+    fn fr_1_3_rejected_toggle_combo_restores_settings_shortcut_and_login_item() {
+        let (_temp, state) = state_with_hotkeys(live_controller());
+        state
+            .update_settings(json!({ "asr": { "effectiveLocalModel": "base" } }))
+            .unwrap_or_else(|error| panic!("seed: {}", error.message));
+        let before = settings_of(&state);
+        let shell = FakeShell {
+            reject: vec!["register bad+"],
+            ..FakeShell::default()
+        };
+        let mut registered = Some("Ctrl+Alt+Space".to_string());
+        let result = update_with(
+            &state,
+            &shell,
+            &mut registered,
+            json!({
+                "mode": "cloud",
+                "history": { "saveAudio": true },
+                "asr": { "localModel": "tiny" },
+                "launchAtLogin": true,
+                "hotkey": { "toggleCombo": "bad+" }
+            }),
+        );
+        assert_eq!(result.expect_err("rejected combo").code, "HK-PERM");
+        assert_eq!(
+            settings_of(&state),
+            before,
+            "Err must mean nothing was saved"
+        );
+        assert_eq!(registered.as_deref(), Some("Ctrl+Alt+Space"));
+        assert_eq!(
+            *shell.calls.lock().unwrap(),
+            [
+                "login true",
+                "unregister Ctrl+Alt+Space",
+                "register bad+",
+                "register Ctrl+Alt+Space",
+                "login false",
+            ]
+        );
+    }
+
+    #[test]
+    fn fr_1_3_toggle_rebind_replaces_the_combo_that_is_actually_registered() {
+        // Startup fell back to the default because the saved combo was unusable.
+        let (_temp, state) = state_with_hotkeys(live_controller());
+        state
+            .update_settings(json!({ "hotkey": { "toggleCombo": "bad+" } }))
+            .unwrap_or_else(|error| panic!("seed: {}", error.message));
+        let shell = FakeShell::default();
+        let mut registered = Some("Ctrl+Alt+Space".to_string());
+        update_with(
+            &state,
+            &shell,
+            &mut registered,
+            json!({ "hotkey": { "toggleCombo": "Ctrl+Alt+K" } }),
+        )
+        .unwrap_or_else(|error| panic!("the user must be able to repair it: {}", error.message));
+        assert_eq!(registered.as_deref(), Some("Ctrl+Alt+K"));
+        assert_eq!(
+            *shell.calls.lock().unwrap(),
+            ["unregister Ctrl+Alt+Space", "register Ctrl+Alt+K"]
+        );
+    }
+
+    #[test]
+    fn fr_5_2_launch_at_login_setting_drives_the_login_item() {
+        let (_temp, state) = state_with_hotkeys(live_controller());
+        let shell = FakeShell::default();
+        for patch in [
+            json!({ "launchAtLogin": true }),
+            json!({ "mode": "local", "launchAtLogin": true }),
+            json!({ "launchAtLogin": false }),
+        ] {
+            update_with(&state, &shell, &mut None, patch)
+                .unwrap_or_else(|error| panic!("update: {}", error.message));
+        }
+        assert_eq!(*shell.calls.lock().unwrap(), ["login true", "login false"]);
+
+        let refusing = FakeShell {
+            reject: vec!["login true"],
+            ..FakeShell::default()
+        };
+        let result = update_with(
+            &state,
+            &refusing,
+            &mut None,
+            json!({ "launchAtLogin": true }),
+        );
+        assert!(result.is_err());
+        assert!(!settings_of(&state).launch_at_login);
     }
 }

@@ -60,6 +60,9 @@ pub struct IpcState {
     pub(crate) injection_context_provider:
         Arc<dyn Fn() -> Result<InjectContext, Error> + Send + Sync>,
     pub(crate) permission_probe: Arc<dyn PermissionProbe>,
+    /// The toggle combo the OS currently has registered, if any. Its lock also
+    /// serializes settings updates that change OS registrations.
+    pub(crate) registered_toggle: Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 impl IpcState {
