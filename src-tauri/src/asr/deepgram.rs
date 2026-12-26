@@ -4,7 +4,7 @@
 //! It keeps parser and reconnect behavior deterministic under tests and leaves
 //! actual OS/session construction to the runtime integration task.
 
-use super::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer};
+use super::{AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer};
 use crate::{error::Error, ipc::events::WordTiming};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -113,6 +113,10 @@ pub struct DeepgramEngine<C: SocketConnector> {
     connection_base: u64,
     /// Unacknowledged audio fell out of `replay` before it could be resent.
     audio_lost: bool,
+    /// Text of each final result in `transcript`.
+    segments: Vec<String>,
+    /// The results before the first gap in the audio, once there is one.
+    before_gap: Option<FinalizedSpeech>,
     /// The provider confirmed that no further results will follow.
     stream_complete: bool,
     last_sent: Instant,
@@ -147,6 +151,8 @@ impl<C: SocketConnector> DeepgramEngine<C> {
             acknowledged_samples: 0,
             connection_base: 0,
             audio_lost: false,
+            segments: Vec::new(),
+            before_gap: None,
             stream_complete: false,
             last_sent: Instant::now(),
             transcript: FinalTranscript {
@@ -279,7 +285,10 @@ impl<C: SocketConnector> DeepgramEngine<C> {
     fn reconnect_and_replay(&mut self) -> Result<(), Error> {
         self.connect()?;
         self.connection_base = self.replay_start();
-        self.audio_lost |= self.connection_base > self.acknowledged_samples;
+        if self.connection_base > self.acknowledged_samples && !self.audio_lost {
+            self.before_gap = Some(self.finalized());
+            self.audio_lost = true;
+        }
         let samples: Vec<f32> = self.replay.iter().copied().collect();
         self.replayed_samples = samples.len();
         if samples.is_empty() {
@@ -413,6 +422,7 @@ impl<C: SocketConnector> DeepgramEngine<C> {
                 }
                 self.transcript.text.push_str(&text);
                 self.transcript.words.extend(words.clone());
+                self.segments.push(text.clone());
             }
             if let Some(sender) = &self.sender {
                 let _ = sender.send(AsrEvent::Segment { text, words }).await;
@@ -452,6 +462,8 @@ impl<C: SocketConnector> SpeechRecognizer for DeepgramEngine<C> {
         self.acknowledged_samples = 0;
         self.connection_base = 0;
         self.audio_lost = false;
+        self.segments.clear();
+        self.before_gap = None;
         self.stream_complete = false;
         self.last_sent = Instant::now();
         self.replayed_samples = 0;
@@ -513,6 +525,15 @@ impl<C: SocketConnector> SpeechRecognizer for DeepgramEngine<C> {
             ));
         }
         Ok(self.transcript.clone())
+    }
+
+    /// Results after a gap are left out: the lost speech belongs before them.
+    fn finalized(&self) -> FinalizedSpeech {
+        self.before_gap.clone().unwrap_or_else(|| FinalizedSpeech {
+            segments: self.segments.clone(),
+            words: self.transcript.words.clone(),
+            samples: self.acknowledged_samples,
+        })
     }
 
     async fn abort(&mut self) {

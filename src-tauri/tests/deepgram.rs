@@ -8,7 +8,7 @@ use std::{
 use tokio::sync::mpsc;
 use whisperspree_lib::asr::{
     deepgram::{DeepgramEngine, DeepgramOptions, DeepgramSocket, SocketConnector, SocketState},
-    AsrConfig, AsrEvent, SpeechRecognizer,
+    AsrConfig, AsrEvent, FinalizedSpeech, SpeechRecognizer,
 };
 use whisperspree_lib::error::Error;
 
@@ -519,6 +519,8 @@ async fn audio_that_outlived_the_replay_ring_is_reported_as_a_lost_stream() {
         recognizer.finalize().await,
         Err(Error::NetStream(_))
     ));
+    // The end must not be kept without the speech that belongs before it.
+    assert_eq!(recognizer.finalized(), FinalizedSpeech::default());
 }
 
 #[tokio::test]

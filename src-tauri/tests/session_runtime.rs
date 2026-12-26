@@ -52,6 +52,8 @@ struct World {
     languages: Arc<Mutex<Vec<Option<String>>>>,
     /// One entry per connection attempt; no entry means it fails.
     sockets: Arc<Mutex<VecDeque<Socket>>>,
+    /// Whether the installed model file turns out to be unusable.
+    load_fails: Arc<Mutex<bool>>,
 }
 
 impl World {
@@ -186,11 +188,25 @@ struct Socket {
     inbound: VecDeque<Result<String, Error>>,
     transcript: &'static str,
     fails_on_close: bool,
+    /// Final results, each delivered once the audio up to its end (in seconds)
+    /// was sent.
+    finals: VecDeque<(f64, &'static str)>,
+    finals_end: f64,
+    /// The stream breaks once all `finals` were delivered.
+    breaks_after_finals: bool,
+    /// The number of samples after which sending fails.
+    send_limit: Option<usize>,
     sent_samples: usize,
 }
 
 impl DeepgramSocket for Socket {
     fn send_binary(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self
+            .send_limit
+            .is_some_and(|limit| self.sent_samples >= limit)
+        {
+            return Err(Error::NetStream("send queue is full".into()));
+        }
         self.sent_samples += bytes.len() / 2;
         Ok(())
     }
@@ -210,6 +226,21 @@ impl DeepgramSocket for Socket {
         Ok(())
     }
     fn try_receive(&mut self) -> Result<Option<String>, Error> {
+        if let Some(&(end, text)) = self.finals.front() {
+            if self.sent_samples as f64 >= end * 16_000.0 {
+                self.finals.pop_front();
+                let start = std::mem::replace(&mut self.finals_end, end);
+                return Ok(Some(
+                    serde_json::json!({
+                        "type": "Results", "is_final": true, "start": start, "duration": end - start,
+                        "channel": {"alternatives": [{"transcript": text, "words": []}]},
+                    })
+                    .to_string(),
+                ));
+            }
+        } else if self.breaks_after_finals {
+            return Err(Error::NetStream("connection reset".into()));
+        }
         self.inbound.pop_front().transpose()
     }
 }
@@ -268,6 +299,9 @@ impl Fixture {
             move |path: &Path| {
                 let file = path.file_name().unwrap().to_string_lossy();
                 world.note(format!("load {file}"));
+                if *world.load_fails.lock().unwrap() {
+                    return Err(Error::AsrLoad("unreadable model".into()));
+                }
                 Ok(Whisper(world.clone()))
             },
         );
@@ -633,4 +667,169 @@ fn sm_1_a_runtime_that_cannot_be_built_reports_why() {
         Err::<TestLoop, _>(Error::AsrNoModel("model manifest is invalid".into()))
     });
     assert_eq!(runtime.start_dictation().unwrap_err().code(), "ASR-NOMODEL");
+}
+
+/// Speaks `audio` in pieces that fit the decoder ring, as a microphone would.
+fn dictate(session: &mut TestLoop, world: &World, audio: &[f32]) {
+    for piece in audio.chunks(16_000) {
+        world.speak(piece);
+        session.tick();
+    }
+}
+
+const FINALS: [(f64, &str); 3] = [
+    (4.0, "First part."),
+    (9.0, "Second part."),
+    (14.0, "Third."),
+];
+
+#[test]
+fn ec_1_1_text_finalized_before_a_lost_stream_is_kept_once_and_only_the_rest_is_decoded() {
+    for at_release in [false, true] {
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": "cloud"}),
+            &["small"],
+            vec![Socket {
+                finals: FINALS.into(),
+                breaks_after_finals: !at_release,
+                fails_on_close: at_release,
+                ..Socket::default()
+            }],
+        );
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        // Longer than the 30 s replay buffer in total.
+        let audio = speech("f2_long").repeat(4);
+        assert!(audio.len() > 35 * 16_000, "{}", audio.len());
+        if at_release {
+            // All but the end is final; nothing breaks before the release.
+            dictate(&mut session, world, &audio[..16 * 16_000]);
+        } else {
+            dictate(&mut session, world, &audio);
+            assert_eq!(world.count("Listening local"), 1, "{:?}", world.log());
+        }
+        session.stop().unwrap();
+
+        let injected = world.injected();
+        assert_eq!(injected.len(), 1);
+        let rest = injected[0]
+            .strip_prefix("First part. Second part. Third. ")
+            .unwrap_or_else(|| panic!("the cloud text is missing: {injected:?}"));
+        assert!(
+            !rest.is_empty() && rest.split(' ').all(|word| word == "words"),
+            "only local text may follow, once: {rest:?}"
+        );
+        let shown = format!("final {}", injected[0]);
+        assert_eq!(world.count(&shown), 1, "the HUD must show the same text");
+        if at_release {
+            let heard: usize = world.decoded_samples.lock().unwrap().iter().sum();
+            assert!(heard < 5 * 16_000, "finalized audio was decoded: {heard}");
+        }
+    }
+}
+
+#[test]
+fn ec_1_1_a_voice_command_after_the_fallback_addresses_one_cloud_segment() {
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &["small"],
+        vec![Socket {
+            finals: [(2.0, "Keep this."), (4.0, "Remove this.")].into(),
+            fails_on_close: true,
+            ..Socket::default()
+        }],
+    );
+    let world = &fixture.world;
+    *world.decodes.lock().unwrap() = ["Scratch that."].into();
+    let mut session = fixture.build();
+    session.start().unwrap();
+    dictate(&mut session, world, &speech("f2_long")[..6 * 16_000]);
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["Keep this."], "{:?}", world.log());
+}
+
+#[test]
+fn ec_1_1_audio_refused_by_the_dying_stream_at_release_reaches_the_local_engine() {
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &["small"],
+        vec![
+            Socket {
+                inbound: [Err(Error::NetStream("reset".into()))].into(),
+                ..Socket::default()
+            },
+            Socket {
+                send_limit: Some(1),
+                ..Socket::default()
+            },
+        ],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.start().unwrap();
+    let audio = speech("f1_short");
+    let (before, after) = audio.split_at(audio.len() / 2);
+    world.speak(before);
+    session.tick();
+    session.tick();
+    // The restored stream refuses the first frame of what is left.
+    world.speak(after);
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["words"], "{:?}", world.log());
+    let heard: usize = world.decoded_samples.lock().unwrap().iter().sum();
+    assert!(
+        heard + 16_000 / 2 > audio.len(),
+        "{heard} of {} samples reached the local engine",
+        audio.len()
+    );
+}
+
+/// The hotkey accepts no new dictation until Idle was published.
+#[test]
+fn fr_1_3_every_cancel_and_every_failed_fallback_publishes_idle_once() {
+    type End = fn(&mut TestLoop) -> Result<(), Error>;
+    let ends: [End; 2] = [SessionLoop::cancel, SessionLoop::cancel_silent];
+    for end in ends {
+        // The stream is already dead, so there is nothing orderly to close.
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": "cloud"}),
+            &[],
+            vec![Socket {
+                send_limit: Some(0),
+                fails_on_close: true,
+                ..Socket::default()
+            }],
+        );
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f1_short"));
+        end(&mut session).unwrap();
+        assert_eq!(world.count("Idle"), 1, "{:?}", world.log());
+        assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
+    }
+    for release in [false, true] {
+        // The local model is installed but cannot be loaded.
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": "cloud"}),
+            &["small"],
+            vec![Socket {
+                breaks_after_finals: true,
+                ..Socket::default()
+            }],
+        );
+        let world = &fixture.world;
+        *world.load_fails.lock().unwrap() = true;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f1_short"));
+        if release {
+            assert_eq!(session.stop().unwrap_err().code(), "NET-STREAM");
+        } else {
+            tick_until(&mut session, "the failure", || world.count("Idle") == 1);
+        }
+        assert_eq!(world.count("Idle"), 1, "{:?}", world.log());
+        assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
+    }
 }

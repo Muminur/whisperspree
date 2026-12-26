@@ -5,7 +5,7 @@ use super::{
     local_whisper::{DecoderCache, EffectiveModelPersistence, LocalDecoder, LocalWhisperEngine},
     mode::{resolve_mode, EngineMode, ModeAvailability},
     model_manager::ModelManager,
-    AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer,
+    AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer,
 };
 use crate::{
     error::Error,
@@ -62,6 +62,13 @@ impl<L: SpeechRecognizer, C: SpeechRecognizer> SpeechRecognizer for ActiveEngine
         match self {
             Self::Local(engine) => engine.finalize().await,
             Self::Cloud(engine) => engine.finalize().await,
+        }
+    }
+
+    fn finalized(&self) -> FinalizedSpeech {
+        match self {
+            Self::Local(engine) => engine.finalized(),
+            Self::Cloud(engine) => engine.finalized(),
         }
     }
 

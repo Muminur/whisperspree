@@ -6,7 +6,7 @@ use std::sync::{
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
-    asr::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer},
+    asr::{AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer},
     audio::{
         capture::{capture_queue, CaptureProcessor},
         vad::VadDecision,
@@ -233,6 +233,7 @@ struct Heard {
     samples: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
     text: &'static str,
     fail_finalize: bool,
+    finalized: FinalizedSpeech,
     events_on_finalize: usize,
     events: Option<mpsc::Sender<AsrEvent>>,
 }
@@ -266,11 +267,19 @@ impl SpeechRecognizer for Heard {
         }
         Ok(FinalTranscript {
             text: self.text.into(),
-            words: vec![],
+            words: vec![word(self.text, 0, 10)],
             language: None,
         })
     }
+    fn finalized(&self) -> FinalizedSpeech {
+        self.finalized.clone()
+    }
     async fn abort(&mut self) {}
+}
+
+fn word(text: &str, s: u32, e: u32) -> WordTiming {
+    let w = text.into();
+    WordTiming { w, s, e }
 }
 
 struct AlwaysSpeech;
@@ -348,4 +357,54 @@ async fn fr_1_1_a_blank_transcript_is_reported_as_silence() {
         rx.recv().await,
         Some(SessionTaskEvent::SilenceOnly)
     ));
+}
+
+#[tokio::test]
+async fn ec_1_1_a_replacement_hears_only_what_was_not_finalized_even_within_the_tail() {
+    // 480 samples of speech, then a tail of 1 600: the dead recognizer covered
+    // the speech and 800 samples of the tail.
+    for (rest, expected) in [("rest", "Kept text. rest"), ("", "Kept text.")] {
+        let (mut producer, consumer) = capture_queue(20_000);
+        let capture = CapturePoller::new(CaptureProcessor::new(consumer, 16_000), 20_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dying = Heard {
+            fail_finalize: true,
+            finalized: FinalizedSpeech {
+                segments: vec![" Kept text. ".into(), String::new()],
+                words: vec![word("Kept", 5, 25)],
+                samples: 480 + 800,
+            },
+            ..Heard::default()
+        };
+        let mut session =
+            LiveCaptureSession::new(capture, SessionTask::new(dying, AlwaysSpeech, tx));
+        session.start(AsrConfig::local("small")).await.unwrap();
+        producer.push_interleaved(&vec![0.1_f32; 480], 1);
+        session.begin_release(std::time::Instant::now()).unwrap();
+        producer.push_interleaved(&vec![0.2_f32; 800], 1);
+        producer.push_interleaved(&vec![0.3_f32; 800], 1);
+        session.poll(std::time::Instant::now()).unwrap();
+        assert!(session.stop().await.is_err());
+
+        let local = Heard {
+            text: rest,
+            ..Heard::default()
+        };
+        assert_eq!(session.retire_recognizer().await, ["Kept text."]);
+        session
+            .switch_recognizer(local.clone(), AsrConfig::local("small"))
+            .await
+            .unwrap();
+        let transcript = session.stop().await.unwrap();
+
+        assert_eq!(transcript.text, expected);
+        // The replacement started 80 ms into the utterance.
+        let words = [word("Kept", 5, 25), word(rest, 80, 90)];
+        assert_eq!(transcript.words, words);
+        let heard = (local.count(0.1), local.count(0.2), local.count(0.3));
+        assert_eq!(heard, (0, 0, 800));
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, SessionTaskEvent::SilenceOnly));
+        }
+    }
 }

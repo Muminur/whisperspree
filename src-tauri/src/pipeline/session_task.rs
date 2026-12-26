@@ -5,9 +5,10 @@
 //! mutate coordinator state from the audio callback.
 
 use super::session_pump::{CapturePoller, FrameGate, SessionPump, TAIL_SAMPLES};
-use crate::asr::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer};
-use crate::audio::level::AudioLevel;
+use crate::asr::{AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer};
+use crate::audio::{level::AudioLevel, TARGET_SAMPLE_RATE_HZ};
 use crate::error::Error;
+use crate::ipc::events::WordTiming;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug)]
@@ -31,6 +32,9 @@ pub struct SessionTask<R, G> {
     flush: Option<mpsc::Sender<oneshot::Sender<()>>>,
     speech_reported: bool,
     speech_observer: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// EC-1.1: what replaced recognizers had finalized; `samples` is where the
+    /// current recognizer started.
+    carried: FinalizedSpeech,
 }
 
 /// Full non-real-time capture composition. It drains the CPAL consumer through
@@ -83,8 +87,20 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
             .extend_from_slice(&samples[..samples.len().min(room)]);
     }
 
-    /// EC-1.1: continue this utterance with another recognizer. Works while
-    /// listening and also after a failed `stop`, which can then be repeated.
+    /// EC-1.1: ends a dead recognizer and returns the segments it finalized.
+    /// All its events are published before this returns.
+    pub async fn retire_recognizer(&mut self) -> &[String] {
+        let covered = self.task.retire_recognizer().await;
+        let covered = usize::try_from(covered)
+            .unwrap_or(usize::MAX)
+            .min(self.tail.len());
+        self.tail.drain(..covered);
+        &self.task.carried.segments
+    }
+
+    /// EC-1.1: continue this utterance with another recognizer, after
+    /// [`Self::retire_recognizer`]. Works while listening and also after a
+    /// failed `stop`, which can then be repeated.
     pub async fn switch_recognizer(
         &mut self,
         recognizer: R,
@@ -135,6 +151,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
             flush: None,
             speech_reported: false,
             speech_observer: None,
+            carried: FinalizedSpeech::default(),
         }
     }
 
@@ -150,20 +167,32 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         Ok(())
     }
 
-    /// EC-1.1: replace a dead recognizer. The new one first hears all gated
-    /// audio its predecessor received; capture and VAD state are kept.
+    /// EC-1.1: ends a dead recognizer but keeps what it finalized. Returns how
+    /// much of the release tail that covers.
+    pub async fn retire_recognizer(&mut self) -> u64 {
+        let finalized = self.pump.recognizer_mut().finalized();
+        self.pump.recognizer_mut().abort().await;
+        self.flush_forwarder().await;
+        let handover = self.pump.hand_over(finalized.samples);
+        self.carried
+            .segments
+            .extend(finalized.segments.iter().filter_map(|segment| {
+                let segment = segment.trim();
+                (!segment.is_empty()).then(|| segment.to_owned())
+            }));
+        let words = shifted(finalized.words, self.carried.samples);
+        self.carried.words.extend(words);
+        self.carried.samples += handover.replay_from + handover.tail_covered;
+        handover.tail_covered
+    }
+
+    /// EC-1.1: replace a retired recognizer. The new one first hears the gated
+    /// audio without a final result; capture and VAD state are kept.
     pub async fn switch_recognizer(
         &mut self,
         recognizer: R,
         config: AsrConfig,
     ) -> Result<(), Error> {
-        self.pump.recognizer_mut().abort().await;
-        // Whatever the dead recognizer still had to say is transcribed again.
-        self.flush = None;
-        if let Some(forwarder) = self.forwarder.take() {
-            forwarder.abort();
-            let _ = forwarder.await;
-        }
         *self.pump.recognizer_mut() = recognizer;
         let (asr_tx, asr_rx) = mpsc::channel(32);
         if self.started {
@@ -260,6 +289,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         self.flush_forwarder().await;
         match result {
             Ok(transcript) => {
+                let transcript = self.with_carried(transcript);
                 // Noise can pass the VAD and still contain no words.
                 let event = if silence_only || transcript.text.trim().is_empty() {
                     SessionTaskEvent::SilenceOnly
@@ -275,6 +305,25 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
                 let _ = self.events.send(SessionTaskEvent::Failed(error.clone()));
                 Err(error)
             }
+        }
+    }
+
+    /// The transcript of the whole utterance, across a recognizer change.
+    fn with_carried(&self, last: FinalTranscript) -> FinalTranscript {
+        if self.carried.segments.is_empty() {
+            return last;
+        }
+        let mut text = self.carried.segments.join(" ");
+        if !last.text.trim().is_empty() {
+            text.push(' ');
+            text.push_str(last.text.trim());
+        }
+        let mut words = self.carried.words.clone();
+        words.extend(shifted(last.words, self.carried.samples));
+        FinalTranscript {
+            text,
+            words,
+            language: last.language,
         }
     }
 
@@ -302,4 +351,15 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
         self.flush_forwarder().await;
         let _ = self.events.send(SessionTaskEvent::Failed(error));
     }
+}
+
+/// Word times of a recognizer that started `samples` into the utterance.
+fn shifted(words: Vec<WordTiming>, samples: u64) -> impl Iterator<Item = WordTiming> {
+    let offset = u32::try_from(samples * 1_000 / u64::from(TARGET_SAMPLE_RATE_HZ));
+    let offset = offset.unwrap_or(u32::MAX);
+    words.into_iter().map(move |word| WordTiming {
+        s: word.s.saturating_add(offset),
+        e: word.e.saturating_add(offset),
+        ..word
+    })
 }

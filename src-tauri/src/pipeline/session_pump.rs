@@ -96,6 +96,17 @@ pub struct SessionPump<R, G> {
     /// newest 30 s so a mid-session cloud->local swap can replay the utterance
     /// without unbounded memory.
     utterance: Vec<f32>,
+    /// All gated samples since the current recognizer started.
+    gated_samples: u64,
+}
+
+/// Where a replacement recognizer picks up the utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handover {
+    /// Position of the first replayed sample, on the predecessor's timeline.
+    pub replay_from: u64,
+    /// Samples at the start of the release tail that are already transcribed.
+    pub tail_covered: u64,
 }
 
 /// 30 s of 16 kHz mono — the EC-1.1 replay ceiling.
@@ -116,6 +127,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             speech_observed: false,
             started: false,
             utterance: Vec::new(),
+            gated_samples: 0,
         }
     }
 
@@ -246,12 +258,35 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         &self.utterance[start..]
     }
 
+    /// EC-1.1: drops the start of the replay buffer, of which the recognizer
+    /// already transcribed the first `covered` samples it was fed.
+    pub fn hand_over(&mut self, covered: u64) -> Handover {
+        let open = self.gated_samples.saturating_sub(covered);
+        let kept = usize::try_from(open)
+            .unwrap_or(usize::MAX)
+            .min(self.utterance_samples().len());
+        let handover = Handover {
+            replay_from: self.gated_samples - kept as u64,
+            tail_covered: covered.saturating_sub(self.gated_samples),
+        };
+        if open > kept as u64 {
+            tracing::warn!(
+                lost_samples = open - kept as u64,
+                "the replay buffer no longer holds all unrecognized speech"
+            );
+        }
+        self.utterance.drain(..self.utterance.len() - kept);
+        self.gated_samples = kept as u64;
+        handover
+    }
+
     /// EC-1.1 seam: replace the recognizer mid-session (cloud drop -> local).
     pub fn recognizer_mut(&mut self) -> &mut R {
         &mut self.recognizer
     }
 
     fn retain_utterance(&mut self, frame: &[f32]) {
+        self.gated_samples += frame.len() as u64;
         self.utterance.extend_from_slice(frame);
         let excess = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
         if excess > UTTERANCE_TRIM_SAMPLES {

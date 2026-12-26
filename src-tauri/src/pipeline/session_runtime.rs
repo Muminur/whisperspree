@@ -65,7 +65,7 @@ struct ActiveSession<R, G> {
     events: async_mpsc::UnboundedReceiver<SessionTaskEvent>,
     id: String,
     mode: EngineMode,
-    /// Final segments of the current recognizer, for the voice commands.
+    /// Final segments of the utterance, for the voice commands.
     segments: Vec<String>,
 }
 
@@ -173,13 +173,7 @@ where
         self.emit_state(&current.id, SessionState::Finalizing, current.engine());
         let released = self.release(&mut current);
         self.close_microphone();
-        let mut finished = match released {
-            Ok(()) => self.finalize(&mut current),
-            Err(error) => {
-                self.executor.block_on(current.session.fail(error.clone()));
-                Err(error)
-            }
-        };
+        let mut finished = released.and_then(|()| self.finalize(&mut current));
         let mut drained = self.drain(&mut current);
         if let Err(lost) = &finished {
             if current.can_continue_locally(lost) {
@@ -197,6 +191,7 @@ where
         match finished {
             Ok(()) => self.deliver(&current, drained),
             Err(error) => {
+                self.executor.block_on(current.session.fail(error.clone()));
                 self.end_failed(&current.id, current.engine(), &error);
                 Err(error)
             }
@@ -337,8 +332,8 @@ where
         self.executor.block_on(current.session.stop()).map(|_| ())
     }
 
-    /// EC-1.1: replaces the lost cloud recognizer by the local one, which hears
-    /// the utterance again from its start.
+    /// EC-1.1: replaces the lost cloud recognizer by the local one. Text the
+    /// cloud already finalized is kept; only the rest is recognized again.
     fn continue_locally(
         &mut self,
         current: &mut ActiveSession<P::Recognizer, G>,
@@ -346,13 +341,19 @@ where
     ) -> Result<(), Error> {
         let settings = self.current_settings()?;
         let local = self.engines.local_fallback(&settings)?;
+        let finalized = self
+            .executor
+            .block_on(current.session.retire_recognizer())
+            .to_vec();
+        // The last cloud events, before the local engine adds its own.
+        self.drain(current);
+        current.segments = finalized;
         self.executor.block_on(
             current
                 .session
                 .switch_recognizer(local.recognizer, local.config),
         )?;
         current.mode = local.mode;
-        current.segments.clear();
         tracing::warn!(code = %lost.code(), error = %lost, "cloud stream lost; continuing on the local engine");
         self.emit_task(
             &current.id,
