@@ -19,7 +19,7 @@ A macOS menu-bar app for system-wide push-to-talk dictation: hold a key, speak, 
 Where it stands today:
 
 - The app connects the hotkey, microphone capture, speech detection, a speech-to-text engine and text insertion.
-- The text it inserts is the raw transcript. The LLM cleanup step is written but not connected.
+- The text it inserts is the raw transcript with spoken commands applied. The LLM cleanup step is written but not connected.
 - No dictation history is recorded, and there are no screens for API keys or model downloads.
 - Validation on real hardware is still open (see Q15 in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md)).
 
@@ -43,7 +43,8 @@ flowchart TD
     MODE -->|"local"| WH["whisper.cpp"]
     DG --> TEXT["Transcript"]
     WH --> TEXT
-    TEXT --> INJ["Insert: type, paste or clipboard (inject/)"]
+    TEXT --> CMD["Voice commands (pipeline/)"]
+    CMD --> INJ["Insert: type, paste or clipboard (inject/)"]
     CTX["Frontmost app check (context/)"] --> INJ
     INJ --> APP["Focused app"]
     TEXT -.-> LATER
@@ -51,7 +52,7 @@ flowchart TD
     subgraph LATER["Written, not connected yet"]
         direction TB
         LLM["LLM cleanup (llm/)"] ~~~ STYLE["Per-app styles (context/)"]
-        CMD["Voice commands (pipeline/)"] ~~~ DB[("SQLite history and lists (store/)")]
+        STYLE ~~~ DB[("SQLite history and lists (store/)")]
     end
 ```
 
@@ -82,15 +83,14 @@ sequenceDiagram
     U->>S: Release the key
     S-->>H: finalizing
     Note over S,M: Collect 300 ms tail
+    S->>M: Close input
     alt Under 600 ms of speech
         S->>A: Abort
-        S->>M: Close input
         S-->>H: cancelled
         Note over S,T: Nothing is inserted
     else Speech detected
         S->>A: Send tail, finalize
         A-->>S: Transcript
-        S->>M: Close input
         S-->>H: transcript:final
         S-->>H: post_processing
         Note over S: No LLM call yet
@@ -149,11 +149,12 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | HUD overlay: state, level meter, engine badge | In progress | |
 | Settings window | In progress | Engine mode selector only |
 | LLM cleanup, personas, 17 transform templates | In progress | Prompts, Anthropic client and output checks are written; dictation does not call them |
-| Voice commands ("new line", "scratch that", "cancel dictation") | In progress | Parser written, not called |
+| Voice commands ("new line", "scratch that", "cancel dictation") | Implemented | On by default; `commands.enabled` in `settings.json` turns them off |
 | Per-app writing styles | In progress | Rule matching written, not called |
 | Dictation history | Planned | SQLite store and retention code exist; nothing is recorded and the window is a placeholder |
 | Dictionary, snippets, custom prompts | Planned | Tables and store code; their commands return `TODO` |
-| Translation and language selection | Planned | Settings keys exist; dictation does not use them |
+| Language selection | In progress | `asr.language` in `settings.json` is passed to both engines; no screen |
+| Translation | Planned | Settings keys exist; dictation does not use them |
 | Packaged releases | Planned | None published |
 
 The UI and core share 42 typed commands and 10 events. 17 commands do real work; the other 25 are `TODO` stubs.
@@ -186,9 +187,9 @@ whisperspree/
 │   │   ├── state.rs            state shared by the commands
 │   │   ├── error.rs            error codes and log redaction
 │   │   ├── hotkey/             global hotkey listener and rules
-│   │   ├── pipeline/           state machine, session task, voice commands
+│   │   ├── pipeline/           state machine, session runtime, voice commands
 │   │   ├── audio/              capture, resampling, buffers, speech detection
-│   │   ├── asr/                Deepgram, local Whisper, model manager, mode choice
+│   │   ├── asr/                Deepgram, local Whisper, model manager, engine choice
 │   │   ├── llm/                prompts, Anthropic client, output checks
 │   │   ├── context/            frontmost app and style rules
 │   │   ├── inject/             typing, pasting, clipboard handling
@@ -331,7 +332,7 @@ flowchart TD
     VAD -->|"cloud mode: audio"| DG["api.deepgram.com"]
     KEYS -->|"cloud mode: API key"| DG
     DG -->|"text"| TEXT
-    HF["huggingface.co"] -->|"model download, only on request"| MODELS
+    HF["huggingface.co and its hf.co storage"] -->|"model download, only on request"| MODELS
     TEXT -.->|"not connected yet"| AN["api.anthropic.com"]
 ```
 
@@ -349,7 +350,7 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 
 - **API keys** are kept in the macOS Keychain, not in app files. Fields that look like secrets are stripped from settings updates.
 - **Settings** (`settings.json`) are written atomically with owner-only permissions.
-- **Logs** (`logs/`) rotate daily, keep seven files, and redact Anthropic key and `Token` header patterns.
+- **Logs** (`logs/`) rotate daily, keep seven files, and redact saved API keys and common key, token and authorization header patterns.
 - **Audio** is held in memory during a session. The current code does not write it to disk.
 - **History** is not recorded: the app never opens the history database yet.
 
@@ -362,7 +363,7 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 ### Guard rails
 
 - The web UI's content security policy limits it to app content and the Tauri IPC channel.
-- Model downloads use HTTPS and must match a pinned SHA-256 before they are installed.
+- Model downloads use HTTPS, follow redirects only to the model host and its storage domains, and must match a pinned SHA-256 before they are installed.
 - CI fails if `danger_accept_invalid_certs` appears in the source, if the Rust core uses `std::process::Command` or print macros, or if the UI uses `eval` or `dangerouslySetInnerHTML`.
 - There is no analytics or crash-reporting code.
 
