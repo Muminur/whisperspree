@@ -12,6 +12,7 @@ mod macos_runtime {
         model_manager::ModelManager,
         AsrConfig,
     };
+    use crate::audio::CAPTURE_QUEUE_HEADROOM;
     use crate::context::macos::MacFrontmostSnapshot;
     use crate::error::Error;
     use crate::pipeline::{
@@ -237,7 +238,7 @@ mod macos_runtime {
                 .name("whisperspree-session".into())
                 .spawn(move || {
                     let coordinator = CoordinatorRuntime::new(NoopMicrophone, MacFrontmostSnapshot);
-                    let mut microphone = CpalMicrophone::new(None, 16_000);
+                    let mut microphone = CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM);
                     let executor = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

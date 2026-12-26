@@ -66,16 +66,20 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
         let (samples, level) = self.capture.poll_with_level(now);
         if let Some(samples) = samples {
             if self.releasing {
-                self.tail.extend_from_slice(&samples);
-                if self.tail.len() > TAIL_SAMPLES {
-                    let drop_count = self.tail.len() - TAIL_SAMPLES;
-                    self.tail.drain(..drop_count);
-                }
+                self.extend_tail(&samples);
             } else {
                 self.task.push_samples(&samples)?;
             }
         }
         Ok(level)
+    }
+
+    fn extend_tail(&mut self, samples: &[f32]) {
+        self.tail.extend_from_slice(samples);
+        if self.tail.len() > TAIL_SAMPLES {
+            let drop_count = self.tail.len() - TAIL_SAMPLES;
+            self.tail.drain(..drop_count);
+        }
     }
 
     /// EC-1.1 seam: mid-session recognizer replacement (cloud drop -> local).
@@ -108,6 +112,9 @@ impl<R: SpeechRecognizer, G: FrameGate> LiveCaptureSession<R, G> {
     }
 
     pub async fn stop(&mut self) -> Result<FinalTranscript, Error> {
+        if let Some(rest) = self.capture.finish() {
+            self.extend_tail(&rest);
+        }
         let tail = std::mem::take(&mut self.tail);
         let result = self.task.stop(&tail).await;
         self.tail.clear();

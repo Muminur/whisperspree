@@ -1,3 +1,8 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
@@ -32,7 +37,7 @@ impl FrameGate for SilenceGate {
 }
 
 struct Rec {
-    feeds: usize,
+    fed_samples: Arc<AtomicUsize>,
     aborted: bool,
 }
 
@@ -83,8 +88,8 @@ impl SpeechRecognizer for Rec {
     async fn start(&mut self, _: AsrConfig, _: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
         Ok(())
     }
-    fn feed(&mut self, _: &[f32]) -> Result<(), Error> {
-        self.feeds += 1;
+    fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.fed_samples.fetch_add(samples.len(), Ordering::Relaxed);
         Ok(())
     }
     async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
@@ -106,9 +111,10 @@ impl SpeechRecognizer for Rec {
 #[tokio::test]
 async fn fr_1_1_session_task_forwards_final_and_bounds_release_tail() {
     let (tx, mut rx) = mpsc::channel(8);
+    let fed_samples = Arc::new(AtomicUsize::new(0));
     let mut task = SessionTask::new(
         Rec {
-            feeds: 0,
+            fed_samples: Arc::clone(&fed_samples),
             aborted: false,
         },
         Gate(vec![VadDecision::SpeechStarted { buffered_frames: 0 }]),
@@ -118,6 +124,8 @@ async fn fr_1_1_session_task_forwards_final_and_bounds_release_tail() {
     task.push_samples(&vec![1.0; 480]).unwrap();
     let final_result = task.stop(&vec![0.5; 9_000]).await.unwrap();
     assert_eq!(final_result.text, "ok");
+    // One gated frame, then 300 ms of the 9 000-sample tail and no more.
+    assert_eq!(fed_samples.load(Ordering::Relaxed), 480 + 4_800);
     assert!(matches!(rx.recv().await, Some(SessionTaskEvent::Final(_))));
 }
 
@@ -128,7 +136,7 @@ async fn fr_1_3_vad_speech_is_reported_before_short_release() {
     let observed_for_task = std::sync::Arc::clone(&observed);
     let mut task = SessionTask::new(
         Rec {
-            feeds: 0,
+            fed_samples: Arc::default(),
             aborted: false,
         },
         Gate(vec![VadDecision::SpeechStarted { buffered_frames: 0 }]),
@@ -148,7 +156,7 @@ async fn fr_1_1_session_task_cancel_emits_cancelled_without_final() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut task = SessionTask::new(
         Rec {
-            feeds: 0,
+            fed_samples: Arc::default(),
             aborted: false,
         },
         Gate(vec![]),
@@ -164,7 +172,7 @@ async fn fr_1_1_silence_only_session_emits_distinct_notice_outcome() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut task = SessionTask::new(
         Rec {
-            feeds: 0,
+            fed_samples: Arc::default(),
             aborted: false,
         },
         SilenceGate,
@@ -201,7 +209,7 @@ async fn fr_1_1_live_capture_session_drains_capture_into_vad_and_asr() {
         capture,
         SessionTask::new(
             Rec {
-                feeds: 0,
+                fed_samples: Arc::default(),
                 aborted: false,
             },
             Gate(vec![

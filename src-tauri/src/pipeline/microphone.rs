@@ -7,16 +7,19 @@ use crate::{audio, error::Error, pipeline::Microphone};
 /// work on the coordinator thread.
 pub struct CpalMicrophone {
     requested_device_id: Option<String>,
-    queue_capacity_frames: usize,
+    queue_capacity: audio::QueueCapacity,
     stream: Option<audio::CaptureStream>,
     consumer: Option<audio::CaptureConsumer>,
 }
 
 impl CpalMicrophone {
-    pub fn new(requested_device_id: Option<String>, queue_capacity_frames: usize) -> Self {
+    pub fn new(
+        requested_device_id: Option<String>,
+        queue_capacity: impl Into<audio::QueueCapacity>,
+    ) -> Self {
         Self {
             requested_device_id,
-            queue_capacity_frames,
+            queue_capacity: queue_capacity.into(),
             stream: None,
             consumer: None,
         }
@@ -57,11 +60,9 @@ impl Microphone for CpalMicrophone {
         if self.stream.is_some() {
             return Ok(());
         }
-        let (stream, consumer) = audio::open_input_stream(
-            self.requested_device_id.as_deref(),
-            self.queue_capacity_frames,
-        )
-        .map_err(Error::MicDev)?;
+        let (stream, consumer) =
+            audio::open_input_stream(self.requested_device_id.as_deref(), self.queue_capacity)
+                .map_err(Error::MicDev)?;
         self.stream = Some(stream);
         self.consumer = Some(consumer);
         Ok(())

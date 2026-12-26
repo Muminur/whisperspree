@@ -1,18 +1,31 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer},
-    audio::vad::{VadDecision, VAD_FRAME_SAMPLES},
+    audio::vad::{
+        VadDecision, VadSegmenter, ENDPOINT_SILENCE_FRAMES, ENDPOINT_SILENCE_MS, VAD_FRAME_SAMPLES,
+    },
+    audio::{capture_queue, CaptureProcessor, QueueCapacity, CAPTURE_QUEUE_HEADROOM},
     error::Error,
-    pipeline::session_pump::{FrameGate, SessionPump},
+    pipeline::{
+        session_pump::{CapturePoller, FrameGate, SessionPump},
+        session_task::{LiveCaptureSession, SessionTask},
+    },
 };
 
 #[derive(Clone)]
 struct RecordingRecognizer {
     started: Arc<Mutex<bool>>,
     fed: Arc<Mutex<Vec<Vec<f32>>>>,
+    endpoints: Arc<Mutex<Vec<u32>>>,
     finalized: Arc<Mutex<bool>>,
     aborted: Arc<Mutex<bool>>,
 }
@@ -26,6 +39,11 @@ impl SpeechRecognizer for RecordingRecognizer {
 
     fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
         self.fed.lock().unwrap().push(samples.to_vec());
+        Ok(())
+    }
+
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        self.endpoints.lock().unwrap().push(silence_ms);
         Ok(())
     }
 
@@ -73,6 +91,7 @@ fn recognizer() -> RecordingRecognizer {
     RecordingRecognizer {
         started: Arc::new(Mutex::new(false)),
         fed: Arc::new(Mutex::new(Vec::new())),
+        endpoints: Arc::new(Mutex::new(Vec::new())),
         finalized: Arc::new(Mutex::new(false)),
         aborted: Arc::new(Mutex::new(false)),
     }
@@ -195,7 +214,7 @@ async fn ec_1_1_gated_utterance_samples_are_retained_bounded_for_cloud_local_fal
                     VadDecision::Suppress,
                     VadDecision::SpeechStarted { buffered_frames: 1 },
                 ];
-                d.extend(std::iter::repeat(VadDecision::Feed).take(45));
+                d.extend(std::iter::repeat(VadDecision::Feed).take(1_200));
                 d
             },
         },
@@ -214,9 +233,299 @@ async fn ec_1_1_gated_utterance_samples_are_retained_bounded_for_cloud_local_fal
         fed_frames * VAD_FRAME_SAMPLES
     );
 
-    // Bounded: a runaway utterance keeps only the newest window.
-    for _ in 0..40 {
-        pump.push_samples(&vec![0.5; VAD_FRAME_SAMPLES]).unwrap();
+    // Bounded: a runaway utterance (33 s here) keeps exactly the newest 30 s.
+    let audio = numbered_frames(1_100);
+    pump.push_samples(&audio).unwrap();
+    assert_eq!(pump.utterance_samples().len(), 480_000);
+    assert!(pump.utterance_samples() == &audio[audio.len() - 480_000..]);
+}
+
+/// Runs scripted speech/non-speech verdicts through the production start and
+/// endpoint state machine.
+struct SegmenterGate {
+    verdicts: VecDeque<bool>,
+    segmenter: VadSegmenter,
+}
+
+impl SegmenterGate {
+    fn new(verdicts: impl IntoIterator<Item = bool>) -> Self {
+        Self {
+            verdicts: verdicts.into_iter().collect(),
+            segmenter: VadSegmenter::new(),
+        }
     }
-    assert!(pump.utterance_samples().len() <= 480_000);
+}
+
+impl FrameGate for SegmenterGate {
+    fn classify(&mut self, _frame: &[f32]) -> Result<VadDecision, Error> {
+        let is_speech = self.verdicts.pop_front().unwrap_or(false);
+        Ok(self.segmenter.process_speech_decision(is_speech))
+    }
+}
+
+/// `count` VAD frames, each filled with its own 1-based index so that order and
+/// gaps are visible in what reaches the recognizer.
+fn numbered_frames(count: usize) -> Vec<f32> {
+    (1..=count)
+        .flat_map(|index| std::iter::repeat_n(index as f32 / 1_000.0, VAD_FRAME_SAMPLES))
+        .collect()
+}
+
+#[tokio::test]
+async fn fr_1_1_c_non_speech_inside_an_utterance_reaches_the_recognizer_in_order() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let mut pump = SessionPump::new(
+        recognizer,
+        SegmenterGate::new([true, true, true, true, false, true]),
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+
+    let audio = numbered_frames(6);
+    pump.push_samples(&audio).unwrap();
+
+    assert_eq!(fed.lock().unwrap().concat(), audio);
+    assert_eq!(pump.utterance_samples(), audio.as_slice());
+}
+
+#[tokio::test]
+async fn fr_1_1_c_silence_up_to_the_endpoint_is_never_fed() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let endpoints = Arc::clone(&recognizer.endpoints);
+    let mut verdicts = vec![true; 3];
+    verdicts.extend([false; ENDPOINT_SILENCE_FRAMES as usize]);
+    verdicts.extend([true; 3]);
+    let total = verdicts.len();
+    let mut pump = SessionPump::new(recognizer, SegmenterGate::new(verdicts));
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+
+    let audio = numbered_frames(total);
+    pump.push_samples(&audio).unwrap();
+
+    // Both utterances, and nothing of the pause between them.
+    let mut expected = audio[..3 * VAD_FRAME_SAMPLES].to_vec();
+    expected.extend_from_slice(&audio[(total - 3) * VAD_FRAME_SAMPLES..]);
+    assert_eq!(fed.lock().unwrap().concat(), expected);
+    assert_eq!(*endpoints.lock().unwrap(), vec![ENDPOINT_SILENCE_MS]);
+}
+
+#[tokio::test]
+async fn fr_1_1_release_during_a_pause_feeds_the_whole_utterance_before_the_tail() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let mut pump = SessionPump::new(
+        recognizer,
+        ScriptedGate {
+            decisions: vec![
+                VadDecision::SpeechStarted { buffered_frames: 1 },
+                VadDecision::Suppress,
+            ],
+        },
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+
+    // One speech frame, one quiet frame and 100 samples short of a third.
+    let mut audio = numbered_frames(2);
+    audio.extend([0.5; 100]);
+    pump.push_samples(&audio).unwrap();
+    let tail = vec![0.75; VAD_FRAME_SAMPLES];
+    pump.finalize_with_tail(&tail).await.unwrap();
+
+    audio.extend_from_slice(&tail);
+    assert_eq!(fed.lock().unwrap().concat(), audio);
+}
+
+#[tokio::test]
+async fn fr_1_1_audio_held_by_an_aborted_utterance_never_leaks_into_the_next() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let mut pump = SessionPump::new(
+        recognizer,
+        ScriptedGate {
+            decisions: vec![
+                VadDecision::SpeechStarted { buffered_frames: 1 },
+                VadDecision::Suppress,
+                VadDecision::Feed,
+            ],
+        },
+    );
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx.clone())
+        .await
+        .unwrap();
+    pump.push_samples(&numbered_frames(2)).unwrap();
+    pump.abort().await;
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    fed.lock().unwrap().clear();
+
+    let next = vec![0.25; VAD_FRAME_SAMPLES];
+    pump.push_samples(&next).unwrap();
+
+    assert_eq!(fed.lock().unwrap().concat(), next);
+}
+
+/// The production runtime opens the microphone before the model is loaded, so
+/// nothing polls the queue until engine setup is over.
+#[test]
+fn fr_1_1_audio_captured_during_a_slow_engine_start_reaches_the_first_poll() {
+    // Five seconds of 48 kHz callbacks arrive before anything polls.
+    let capacity = QueueCapacity::from(CAPTURE_QUEUE_HEADROOM).frames(48_000);
+    let (mut producer, consumer) = capture_queue(capacity);
+    for _ in 0..500 {
+        producer.push_interleaved(&[0.25_f32; 480], 1);
+    }
+
+    let mut poller = CapturePoller::new(CaptureProcessor::new(consumer, 48_000), 160_000);
+    let samples = poller.poll(Instant::now()).expect("captured backlog");
+
+    // 5 s at 16 kHz, short only by the resampler's filter delay and last chunk.
+    assert!(
+        (79_700..=80_000).contains(&samples.len()),
+        "{} samples",
+        samples.len()
+    );
+    // The runtime is macOS-only, so its wiring is checked in the source.
+    let runtime = include_str!("../src/pipeline/session.rs");
+    assert!(runtime.contains("CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM)"));
+}
+
+#[tokio::test]
+async fn fr_1_1_stop_delivers_the_audio_still_inside_the_resampler() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let (events, _events) = mpsc::channel(8);
+    let (mut producer, consumer) = capture_queue(8_192);
+    let mut session = LiveCaptureSession::new(
+        CapturePoller::new(CaptureProcessor::new(consumer, 48_000), 160_000),
+        SessionTask::new(recognizer, ScriptedGate { decisions: vec![] }, events),
+    );
+    session.start(AsrConfig::local("tiny")).await.unwrap();
+
+    // The last 100 ms captured before the session stops.
+    session.begin_release();
+    producer.push_interleaved(&[0.25_f32; 4_800], 1);
+    session.poll(Instant::now()).unwrap();
+    session.stop().await.unwrap();
+
+    let fed_samples: usize = fed.lock().unwrap().iter().map(Vec::len).sum();
+    assert_eq!(fed_samples, 1_600);
+}
+
+/// Counts the allocations of the current thread, so a test can bound its own
+/// without interference from the tests running beside it.
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_allocation() {
+    // Unavailable only while a thread is being torn down.
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+// SAFETY: every request is forwarded unchanged to the system allocator.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_allocation();
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        System.dealloc(pointer, layout);
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_allocation();
+        System.realloc(pointer, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Keeps nothing, so that only the pump's own allocations are counted.
+struct DiscardingRecognizer;
+
+#[async_trait]
+impl SpeechRecognizer for DiscardingRecognizer {
+    async fn start(&mut self, _cfg: AsrConfig, _tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn feed(&mut self, _samples: &[f32]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        Ok(FinalTranscript {
+            text: String::new(),
+            words: vec![],
+            language: None,
+        })
+    }
+
+    async fn abort(&mut self) {}
+}
+
+struct AlwaysSpeech;
+
+impl FrameGate for AlwaysSpeech {
+    fn classify(&mut self, _frame: &[f32]) -> Result<VadDecision, Error> {
+        Ok(VadDecision::Feed)
+    }
+}
+
+#[tokio::test]
+async fn fr_1_1_a_long_backlog_is_pumped_without_an_allocation_per_frame() {
+    let mut pump = SessionPump::new(DiscardingRecognizer, AlwaysSpeech);
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    // The size of an EC-1.1 replay.
+    let backlog = vec![0.1; VAD_FRAME_SAMPLES * 1_000];
+
+    let before = allocations();
+    pump.push_samples(&backlog).unwrap();
+    let made = allocations() - before;
+
+    // The buffers growing, not one allocation for each of the 1000 frames.
+    assert!(made < 50, "{made} allocations");
+}
+
+#[test]
+fn fr_1_1_vad_classifies_frames_without_allocating() {
+    let mut segmenter = VadSegmenter::new();
+    let frame = vec![0.0; VAD_FRAME_SAMPLES];
+
+    let before = allocations();
+    for _ in 0..100 {
+        segmenter.process_frame(&frame).unwrap();
+    }
+
+    assert_eq!(allocations() - before, 0);
+}
+
+#[tokio::test]
+async fn fr_1_1_frames_split_across_polls_reach_the_recognizer_in_order() {
+    let recognizer = recognizer();
+    let fed = Arc::clone(&recognizer.fed);
+    let mut pump = SessionPump::new(recognizer, AlwaysSpeech);
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+
+    let audio = numbered_frames(20);
+    for piece in audio.chunks(700) {
+        pump.push_samples(piece).unwrap();
+    }
+
+    assert_eq!(fed.lock().unwrap().concat(), audio);
+    assert_eq!(pump.utterance_samples(), audio.as_slice());
 }
