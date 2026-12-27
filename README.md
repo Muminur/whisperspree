@@ -39,6 +39,7 @@ pnpm tauri build   # produce a release .dmg
 - Rust core in `src-tauri/` (audio, ASR, LLM post-processing, injection, storage)
 - React + TypeScript windows in `src/` (HUD, Settings, History, Onboarding)
 - Full test gate before every commit: `pnpm typecheck && pnpm test` plus `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` in `src-tauri/`
+- Repository-policy regressions: `sh testutil/repo_policy/test_t0_0_remediation.sh` runs the full suite and needs the local-only governance files. CI adds `--tracked-only`, which reports the tests that read them as `SKIP`.
 
 ## License
 

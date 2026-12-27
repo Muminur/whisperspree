@@ -1947,18 +1947,69 @@ TESTS: list[tuple[str, Callable[[Path], None]]] = [
 ]
 
 
-def main(selected_names: list[str]) -> int:
+# Tests that read local-only governance files from ROOT.  Those files are
+# gitignored on purpose and never published, so a clean checkout such as CI
+# cannot run these.  Only --tracked-only skips them; a missing file never does.
+LOCAL_ONLY_TESTS = frozenset({
+    # The fixture copies .githooks/pre-push into its disposable project.
+    "safe_push_accepts_only_current_task_or_verification_branch",
+    "safe_push_rejects_milestone_task_and_destination_mismatch",
+    "safe_push_rejects_wrong_repo_detached_head_and_upstream_mismatch",
+    "safe_push_rejects_remapped_multiple_or_credentialed_origin",
+    "safe_push_rejects_receivepack_mirror_and_git_environment_injection",
+    "policy_plumbing_uses_audited_git_and_rejects_path_loader_and_scoped_config_controls",
+    # Runs .githooks/pre-push.  The first also checks staged and CI policy,
+    # which need only tracked files, but cannot run at all without the hook.
+    "config_agents_and_gitignore_are_policy_surfaces_locally_outgoing_and_in_ci",
+    "pre_push_rejects_governance_in_every_outgoing_ref_and_intermediate_commit",
+    # Reads .codex/rules/default.rules.  The second needs it for one check only.
+    "execpolicy_is_literal_three_force_push_denials_without_broad_allows",
+    "mutable_local_wrapper_is_advisory_and_never_the_pr_policy_authority",
+    # Hashes .codex/config.toml and the ten role files.
+    "codex_fixed_config_and_ten_roles_are_byte_identical",
+})
+# Every ROOT file that justifies an entry above.
+LOCAL_ONLY_PATHS = (".githooks/pre-push", ".codex/rules/default.rules", *FIXED_CODEX_FILES)
+
+
+def tracked_only_problem(registered: set[str]) -> str | None:
+    """Say why --tracked-only must be refused, or None when it may be honoured."""
+    unregistered = sorted(LOCAL_ONLY_TESTS - registered)
+    if unregistered:
+        return "local-only set names unregistered tests: " + ", ".join(unregistered)
+    listing = run(["git", "-C", ROOT, "ls-files", "-z", "--", *LOCAL_ONLY_PATHS])
+    if listing.returncode:
+        return "cannot verify that the local-only governance files are untracked"
+    tracked = [name.decode("utf-8", "replace") for name in listing.stdout.split(b"\0") if name]
+    if tracked:
+        return "the tracked-only split is obsolete, restore the full suite; now tracked: " + ", ".join(tracked)
+    return None
+
+
+def main(arguments: list[str]) -> int:
+    tracked_only = arguments[:1] == ["--tracked-only"]
+    selected_names = arguments[1:] if tracked_only else arguments
     by_name = dict(TESTS)
     unknown = [name for name in selected_names if name not in by_name]
     if unknown:
         print("unknown test selection: " + ", ".join(unknown), file=sys.stderr)
         return 2
+    if tracked_only:
+        problem = tracked_only_problem(set(by_name))
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
     selected = [(name, by_name[name]) for name in selected_names] if selected_names else TESTS
     passed = 0
+    skipped = 0
     failed: list[tuple[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="whisperspree-t0-0-policy-") as tempdir:
         temporary_root = Path(tempdir)
         for name, test in selected:
+            if tracked_only and name in LOCAL_ONLY_TESTS:
+                skipped += 1
+                print(f"SKIP {name}: needs local-only governance files")
+                continue
             case_dir = temporary_root / name
             case_dir.mkdir()
             try:
@@ -1969,7 +2020,8 @@ def main(selected_names: list[str]) -> int:
             else:
                 passed += 1
                 print(f"PASS {name}")
-    print(f"SUMMARY total={len(selected)} passed={passed} failed={len(failed)}")
+    skipped_field = f" skipped={skipped}" if tracked_only else ""
+    print(f"SUMMARY total={len(selected)} passed={passed} failed={len(failed)}{skipped_field}")
     return 1 if failed else 0
 
 
