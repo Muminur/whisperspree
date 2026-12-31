@@ -1,7 +1,7 @@
 //! Local model manifest (Whisper models, tinyasr packs and the VAD file they
 //! share) and safe on-disk installation.
 
-use crate::network::guard::{NetworkGuard, NetworkGuardError};
+use crate::network::guard::{is_model_host, NetworkGuard, NetworkGuardError};
 use flate2::bufread::GzDecoder;
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -73,11 +73,13 @@ pub enum ModelManagerError {
     UnknownModel(String),
     #[error("model I/O failed: {0}")]
     Io(#[from] io::Error),
-    #[error("refusing unsafe partial-download path: {0}")]
+    // The texts of these errors are logged and sent over IPC: they name no
+    // path and no URL (PRD §12 P-3). `Debug` still has both.
+    #[error("refusing unsafe partial-download path")]
     UnsafePartPath(PathBuf),
-    #[error("model download failed: {0}")]
+    #[error("model download failed: {}", http_reason(.0))]
     Http(#[from] reqwest::Error),
-    #[error("model network policy rejected request: {0}")]
+    #[error("model network policy rejected request: {}", network_reason(.0))]
     Network(#[from] NetworkGuardError),
     #[error("checksum mismatch for {id}: expected {expected}, got {actual}")]
     ChecksumMismatch {
@@ -85,6 +87,32 @@ pub enum ModelManagerError {
         expected: String,
         actual: String,
     },
+}
+
+/// What went wrong with a request, without the URL reqwest puts in its text.
+fn http_reason(error: &reqwest::Error) -> String {
+    if let Some(status) = error.status() {
+        return format!("the server answered {}", status.as_u16());
+    }
+    let reason = if error.is_timeout() {
+        "the request timed out"
+    } else if error.is_redirect() {
+        "a redirect was refused"
+    } else if error.is_connect() {
+        "the connection failed"
+    } else if error.is_body() || error.is_decode() {
+        "the response could not be read"
+    } else {
+        "the request failed"
+    };
+    reason.to_owned()
+}
+
+fn network_reason(error: &NetworkGuardError) -> String {
+    match error {
+        NetworkGuardError::Client(error) => http_reason(error),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +182,24 @@ impl ModelManifest {
             if !model.requires.iter().all(known) {
                 return Err(ModelManagerError::InvalidManifest(format!(
                     "model entry {} requires an entry the manifest does not have",
+                    model.id
+                )));
+            }
+        }
+        // A pack without its voice detector would fail only when a session
+        // starts; the file name rule allows one VAD entry per manifest.
+        for model in &manifest.models {
+            if model.engine != ModelEngine::Tinyasr {
+                continue;
+            }
+            let required = manifest.requirements(&model.id)?;
+            let detectors = required
+                .iter()
+                .filter(|entry| entry.engine == ModelEngine::Vad)
+                .count();
+            if detectors != 1 {
+                return Err(ModelManagerError::InvalidManifest(format!(
+                    "tinyasr entry {} must require exactly one vad entry",
                     model.id
                 )));
             }
@@ -231,6 +277,11 @@ impl ModelSpec {
     }
 }
 
+/// The download location a developer asked for, honoured in debug builds only.
+fn base_url_override(debug_build: bool, requested: Option<String>) -> Option<String> {
+    requested.filter(|base_url| debug_build && !base_url.trim().is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelManager {
     models_dir: PathBuf,
@@ -238,14 +289,18 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
-    /// The embedded manifest. `WHISPERSPREE_MODEL_BASE_URL` replaces the
-    /// manifest's default download location only, see
-    /// [`ModelManifest::with_base_url`].
+    /// The embedded manifest. In a debug build `WHISPERSPREE_MODEL_BASE_URL`
+    /// replaces the manifest's default download location only, see
+    /// [`ModelManifest::with_base_url`]; it must still be on a model host. A
+    /// release build ignores the variable.
     pub fn new(models_dir: impl Into<PathBuf>) -> Result<Self, ModelManagerError> {
         let manifest = ModelManifest::embedded()?;
-        let manifest = match std::env::var("WHISPERSPREE_MODEL_BASE_URL") {
-            Ok(base_url) if !base_url.trim().is_empty() => manifest.with_base_url(base_url)?,
-            _ => manifest,
+        let manifest = match base_url_override(
+            cfg!(debug_assertions),
+            std::env::var("WHISPERSPREE_MODEL_BASE_URL").ok(),
+        ) {
+            Some(base_url) => manifest.with_base_url(base_url)?,
+            None => manifest,
         };
         Ok(Self {
             models_dir: models_dir.into(),
@@ -366,7 +421,7 @@ impl ModelManager {
                     let actual = inflate(&part, &unpacked, unpack.bytes, &AtomicBool::new(false))?;
                     unpack.verify(model, actual)?;
                     fs::rename(&unpacked, &destination)?;
-                    fs::remove_file(&part)?;
+                    discard_promoted_download(model, &part);
                 }
             }
             Ok(())
@@ -385,6 +440,13 @@ impl ModelManager {
     /// `total` stays the same from the first event to the last.
     /// This is deliberately not used by unit tests: tests inject bytes
     /// through [`Self::install_from_stream`].
+    ///
+    /// Nothing here locks the temp files: two downloads that fetch the same
+    /// entry would unlink and promote each other's `.part`. The command layer
+    /// keeps that from happening by reserving every entry of
+    /// [`Self::download_plan`] for as long as a download runs
+    /// (`IpcState::start_download_with_error`); a caller that bypasses it must
+    /// do the same.
     pub async fn download<F>(&self, id: &str, mut on_progress: F) -> Result<(), ModelManagerError>
     where
         F: FnMut(DownloadProgress),
@@ -483,7 +545,7 @@ impl ModelManager {
                 run_blocking_model(move || inflate(&from, &to, unpack.bytes, &cancelled)).await?;
             unpack.verify(model, actual)?;
             fs::rename(&unpacked, &destination)?;
-            fs::remove_file(&part)?;
+            discard_promoted_download(model, &part);
             Ok(())
         }
         .await;
@@ -640,23 +702,46 @@ fn inflate(
     expected: u64,
     cancelled: &AtomicBool,
 ) -> Result<String, ModelManagerError> {
+    let source = File::open(part)?;
+    // A cancel may have cleaned up already: do not put a new file behind it.
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
+    let output = create_new_part_file(unpacked)?;
+    let result = inflate_into(source, output, expected, cancelled);
+    if result.is_err() {
+        // The caller's cleanup may have run before this file existed.
+        remove_temp_files(&[unpacked]);
+    }
+    result
+}
+
+fn interrupted() -> ModelManagerError {
+    ModelManagerError::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the model download was cancelled",
+    ))
+}
+
+fn inflate_into(
+    source: File,
+    mut output: File,
+    expected: u64,
+    cancelled: &AtomicBool,
+) -> Result<String, ModelManagerError> {
     let refuse = |problem: &str| {
         ModelManagerError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("the downloaded model {problem}"),
         ))
     };
-    let mut decoder = GzDecoder::new(BufReader::new(File::open(part)?));
-    let mut output = create_new_part_file(unpacked)?;
+    let mut decoder = GzDecoder::new(BufReader::new(source));
     let mut hash = Sha256::new();
     let mut buffer = vec![0_u8; INFLATE_BUFFER_BYTES];
     let mut written = 0_u64;
     loop {
         if cancelled.load(Ordering::SeqCst) {
-            return Err(ModelManagerError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "the model download was cancelled",
-            )));
+            return Err(interrupted());
         }
         let count = decoder.read(&mut buffer)?;
         if count == 0 {
@@ -775,6 +860,11 @@ fn validate_base_url(base_url: &str) -> Result<(), ModelManagerError> {
                 .to_string(),
         ));
     }
+    if !is_model_host(&url) {
+        return Err(ModelManagerError::InvalidManifest(
+            "base_url must be on the model host".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -806,6 +896,20 @@ fn remove_if_present(path: &Path) -> Result<(), ModelManagerError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Removes the verified download once its inflated copy is the installed
+/// model. The install has succeeded by then, so a download that cannot be
+/// removed is only logged: the next download or delete of the model removes it.
+fn discard_promoted_download(model: &ModelSpec, part: &Path) {
+    if let Err(error) = remove_if_present(part) {
+        tracing::warn!(
+            code = "ASR-LOAD",
+            model = %model.id,
+            %error,
+            "the download of an installed model could not be removed"
+        );
     }
 }
 
@@ -858,7 +962,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ModelManager::from_manifest_json(
             temp.path(),
-            r#"{"base_url":"https://models.example/","models":[{"id":"tiny","file":"ggml-tiny.bin","approx_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#,
+            r#"{"base_url":"https://models.hf.co/","models":[{"id":"tiny","file":"ggml-tiny.bin","approx_bytes":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#,
         )
         .unwrap();
         assert!(matches!(
@@ -878,7 +982,7 @@ mod tests {
     use std::{fs, io::Cursor};
 
     const FIXTURE_MANIFEST: &str = r#"{
-      "base_url": "https://models.example.invalid/",
+      "base_url": "https://models.hf.co/",
       "models": [
         {"id":"tiny","file":"ggml-tiny.bin","approx_bytes":4,"sha256":"03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"}
       ]
@@ -897,18 +1001,18 @@ mod tests {
         assert_eq!(manifest.models[0].id, "tiny");
         assert_eq!(
             manifest.models[0].download_url(&manifest.base_url).unwrap(),
-            "https://models.example.invalid/ggml-tiny.bin"
+            "https://models.hf.co/ggml-tiny.bin"
         );
         assert_eq!(
             {
                 let overridden = manifest
-                    .with_base_url("https://mirror.example/models")
+                    .with_base_url("https://mirror.hf.co/models")
                     .unwrap();
                 overridden.models[0]
                     .download_url(&overridden.base_url)
                     .unwrap()
             },
-            "https://mirror.example/models/ggml-tiny.bin"
+            "https://mirror.hf.co/models/ggml-tiny.bin"
         );
     }
 
@@ -1066,11 +1170,11 @@ mod tests {
     #[test]
     fn manifest_requires_https_base_url_without_credentials_or_query() {
         for base_url in [
-            "http://models.example.invalid/",
-            "https://user:password@models.example.invalid/",
-            "https://models.example.invalid/?redirect=https://other.example/",
+            "http://models.hf.co/",
+            "https://user:password@models.hf.co/",
+            "https://models.hf.co/?redirect=https://other.example/",
         ] {
-            let invalid = FIXTURE_MANIFEST.replace("https://models.example.invalid/", base_url);
+            let invalid = FIXTURE_MANIFEST.replace("https://models.hf.co/", base_url);
             assert!(
                 matches!(
                     ModelManifest::from_json(&invalid),
@@ -1152,11 +1256,11 @@ mod tests {
     #[test]
     fn ec_1_3_manifest_rejects_duplicate_ids_and_filenames() {
         for duplicate in [
-            r#"{"base_url":"https://models.example.invalid/","models":[
+            r#"{"base_url":"https://models.hf.co/","models":[
                 {"id":"tiny","file":"ggml-tiny.bin","approx_bytes":4,"sha256":"03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"},
                 {"id":"tiny","file":"ggml-other.bin","approx_bytes":4,"sha256":"03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"}
             ]}"#,
-            r#"{"base_url":"https://models.example.invalid/","models":[
+            r#"{"base_url":"https://models.hf.co/","models":[
                 {"id":"tiny","file":"ggml-tiny.bin","approx_bytes":4,"sha256":"03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"},
                 {"id":"base","file":"ggml-tiny.bin","approx_bytes":4,"sha256":"03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4"}
             ]}"#,
@@ -1171,8 +1275,8 @@ mod tests {
     #[test]
     fn ec_1_3_manifest_and_override_require_https_base_urls() {
         let insecure = FIXTURE_MANIFEST.replace(
-            "https://models.example.invalid/",
-            "http://models.example.invalid/",
+            "https://models.hf.co/",
+            "http://models.hf.co/",
         );
         assert!(matches!(
             ModelManifest::from_json(&insecure),
@@ -1181,7 +1285,7 @@ mod tests {
         assert!(matches!(
             ModelManifest::from_json(FIXTURE_MANIFEST)
                 .unwrap()
-                .with_base_url("http://models.example.invalid/"),
+                .with_base_url("http://models.hf.co/"),
             Err(ModelManagerError::InvalidManifest(_))
         ));
     }
@@ -1321,10 +1425,11 @@ mod tests {
     }
 
     fn manifest_of(models: Vec<Value>) -> String {
-        json!({ "base_url": "https://models.example.invalid/", "models": models }).to_string()
+        json!({ "base_url": "https://models.hf.co/", "models": models }).to_string()
     }
 
-    /// A manager with the single gzip pack `pack` -> `pack.tzf`.
+    /// A manager with the single gzip pack `pack` -> `pack.tzf` and the VAD
+    /// entry every pack requires, which these tests never install.
     fn pack_manager(
         served: &[u8],
         unpacked_bytes: usize,
@@ -1339,8 +1444,10 @@ mod tests {
             unpacked_sha256,
         );
         entry["languages"] = json!(["en"]);
+        entry["requires"] = json!(["vad"]);
         let temp = tempfile::tempdir().expect("real model directory");
-        let manager = ModelManager::from_manifest_json(temp.path(), &manifest_of(vec![entry]))
+        let models = manifest_of(vec![entry, vad_entry()]);
+        let manager = ModelManager::from_manifest_json(temp.path(), &models)
             .expect("a gzip tinyasr entry named *.tzf must be a valid manifest entry");
         (temp, manager)
     }
@@ -1460,15 +1567,9 @@ mod tests {
 
     #[test]
     fn a_gzip_entry_must_announce_its_unpacked_size_and_checksum() {
-        let complete = gzip_entry(
-            "pack",
-            "pack.tzf",
-            "tinyasr",
-            b"gz",
-            4,
-            &sha256_hex(b"pack"),
-        );
-        ModelManifest::from_json(&manifest_of(vec![complete.clone()]))
+        let complete = pack_requiring("pack", &["vad"]);
+        let manifest_of = |entry: Value| manifest_of(vec![entry, vad_entry()]);
+        ModelManifest::from_json(&manifest_of(complete.clone()))
             .expect("the complete gzip entry is valid");
 
         let mut no_size = complete.clone();
@@ -1490,7 +1591,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    ModelManifest::from_json(&manifest_of(vec![entry])),
+                    ModelManifest::from_json(&manifest_of(entry)),
                     Err(ModelManagerError::InvalidManifest(_))
                 ),
                 "a gzip entry with {reason} must be rejected"
@@ -1608,14 +1709,15 @@ mod tests {
                 &sha256_hex(b"pack"),
             );
             pack["base_url"] = json!(base_url);
+            pack["requires"] = json!(["vad"]);
             let whisper = json!({
                 "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 4, "sha256": WHISPER_TINY_SHA
             });
-            manifest_of(vec![whisper, pack])
+            manifest_of(vec![whisper, pack, vad_entry()])
         };
 
         let manifest =
-            ModelManifest::from_json(&own_base("https://packs.example.invalid/rev/models"))
+            ModelManifest::from_json(&own_base("https://packs.hf.co/rev/models"))
                 .expect("an HTTPS per-entry base_url is valid");
         let url_of = |id: &str| {
             manifest
@@ -1628,19 +1730,19 @@ mod tests {
         };
         assert_eq!(
             url_of("pack"),
-            "https://packs.example.invalid/rev/models/pack.tzf.gz",
+            "https://packs.hf.co/rev/models/pack.tzf.gz",
             "the entry's own base_url wins and a gzip entry is fetched as <file>.gz"
         );
         assert_eq!(
             url_of("tiny"),
-            "https://models.example.invalid/ggml-tiny.bin",
+            "https://models.hf.co/ggml-tiny.bin",
             "entries without base_url keep the manifest base_url"
         );
 
         for unsafe_base in [
-            "http://packs.example.invalid/",
-            "https://user:password@packs.example.invalid/",
-            "https://packs.example.invalid/?redirect=https://other.example/",
+            "http://packs.hf.co/",
+            "https://user:password@packs.hf.co/",
+            "https://packs.hf.co/?redirect=https://other.example/",
             "not a url",
         ] {
             assert!(
@@ -1685,6 +1787,7 @@ mod tests {
                 ["pack.tzf"],
                 "no part or temp file may remain"
             );
+            fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
             assert_eq!(
                 manager.resolve_installed("pack").unwrap(),
                 temp.path().join("pack.tzf")
@@ -2102,6 +2205,8 @@ mod tests {
             let mut entry = gzip_entry("entry", file, engine, b"gz", 4, &sha256_hex(b"pack"));
             if engine == "tinyasr" {
                 entry["languages"] = json!(["en"]);
+                entry["requires"] = json!(["vad"]);
+                return manifest_of(vec![entry, vad_entry()]);
             }
             manifest_of(vec![entry])
         };
@@ -2391,6 +2496,34 @@ mod tests {
     // -----------------------------------------------------------------------
     // Review round: manifest rules, leftovers, hosts and error texts.
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_download_that_cannot_be_removed_after_promotion_is_not_a_failure() {
+        // No portable way makes the removal fail inside a whole install (the
+        // rename next to it would fail too), so the step is driven directly: a
+        // directory in the place of the download cannot be unlinked as a file.
+        let (temp, manager) = pack_vad_whisper_manager();
+        let part = temp.path().join("pack.tzf.part");
+        fs::create_dir(&part).unwrap();
+        discard_promoted_download(manager.model("pack").unwrap(), &part);
+        assert!(part.is_dir(), "the leftover stays and nothing panicked");
+
+        // The usual case: the download is gone, and a missing one is fine.
+        fs::remove_dir(&part).unwrap();
+        fs::write(&part, b"download").unwrap();
+        discard_promoted_download(manager.model("pack").unwrap(), &part);
+        discard_promoted_download(manager.model("pack").unwrap(), &part);
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_base_url_override_is_honoured_in_debug_builds_only() {
+        let requested = || Some("https://huggingface.co/mirror/".to_owned());
+        assert_eq!(base_url_override(true, requested()), requested());
+        assert_eq!(base_url_override(false, requested()), None);
+        assert_eq!(base_url_override(true, Some("  ".into())), None);
+        assert_eq!(base_url_override(true, None), None);
+    }
 
     #[test]
     fn a_tinyasr_entry_must_require_a_vad_entry() {

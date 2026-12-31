@@ -13,6 +13,9 @@ struct Policy {
     /// Longest silence while waiting for the response or for its next chunk.
     read_timeout: Option<Duration>,
     redirects: Redirects,
+    /// The domains, subdomains included, a request may be sent to. `None`
+    /// leaves the host to the caller, who names a fixed API endpoint.
+    hosts: Option<&'static [&'static str]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +35,7 @@ const DOWNLOAD: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: Some(Duration::from_secs(30)),
     redirects: Redirects::Within(MODEL_DOMAINS),
+    hosts: Some(MODEL_DOMAINS),
 };
 
 /// API calls under the caller's own deadline. A non-streaming completion stays
@@ -41,6 +45,7 @@ const API: Policy = Policy {
     connect_timeout: Duration::from_secs(10),
     read_timeout: None,
     redirects: Redirects::Refuse,
+    hosts: None,
 };
 
 /// The outbound invariant, for the first URL and every redirect hop alike.
@@ -58,9 +63,17 @@ fn is_within(host: &str, domains: &[&str]) -> bool {
     })
 }
 
+/// Whether `url` is on the model host or its storage network. Model downloads
+/// are sent nowhere else, whatever a manifest or an override says.
+pub fn is_model_host(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| is_within(host, MODEL_DOMAINS))
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkGuard {
     client: reqwest::Client,
+    hosts: Option<&'static [&'static str]>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +82,8 @@ pub enum NetworkGuardError {
     Client(#[from] reqwest::Error),
     #[error("outbound URL must be credential-free HTTPS")]
     UnsafeUrl,
+    #[error("outbound host is not a model host")]
+    UntrustedHost,
     #[error("the server redirected to a host that is not trusted")]
     UntrustedRedirect,
 }
@@ -111,6 +126,7 @@ impl NetworkGuard {
         }
         Ok(Self {
             client: builder.build()?,
+            hosts: policy.hosts,
         })
     }
 
@@ -127,13 +143,20 @@ impl NetworkGuard {
         if !is_safe(&url) {
             return Err(NetworkGuardError::UnsafeUrl);
         }
+        // The first hop is held to the same hosts as every redirect.
+        let trusted = |domains| url.host_str().is_some_and(|host| is_within(host, domains));
+        if !self.hosts.is_none_or(trusted) {
+            return Err(NetworkGuardError::UntrustedHost);
+        }
         Ok(self.client.request(method, url))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_within, NetworkGuard, Policy, Redirects, MODEL_DOMAINS};
+    use super::{
+        is_model_host, is_within, NetworkGuard, NetworkGuardError, Policy, Redirects, MODEL_DOMAINS,
+    };
     use std::{fs, net::SocketAddr, path::Path, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -150,6 +173,7 @@ mod tests {
             connect_timeout,
             read_timeout,
             redirects: Redirects::Within(&[]),
+            hosts: None,
         })
         .unwrap()
     }
@@ -389,6 +413,34 @@ mod tests {
     #[test]
     fn construction_does_not_send_a_request() {
         NetworkGuard::new().expect("client construction must not perform network I/O");
+    }
+
+    #[test]
+    fn a_download_request_is_refused_for_a_host_that_is_not_a_model_host() {
+        let guard = NetworkGuard::new().unwrap();
+        for url in [
+            "https://models.example.invalid/ggml-tiny.bin",
+            "https://huggingface.co.example.invalid/ggml-tiny.bin",
+            "https://evilhf.co/ggml-tiny.bin",
+            "https://127.0.0.1/ggml-tiny.bin",
+        ] {
+            assert!(
+                matches!(guard.request(url), Err(NetworkGuardError::UntrustedHost)),
+                "must refuse {url}"
+            );
+            assert!(!is_model_host(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "https://huggingface.co/org/repo/resolve/main/ggml-tiny.bin",
+            "https://HuggingFace.co/org/repo/resolve/main/ggml-tiny.bin",
+            "https://us.aws.cdn.hf.co/blob",
+        ] {
+            assert!(guard.request(url).is_ok(), "must accept {url}");
+            assert!(is_model_host(&reqwest::Url::parse(url).unwrap()), "{url}");
+        }
+        // An API call names its own endpoint; its client refuses redirects.
+        let api = NetworkGuard::for_api().unwrap();
+        assert!(api.request("https://api.example.invalid/v1").is_ok());
     }
 
     #[test]

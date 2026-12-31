@@ -104,7 +104,7 @@ fn manifest_with(packs: Vec<serde_json::Value>) -> ModelManifest {
     ];
     models.extend(packs);
     let json = serde_json::json!({
-        "base_url": "https://models.example.invalid/", "models": models,
+        "base_url": "https://models.hf.co/", "models": models,
     });
     ModelManifest::from_json(&json.to_string()).expect("fixture manifest is valid")
 }
