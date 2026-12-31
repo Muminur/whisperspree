@@ -8,8 +8,11 @@
 //     arrived; verification and unpacking follow. A model is installed when
 //     `list_models` says so.
 //   - A background failure is `app:error` with code "ASR-LOAD" and no model
-//     id. Only one download runs at a time here, so that code fails the active
-//     download; with none running it is somebody else's error.
+//     id. A dictation whose model cannot be loaded sends the same event, so
+//     the code alone does not fail the active download: the list is read, and
+//     the download failed only if its model is neither installed nor still
+//     `downloading`. The backend lets go of a failed download just before it
+//     reports the failure, so that reading already tells.
 //   - `list_models` says `downloading: true` for a model whose download
 //     runs, whichever window started it; no command lists downloads. A window
 //     that opens meanwhile adopts the download from there, and so does one
@@ -122,6 +125,8 @@ export function useModelDownload({
   // need the state as it is now.
   const current = useRef(state);
   const mounted = useRef(false);
+  /** An "ASR-LOAD" error that may belong to the download of `id`. */
+  const reported = useRef<{ id: string; code: string } | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -212,7 +217,24 @@ export function useModelDownload({
     subscribe<AppErrorPayload>("app:error", ({ code }) => {
       const id = current.current.active?.id;
       if (code !== DOWNLOAD_FAILURE_CODE || id === undefined) return;
-      whileActive(id, () => ({ active: null, failed: { id, code } }));
+      // Whose error it is shows in the list. Until then the code is kept for
+      // a recheck that finds the download gone first.
+      reported.current = { id, code };
+      void list()
+        .then(absorb, () => null)
+        .then((models) => {
+          // The list cannot be read: the rechecks decide, with this code.
+          if (models === null) return;
+          const model = models.find((candidate) => candidate.id === id);
+          // Installed: `absorb` has ended the download.
+          if (model?.installed) return;
+          if (model?.downloading) {
+            // Still running: the error came from somewhere else.
+            if (reported.current?.id === id) reported.current = null;
+            return;
+          }
+          whileActive(id, () => ({ active: null, failed: { id, code } }));
+        });
     });
 
     return () => {
@@ -220,7 +242,7 @@ export function useModelDownload({
       unlisten.forEach((dispose) => dispose());
     };
     // Listener identity is deliberately a dependency: test adapters may change.
-  }, [eventListener, whileActive]);
+  }, [absorb, eventListener, list, whileActive]);
 
   // While the backend has the download, ask it how the download stands. A
   // cancel in flight is left alone: the backend no longer reports a download
@@ -234,8 +256,12 @@ export function useModelDownload({
     let timer: number | undefined;
     let unanswered = 0;
     let missing = 0;
-    // Ended without `app:error`: there is no code to show.
-    const fail = () => whileActive(watchedId, () => ({ active: null, failed: { id: watchedId, code: null } }));
+    // Ended without `app:error`: there is no code to show, unless one was
+    // reported that the list has not been asked about yet.
+    const fail = () => {
+      const code = reported.current?.id === watchedId ? reported.current.code : null;
+      whileActive(watchedId, () => ({ active: null, failed: { id: watchedId, code } }));
+    };
     const check = () => {
       void list()
         // A recheck that fails is tried again, up to the limit.
@@ -272,6 +298,7 @@ export function useModelDownload({
   const start = useCallback(
     (id: string) => {
       if (current.current.active) return;
+      reported.current = null;
       update({
         active: { id, percent: 0, finishing: false, cancelError: null, confirmed: false, cancelling: false },
         failed: null,

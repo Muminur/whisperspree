@@ -517,10 +517,14 @@ describe("Settings language (T3.19)", () => {
     await settle();
     expect(within(packNote()!).queryByRole("button")).toBeNull();
 
+    // The backend lets go of the download, then reports why.
+    backend.setDownloading(PACK.id, false);
     await act(async () =>
       bus.emit("app:error", { code: "ASR-LOAD", message: "checksum mismatch", recoverable: true }),
     );
-    expect(within(packNote()!).getByRole("button", { name: `Download ${PACK.label}` })).toBeEnabled();
+    expect(
+      await within(packNote()!).findByRole("button", { name: `Download ${PACK.label}` }),
+    ).toBeEnabled();
   });
 
   it("t3_19_the_whisper_engine_needs_no_language_pack", async () => {

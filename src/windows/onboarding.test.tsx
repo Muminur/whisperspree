@@ -288,8 +288,11 @@ describe("Onboarding speech model step (FR-5.4 / T3.19)", () => {
     expect(within(step()).queryByRole("alert")).toBeNull();
     expect(bar()).toHaveAttribute("aria-valuenow", "30");
 
+    // The backend lets go of the download, then reports why. While the list
+    // still showed it running, the error would be somebody else's.
+    backend.setDownloading(PACK.id, false);
     await emit("app:error", loadFailure);
-    const alert = within(step()).getByRole("alert");
+    const alert = await within(step()).findByRole("alert");
     expect(alert).toHaveTextContent("Download failed (ASR-LOAD)");
     expect(alert).not.toHaveTextContent("checksum");
     expect(within(step()).queryByRole("progressbar")).toBeNull();
@@ -394,8 +397,9 @@ describe("Onboarding speech model step (FR-5.4 / T3.19)", () => {
     await progress(PACK.id, 1000, 1000);
     expect(step()).toHaveTextContent("Finishing…");
 
+    backend.setDownloading(PACK.id, false);
     await emit("app:error", loadFailure);
-    expect(within(step()).getByRole("alert")).toHaveTextContent("Download failed (ASR-LOAD)");
+    expect(await within(step()).findByRole("alert")).toHaveTextContent("Download failed (ASR-LOAD)");
     expect(step()).not.toHaveTextContent("Finishing…");
     expect(finish()).toBeDisabled();
   });
