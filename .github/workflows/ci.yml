@@ -32,8 +32,10 @@ jobs:
         if: github.event_name != 'pull_request'
         run: scripts/check_ci_staged_policy.sh "${GITHUB_EVENT_NAME}" "${GITHUB_EVENT_PATH}" "${GITHUB_WORKSPACE}" --exceptions .repo-policy-secret-exceptions.json
 
+      # --tracked-only: local-only governance files are never published, so the
+      # tests that read them are reported as SKIP here.
       - name: Repository-policy remediation regressions
-        run: PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_GLOBAL=/dev/null sh testutil/repo_policy/test_t0_0_remediation.sh
+        run: PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_GLOBAL=/dev/null sh testutil/repo_policy/test_t0_0_remediation.sh --tracked-only
 
       # pnpm/action-setup MUST run before setup-node so `cache: pnpm` works.
       - name: Set up pnpm

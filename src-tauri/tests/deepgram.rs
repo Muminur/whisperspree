@@ -530,8 +530,12 @@ async fn silence_longer_than_the_idle_limit_sends_keepalive_from_service() {
         sockets: Arc::new(Mutex::new(VecDeque::from([Ok(ScriptedSocket::default())]))),
         ..Default::default()
     };
+    // The engine reads the real clock here, so both checks below hold only
+    // while the runner stalls for less than the idle limit; a second is far
+    // beyond any stall seen in CI.
+    let idle_limit = std::time::Duration::from_secs(1);
     let mut recognizer = engine(connector).with_timings(StreamTimings {
-        keepalive_idle: std::time::Duration::from_millis(20),
+        keepalive_idle: idle_limit,
         ..Default::default()
     });
     let (tx, _rx) = mpsc::channel(8);
@@ -541,7 +545,7 @@ async fn silence_longer_than_the_idle_limit_sends_keepalive_from_service() {
         .unwrap();
     SpeechRecognizer::service(&mut recognizer).await.unwrap();
     assert!(recognizer.sent_text_for_test().is_empty());
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    tokio::time::sleep(idle_limit + std::time::Duration::from_millis(100)).await;
     SpeechRecognizer::service(&mut recognizer).await.unwrap();
     SpeechRecognizer::service(&mut recognizer).await.unwrap();
     assert_eq!(
