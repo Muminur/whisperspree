@@ -57,6 +57,8 @@ pub struct Audio {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Asr {
+    /// `tinyasr` or `whisper`: the engine used for local dictation.
+    pub local_engine: String,
     pub local_model: String,
     pub effective_local_model: Option<String>,
     pub cloud_provider: String,
@@ -127,6 +129,7 @@ impl Default for Settings {
                 input_device_id: None,
             },
             asr: Asr {
+                local_engine: "tinyasr".to_string(),
                 local_model: "small".to_string(),
                 effective_local_model: None,
                 cloud_provider: "deepgram".to_string(),
@@ -553,6 +556,10 @@ fn validate(v: &mut Value) {
     };
 
     reject_enum_field(obj, "mode", &["auto", "local", "cloud"]);
+
+    if let Some(asr) = obj.get_mut("asr").and_then(|a| a.as_object_mut()) {
+        reject_enum_field(asr, "localEngine", &["tinyasr", "whisper"]);
+    }
 
     if let Some(hotkey) = obj.get_mut("hotkey").and_then(|h| h.as_object_mut()) {
         reject_enum_field(hotkey, "mode", &["push_to_talk", "toggle"]);

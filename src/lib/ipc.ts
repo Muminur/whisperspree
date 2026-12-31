@@ -20,6 +20,7 @@ export interface Settings {
     inputDeviceId: string | null;
   };
   asr: {
+    localEngine: "tinyasr" | "whisper";
     localModel: string;
     effectiveLocalModel: string | null;
     cloudProvider: string;
@@ -81,6 +82,8 @@ export interface ModelInfo {
   sizeBytes: number;
   installed: boolean;
   path?: string;
+  engine: "whisper" | "tinyasr";
+  languages: string[];
 }
 
 export interface InjectionTestResult {
