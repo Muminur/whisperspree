@@ -2670,3 +2670,110 @@ fn t3_19_the_runtime_thread_warms_the_pack_by_itself_without_a_request() {
     assert_eq!(world.injected(), ["tiny words"]);
     assert_eq!(world.tiny_warms().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// T3.19 follow-up review.
+// ---------------------------------------------------------------------------
+
+const DOWNGRADE_IGNORED: &str = "ignoring the automatic model downgrade";
+
+/// N2: `asr.effectiveLocalModel` names a Whisper model that is gone. A
+/// session start says so; the idle recheck, which runs every few seconds for
+/// as long as the app does, must not.
+#[test]
+fn t3_19_the_idle_recheck_logs_nothing_about_a_missing_whisper_downgrade() {
+    let asr = |engine: &str| {
+        serde_json::json!({
+            "localEngine": engine, "localModel": "medium", "effectiveLocalModel": "small",
+        })
+    };
+    for (case, engine, installed) in [
+        ("whisper configured", "whisper", &["medium"][..]),
+        ("whisper for a missing pack", "tinyasr", &["medium"][..]),
+        (
+            "whisper configured, the pack installed too",
+            "whisper",
+            &["medium", PACK, VAD][..],
+        ),
+    ] {
+        let settings = serde_json::json!({"mode": "local", "asr": asr(engine)});
+        let fixture = Fixture::new(settings, installed);
+        let mut session = fixture.build();
+        session.enable_prewarm(EVERY_ROUND);
+        let idle = logged_during(|| idle_rounds(&mut session, 200));
+        assert_eq!(idle, "", "{case}: 200 idle rechecks logged something");
+        assert_eq!(fixture.world.tiny_backends(), 0, "{case}");
+
+        let started = logged_during(|| session.start().unwrap());
+        assert_eq!(
+            started.matches(DOWNGRADE_IGNORED).count(),
+            1,
+            "{case}: the session start warns once, got: {started}"
+        );
+        assert_eq!(fixture.world.count("load ggml-medium.bin"), 1, "{case}");
+    }
+}
+
+/// N2: the same recheck where tinyasr stands in for a Whisper engine that
+/// has nothing installed, with the stale downgrade still stored.
+#[test]
+fn t3_19_the_idle_recheck_is_silent_when_tinyasr_stands_in_for_whisper() {
+    let asr = serde_json::json!({"localEngine": "whisper", "effectiveLocalModel": "small"});
+    let settings = serde_json::json!({"mode": "local", "asr": asr});
+    let fixture = Fixture::new(settings, &[PACK, VAD]);
+    let mut session = fixture.build();
+    session.enable_prewarm(EVERY_ROUND);
+    let idle = logged_during(|| idle_rounds(&mut session, 200));
+    assert_eq!(idle, "", "200 idle rechecks logged something");
+    fixture.world.wait_for_tiny_warms(1);
+    assert_eq!(fixture.world.tiny_backends(), 1, "the pack is still warmed");
+}
+
+/// N7: a pack that failed to load is downloaded again. The new files have
+/// the paths and the checksums of the old ones, so only the files on disk
+/// tell that another warm-up is worthwhile.
+#[test]
+fn t3_19_a_failed_warm_up_is_tried_again_once_the_files_on_disk_change() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let pack = fixture.dir.path().join(PACK_FILE);
+    std::fs::write(&pack, CORRUPT).unwrap();
+    let mut session = fixture.build();
+    session.enable_prewarm(EVERY_ROUND);
+    idle_rounds(&mut session, 50);
+    world.wait_for_tiny_warms(1);
+    idle_rounds(&mut session, 50);
+    assert_eq!(world.tiny_backends(), 1, "unchanged files are not retried");
+
+    // Repaired: another size, so the change shows whatever the clock says.
+    std::fs::write(&pack, b"model").unwrap();
+    tick_until(&mut session, "a warm-up of the repaired pack", || {
+        world.tiny_warms().len() == 2
+    });
+    assert_eq!(world.tiny_warms()[1].0, pack_files(&fixture));
+    idle_rounds(&mut session, 200);
+    assert_eq!(world.tiny_backends(), 2, "a loaded pack is not warmed again");
+    assert_eq!(world.log(), Vec::<String>::new(), "nothing is shown");
+}
+
+/// N7: a pack that is still damaged after it changed costs one more attempt,
+/// not one per recheck.
+#[test]
+fn t3_19_a_pack_that_stays_damaged_is_warmed_once_per_change_on_disk() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let vad = fixture.dir.path().join(VAD_FILE);
+    std::fs::write(fixture.dir.path().join(PACK_FILE), CORRUPT).unwrap();
+    let mut session = fixture.build();
+    session.enable_prewarm(EVERY_ROUND);
+    idle_rounds(&mut session, 50);
+    world.wait_for_tiny_warms(1);
+
+    // The other file of the pack changes; the pack itself stays corrupt.
+    std::fs::write(&vad, b"another model").unwrap();
+    tick_until(&mut session, "a second warm-up", || {
+        world.tiny_warms().len() == 2
+    });
+    idle_rounds(&mut session, 200);
+    assert_eq!(world.tiny_backends(), 2, "one attempt per state of the files");
+}
