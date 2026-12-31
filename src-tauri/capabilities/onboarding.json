@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "onboarding",
+  "description": "Onboarding-only window control: \"Finish setup\" closes its own window, which the run-event handler turns into a hide. core:default grants window getters only.",
+  "windows": ["onboarding"],
+  "permissions": ["core:window:allow-close"]
+}
