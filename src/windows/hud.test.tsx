@@ -370,6 +370,27 @@ describe("HUD live session values (FR-5.2)", () => {
     expect(screen.getByText("⌂")).toBeInTheDocument();
   });
 
+  // T3.19: TinyASR is the first local engine that sends partials. Its wire
+  // value stays "local", and each partial carries the whole uncommitted text.
+  it("fr_5_2_each_local_engine_partial_replaces_the_previous_one_in_the_ticker", async () => {
+    const { emit } = renderEventHud();
+    await act(async () => {
+      emit("session:state", { state: "listening", sessionId: "s1", engine: "local" });
+    });
+    expect(screen.getByTitle("Local engine")).toHaveTextContent("⌂");
+    expect(screen.getByTestId("hud-partial-ticker").textContent).toBe("");
+
+    await act(async () => { emit("transcript:partial", { sessionId: "s1", text: "send the" }); });
+    expect(screen.getByTestId("hud-partial-ticker").textContent).toBe("send the");
+
+    await act(async () => { emit("transcript:partial", { sessionId: "s1", text: "report to Anna" }); });
+    expect(screen.getByTestId("hud-partial-ticker").textContent).toBe("report to Anna");
+    // A committed sentence empties the uncommitted text.
+    await act(async () => { emit("transcript:partial", { sessionId: "s1", text: "" }); });
+    expect(screen.getByTestId("hud-partial-ticker").textContent).toBe("");
+    expect(screen.getByTitle("Local engine")).toBeInTheDocument();
+  });
+
   it("fr_5_2_remembers_the_engine_and_starts_each_session_with_a_clean_ticker", async () => {
     const { emit } = renderEventHud();
     await act(async () => {
