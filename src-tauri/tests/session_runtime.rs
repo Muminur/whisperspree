@@ -61,8 +61,9 @@ use std::{
 use whisperspree_lib::{
     asr::{
         deepgram::{DeepgramSocket, SocketConnector},
-        engines::{asr_config, InstalledEngines},
+        engines::{asr_config, EngineProvider, InstalledEngines},
         local_whisper::{DecodedWindow, LocalDecoder},
+        mode::EngineMode,
         model_manager::ModelManager,
         tinyasr::{TinyBackend, TinyEvent, TinyWord},
         AsrConfig, AsrEvent,
@@ -109,6 +110,8 @@ struct World {
     tiny: Arc<Mutex<TinyState>>,
     /// Samples the cloud provider accepted, over all connections.
     cloud_samples: Arc<Mutex<usize>>,
+    /// Spoken into the microphone while the websocket connects.
+    said_while_connecting: Arc<Mutex<Option<Vec<f32>>>>,
 }
 
 impl World {
@@ -488,6 +491,14 @@ impl DeepgramSocket for Socket {
 impl SocketConnector for World {
     fn connect(&self, request: &str, _: &str) -> Result<Box<dyn DeepgramSocket>, Error> {
         self.note(format!("connect {request}"));
+        if let Some(said) = self.said_while_connecting.lock().unwrap().take() {
+            match self.producer.lock().unwrap().as_mut() {
+                Some(producer) => {
+                    producer.push_interleaved(&said, 1);
+                }
+                None => self.note("speech lost: the microphone is closed"),
+            }
+        }
         match self.sockets.lock().unwrap().pop_front() {
             Some(mut socket) => {
                 socket.accepted = Some(Arc::clone(&self.cloud_samples));
@@ -537,10 +548,11 @@ impl Fixture {
         fixture
     }
 
-    fn build(&self) -> TestLoop {
+    /// The provider a session of this fixture selects its recognizer from.
+    fn engines(&self) -> Engines {
         let world = self.world.clone();
         let tiny_world = self.world.clone();
-        let engines = InstalledEngines::new(
+        InstalledEngines::new(
             Arc::clone(&self.settings),
             ModelManager::new(self.dir.path()).unwrap(),
             self.keys.clone(),
@@ -554,7 +566,15 @@ impl Fixture {
                 Ok(Whisper(world.clone()))
             },
             move || Tiny::new(tiny_world.clone()),
-        );
+        )
+    }
+
+    fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().get().unwrap()
+    }
+
+    fn build(&self) -> TestLoop {
+        let engines = self.engines();
         let microphone = TestMicrophone {
             world: self.world.clone(),
             processor: None,
@@ -957,7 +977,11 @@ fn ec_1_1_text_finalized_before_a_lost_stream_is_kept_once_and_only_the_rest_is_
             dictate(&mut session, world, &audio[..16 * 16_000]);
         } else {
             dictate(&mut session, world, &audio);
-            assert_eq!(world.count("Listening local"), 1, "{:?}", world.log());
+            // The loss reaches the runtime through the event forwarder, which
+            // runs on another thread and may be a tick late.
+            tick_until(&mut session, "the local engine", || {
+                world.count("Listening local") == 1
+            });
         }
         session.stop().unwrap();
 
@@ -1531,7 +1555,11 @@ fn ec_1_1_text_finalized_by_the_cloud_is_kept_and_tinyasr_adds_only_the_rest() {
         if at_release {
             assert!(world.tiny_opens().is_empty(), "nothing breaks yet");
         } else {
-            assert_eq!(world.count("Listening local"), 1, "{:?}", world.log());
+            // The loss reaches the runtime through the event forwarder, which
+            // runs on another thread and may be a tick late.
+            tick_until(&mut session, "the local engine", || {
+                world.count("Listening local") == 1
+            });
         }
         session.stop().unwrap();
 
@@ -1765,4 +1793,306 @@ fn t3_19_endpoint_silence_reaches_tinyasr_as_zero_samples() {
     );
     assert!(world.tiny_heard(0) > 2 * 16_000, "both sentences were fed");
     assert_eq!(world.injected(), ["tiny words"]);
+}
+
+// ---------------------------------------------------------------------------
+// T3.19: engine-selection edge cases and the order in which a session opens
+// its recognizer and the microphone.
+// ---------------------------------------------------------------------------
+
+/// Brief decision 3: tinyasr has no French, Whisper is installed, so Whisper
+/// serves the session, in French, and the switch is logged as a warning.
+#[test]
+fn t3_19_a_language_outside_every_pack_is_served_by_installed_whisper_in_that_language() {
+    let fixture = Fixture::new(
+        serde_json::json!({
+            "mode": "local", "asr": {"localEngine": "tinyasr", "language": "fr"},
+        }),
+        &[PACK, VAD, "small"],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    let while_starting = logged_during(|| session.start().unwrap());
+    assert_eq!(
+        world.log(),
+        ["load ggml-small.bin", "mic open", "Listening local"],
+        "Whisper serves the session and loads before the microphone opens"
+    );
+    assert!(
+        while_starting.contains(" WARN "),
+        "using the other local engine is a warning:\n{while_starting}"
+    );
+    world.speak(&speech("f1_short"));
+    session.stop().unwrap();
+
+    assert_eq!(world.injected(), ["words"]);
+    assert!(world.tiny_opens().is_empty(), "never another language");
+    assert_eq!(world.tiny_backends(), 0, "no tinyasr engine is built");
+    let languages = world.languages.lock().unwrap().clone();
+    assert!(!languages.is_empty(), "Whisper was configured");
+    assert!(
+        languages.iter().all(|code| code.as_deref() == Some("fr")),
+        "Whisper must be told the configured language: {languages:?}"
+    );
+}
+
+/// A pack that is installed but unreadable is a failure the user must see: it
+/// is not papered over by the other local engine.
+#[test]
+fn t3_19_a_corrupt_pack_fails_with_asr_load_and_whisper_does_not_take_over() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD, "small"]);
+    std::fs::write(fixture.dir.path().join(PACK_FILE), CORRUPT).unwrap();
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    for attempt in 1..=2 {
+        assert_eq!(session.start().unwrap_err().code(), "ASR-LOAD");
+        assert_eq!(world.count(TINY_OPEN_EN), attempt);
+        let log = world.log();
+        assert_eq!(
+            log[log.len() - 4..],
+            [TINY_OPEN_EN, "Error", "failed ASR-LOAD", "Idle"],
+            "attempt {attempt}: {log:?}"
+        );
+    }
+    assert!(
+        world.loaded_whisper_models().is_empty(),
+        "Whisper must not take over from a pack that cannot be loaded: {:?}",
+        world.log()
+    );
+    assert_eq!(world.count("mic open"), 0, "nothing is recorded");
+    assert!(world.injected().is_empty());
+}
+
+/// The same rule when the pack is needed as the EC-1.1 fallback.
+#[test]
+fn ec_1_1_a_corrupt_pack_ends_a_lost_stream_in_error_and_whisper_does_not_take_over() {
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &[PACK, VAD, "small"],
+        vec![Socket {
+            inbound: VecDeque::from([Err(Error::NetStream("reset".into()))]),
+            ..Socket::default()
+        }],
+    );
+    std::fs::write(fixture.dir.path().join(PACK_FILE), CORRUPT).unwrap();
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    tick_until(&mut session, "the failure", || world.count("Idle") == 1);
+
+    let log = world.log();
+    assert_eq!(
+        log[log.len() - 3..],
+        ["Error", "failed NET-STREAM", "Idle"],
+        "{log:?}"
+    );
+    assert_eq!(world.count(TINY_OPEN_EN), 1, "the pack was tried: {log:?}");
+    assert!(world.loaded_whisper_models().is_empty(), "{log:?}");
+    assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
+    assert!(world.injected().is_empty());
+}
+
+/// `asr.language` is a free string; an empty or blank one is "auto".
+#[test]
+fn t3_19_an_empty_language_setting_behaves_as_auto_for_every_engine() {
+    for language in ["", "  "] {
+        let asr = |engine: &str| serde_json::json!({"localEngine": engine, "language": language});
+
+        // tinyasr: "auto" is English.
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "asr": asr("tinyasr")}),
+            &[PACK, VAD],
+        );
+        fixture.build().start().unwrap();
+        assert_eq!(
+            fixture.world.log(),
+            [TINY_OPEN_EN, "mic open", "Listening local"],
+            "tinyasr with language {language:?}"
+        );
+
+        // Whisper: the language is left to detection.
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "asr": asr("whisper")}),
+            &["small"],
+        );
+        let mut session = fixture.build();
+        session.start().unwrap();
+        fixture.world.speak(&speech("f1_short"));
+        session.stop().unwrap();
+        let languages = fixture.world.languages.lock().unwrap().clone();
+        assert!(!languages.is_empty(), "Whisper was configured");
+        assert!(
+            languages.iter().all(Option::is_none),
+            "Whisper with language {language:?} detects the language: {languages:?}"
+        );
+
+        // Cloud: detection is requested, no language is named.
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": "cloud", "asr": asr("tinyasr")}),
+            &[],
+            vec![Socket::default()],
+        );
+        fixture.build().start().unwrap();
+        let log = fixture.world.log();
+        let request = log
+            .iter()
+            .find(|line| line.starts_with("connect "))
+            .unwrap_or_else(|| panic!("no connection attempt in {log:?}"));
+        assert!(
+            request.contains("detect_language=true") && !request.contains("&language="),
+            "cloud with language {language:?}: {request}"
+        );
+    }
+}
+
+/// What the provider hands to the recognizer's `start`.
+#[test]
+fn t3_19_a_tinyasr_session_is_configured_with_the_pack_id_and_its_one_language() {
+    // (settings, installed, local model, language)
+    let cases: [(serde_json::Value, &[&str], &str, Option<&str>); 5] = [
+        (
+            serde_json::json!({"mode": "local"}),
+            &[PACK, VAD, "small"],
+            PACK,
+            Some("en"),
+        ),
+        (
+            serde_json::json!({"mode": "local", "asr": {"language": "es-MX"}}),
+            &[PACK, VAD, "small"],
+            PACK,
+            Some("es"),
+        ),
+        // The Whisper tier names itself and leaves "auto" to detection.
+        (
+            serde_json::json!({"mode": "local", "asr": {"localEngine": "whisper"}}),
+            &[PACK, VAD, "small"],
+            "small",
+            None,
+        ),
+        // Whisper standing in for tinyasr is configured as Whisper.
+        (
+            serde_json::json!({"mode": "local", "asr": {"language": "fr"}}),
+            &[PACK, VAD, "small"],
+            "small",
+            Some("fr"),
+        ),
+        // tinyasr standing in for Whisper is configured as tinyasr.
+        (
+            serde_json::json!({"mode": "local", "asr": {"localEngine": "whisper"}}),
+            &[PACK, VAD],
+            PACK,
+            Some("en"),
+        ),
+    ];
+    for (settings, installed, model, language) in cases {
+        let case = format!("{settings} with {installed:?} installed");
+        let fixture = Fixture::new(settings, installed);
+        let selected = fixture
+            .engines()
+            .select(&fixture.settings())
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(selected.mode, EngineMode::Local, "{case}");
+        assert_eq!(selected.config.local_model, model, "{case}");
+        assert_eq!(selected.config.language.as_deref(), language, "{case}");
+        assert!(!selected.config.translate_to_english, "{case}");
+    }
+
+    // The EC-1.1 fallback of a cloud session gets the same configuration.
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud", "asr": {"language": "pt-BR"}}),
+        &[PACK, VAD],
+        vec![],
+    );
+    let mut engines = fixture.engines();
+    let cloud = engines.select(&fixture.settings()).unwrap();
+    assert_eq!(cloud.mode, EngineMode::Cloud);
+    assert_eq!(cloud.config.language.as_deref(), Some("pt-BR"));
+    let fallback = engines.local_fallback(&fixture.settings()).unwrap();
+    assert_eq!(fallback.mode, EngineMode::Local);
+    assert_eq!(fallback.config.local_model, PACK);
+    assert_eq!(fallback.config.language.as_deref(), Some("pt"));
+}
+
+/// A local engine loads its model before anything is recorded, so a model
+/// that cannot be loaded never opens the microphone. A cloud session opens
+/// the microphone first: what is said while the websocket connects must wait
+/// in the capture queue instead of being lost.
+#[test]
+fn t3_19_local_sessions_load_before_the_microphone_and_cloud_sessions_connect_after_it() {
+    let installed = [PACK, VAD, "small"];
+    for (engine, loads) in [
+        ("tinyasr", TINY_OPEN_EN),
+        ("whisper", "load ggml-small.bin"),
+    ] {
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "asr": {"localEngine": engine}}),
+            &installed,
+        );
+        fixture.build().start().unwrap();
+        assert_eq!(
+            fixture.world.log(),
+            [loads, "mic open", "Listening local"],
+            "{engine}: the recognizer is ready before the microphone opens"
+        );
+    }
+
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &installed,
+        vec![Socket::default()],
+    );
+    fixture.build().start().unwrap();
+    let log = fixture.world.log();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[0], "mic open", "{log:?}");
+    assert!(log[1].starts_with("connect "), "{log:?}");
+    assert_eq!(log[2], "Listening cloud", "{log:?}");
+}
+
+#[test]
+fn fr_1_2_speech_during_the_cloud_connect_is_recorded_and_reaches_the_provider() {
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &[],
+        vec![Socket {
+            transcript: "hello world",
+            ..Socket::default()
+        }],
+    );
+    let world = &fixture.world;
+    // The user starts talking while the websocket is still connecting, and
+    // says nothing after it.
+    *world.said_while_connecting.lock().unwrap() = Some(speech("f1_short"));
+    let mut session = fixture.build();
+    session.start().unwrap();
+    session.stop().unwrap();
+
+    assert_eq!(world.count("speech lost: the microphone is closed"), 0);
+    let sent = *world.cloud_samples.lock().unwrap();
+    assert!(
+        sent > 16_000,
+        "the speech during the connect must be sent, got {sent} samples"
+    );
+    assert_eq!(world.injected(), ["hello world"]);
+    assert_eq!(*world.speech_observed.lock().unwrap(), 1);
+}
+
+/// The cost of that order, pinned as it is: a cloud session that cannot
+/// connect has opened the microphone, and closes it again before it reports.
+#[test]
+fn fr_1_2_a_cloud_session_that_cannot_connect_closes_the_microphone_it_opened() {
+    let fixture = Fixture::cloud(serde_json::json!({"mode": "cloud"}), &[], vec![]);
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    assert_eq!(session.start().unwrap_err().code(), "NET-STREAM");
+    let log = world.log();
+    assert_eq!(log[0], "mic open", "{log:?}");
+    assert!(log[1].starts_with("connect "), "{log:?}");
+    assert_eq!(
+        log[2..],
+        ["mic close", "Error", "failed NET-STREAM", "Idle"],
+        "{log:?}"
+    );
+    assert!(world.injected().is_empty());
 }

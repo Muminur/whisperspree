@@ -408,3 +408,121 @@ async fn ec_1_1_a_replacement_hears_only_what_was_not_finalized_even_within_the_
         }
     }
 }
+
+/// Closes its event channel when it finishes, as tinyasr does: the forwarder
+/// then ends by itself, on the runtime's worker thread, at the moment the
+/// stopping thread asks it to flush. `linger` spins that long between closing
+/// the channel and returning, so the flush request lands on every phase of
+/// the forwarder's exit.
+struct ClosesEventsOnFinalize {
+    events: Option<mpsc::Sender<AsrEvent>>,
+    linger: std::time::Duration,
+}
+
+#[async_trait]
+impl SpeechRecognizer for ClosesEventsOnFinalize {
+    async fn start(&mut self, _: AsrConfig, tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        self.events = Some(tx);
+        Ok(())
+    }
+    fn feed(&mut self, _: &[f32]) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        self.close_events();
+        Ok(FinalTranscript {
+            text: "ok".into(),
+            words: vec![word("ok", 0, 10)],
+            language: None,
+        })
+    }
+    async fn abort(&mut self) {
+        self.close_events();
+    }
+}
+
+impl ClosesEventsOnFinalize {
+    fn close_events(&mut self) {
+        drop(self.events.take());
+        let closed = std::time::Instant::now();
+        while closed.elapsed() < self.linger {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// The session runtime's executor: the session thread blocks on the stop
+/// while one worker thread runs the forwarder.
+fn session_executor() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Regression: `flush_forwarder` awaited the acknowledgement while it still
+/// held the request sender. A request queued just as the forwarder dropped
+/// its receiver was then never released, and the session thread hung in
+/// `stop` forever.
+#[test]
+fn fr_1_1_stop_returns_when_the_recognizer_closes_its_events_as_the_flush_is_requested() {
+    const ROUNDS: u32 = 30_000;
+    let executor = session_executor();
+    for round in 0..ROUNDS {
+        // 0 to 24.9 µs in 100 ns steps, 120 times over.
+        let linger = std::time::Duration::from_nanos(u64::from(round % 250) * 100);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let recognizer = ClosesEventsOnFinalize {
+            events: None,
+            linger,
+        };
+        let mut task = SessionTask::new(recognizer, AlwaysSpeech, tx);
+        let stopped = executor.block_on(async {
+            task.start(AsrConfig::local("small")).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), task.stop(&[])).await
+        });
+        let transcript = stopped
+            .unwrap_or_else(|_| {
+                panic!(
+                    "round {round} (linger {linger:?}): stop waited 10 s for a forwarder \
+                     that had already ended"
+                )
+            })
+            .unwrap();
+        assert_eq!(transcript.text, "ok");
+        assert!(matches!(rx.try_recv(), Ok(SessionTaskEvent::Final(_))));
+    }
+}
+
+/// The same hand-over on the other three paths that flush the forwarder.
+#[test]
+fn fr_1_1_cancel_fail_and_retire_return_when_the_recognizer_closes_its_events() {
+    const ROUNDS: u32 = 30_000;
+    let executor = session_executor();
+    for round in 0..ROUNDS {
+        let linger = std::time::Duration::from_nanos(u64::from(round % 250) * 100);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let recognizer = ClosesEventsOnFinalize {
+            events: None,
+            linger,
+        };
+        let mut task = SessionTask::new(recognizer, AlwaysSpeech, tx);
+        let ended = executor.block_on(async {
+            task.start(AsrConfig::local("small")).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                match round % 3 {
+                    0 => task.cancel().await.unwrap(),
+                    1 => task.fail(Error::MicDev("input stream failed".into())).await,
+                    _ => drop(task.retire_recognizer().await),
+                }
+            })
+            .await
+        });
+        assert!(
+            ended.is_ok(),
+            "round {round}: path {} waited 10 s for a forwarder that had already ended",
+            ["cancel", "fail", "retire_recognizer"][(round % 3) as usize]
+        );
+    }
+}
