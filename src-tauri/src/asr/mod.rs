@@ -11,6 +11,7 @@ pub mod local_whisper;
 mod macos;
 pub mod mode;
 pub mod model_manager;
+pub mod tiny_models;
 pub mod tinyasr;
 
 /// Per-session ASR settings consumed by the §9.3 recognizer boundary.

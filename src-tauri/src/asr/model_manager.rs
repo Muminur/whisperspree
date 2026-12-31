@@ -1,22 +1,33 @@
-//! Local Whisper model manifest and safe on-disk installation.
+//! Local model manifest (Whisper models, tinyasr packs and the VAD file they
+//! share) and safe on-disk installation.
 
 use crate::network::guard::{NetworkGuard, NetworkGuardError};
+use flate2::bufread::GzDecoder;
 use futures_util::{Stream, StreamExt, TryStreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../../resources/model_manifest.json");
+/// The unverified download, `<file>.part`.
 const PART_SUFFIX: &str = ".part";
+/// The inflated copy of a gzip download before it is verified,
+/// `<file>.unpacked.part`.
+const UNPACKED_PART_SUFFIX: &str = ".unpacked.part";
 /// Longest silence of the model server before the download fails.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_BATCH_BYTES: usize = 1024 * 1024;
+const INFLATE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -25,10 +36,30 @@ pub struct DownloadProgress {
     pub total: u64,
 }
 
+/// What a manifest entry is for. `Vad` entries are support files of tinyasr
+/// packs: they are installed with a pack and never listed as a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelEngine {
+    #[default]
+    Whisper,
+    Tinyasr,
+    Vad,
+}
+
+/// Engine and languages of a manifest entry, for the model list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelDetails {
+    pub engine: ModelEngine,
+    pub languages: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledModel {
     pub id: String,
     pub label: String,
+    /// Bytes to download, including the entries the model requires (for a
+    /// gzip entry the compressed size): it is shown before the download starts.
     pub size_bytes: u64,
     pub installed: bool,
     pub path: Option<PathBuf>,
@@ -58,6 +89,7 @@ pub enum ModelManagerError {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelManifest {
+    /// Download location of every entry without a `base_url` of its own.
     pub base_url: String,
     pub models: Vec<ModelSpec>,
 }
@@ -65,9 +97,32 @@ pub struct ModelManifest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelSpec {
     pub id: String,
+    /// The name on disk: `ggml-*.bin`, `*.tzf` or `silero_vad.onnx`.
     pub file: String,
+    /// Size of the downloaded bytes (of `<file>.gz` for a gzip entry).
     pub approx_bytes: u64,
+    /// SHA-256 of the downloaded bytes (of `<file>.gz` for a gzip entry).
     pub sha256: String,
+    #[serde(default)]
+    pub engine: ModelEngine,
+    /// Replaces the manifest `base_url` for this entry.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// The server file is `<file>.gz` and is inflated after verification.
+    #[serde(default)]
+    pub gzip: bool,
+    /// Exact size after inflating; nothing beyond it is ever written.
+    #[serde(default)]
+    pub unpacked_bytes: Option<u64>,
+    /// SHA-256 after inflating.
+    #[serde(default)]
+    pub unpacked_sha256: Option<String>,
+    /// Language codes a tinyasr pack serves.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Ids of entries that must be installed for this one to be usable.
+    #[serde(default)]
+    pub requires: Vec<String>,
 }
 
 impl ModelManifest {
@@ -88,33 +143,91 @@ impl ModelManifest {
         let mut files = HashSet::new();
         for model in &manifest.models {
             validate_spec(model)?;
-            if !ids.insert(&model.id) || !files.insert(&model.file) {
+            if !ids.insert(model.id.as_str()) || !files.insert(model.file.as_str()) {
                 return Err(ModelManagerError::InvalidManifest(
                     "model IDs and destination files must be unique".to_string(),
                 ));
             }
         }
+        for model in &manifest.models {
+            let known = |id: &String| *id != model.id && ids.contains(id.as_str());
+            if !model.requires.iter().all(known) {
+                return Err(ModelManagerError::InvalidManifest(format!(
+                    "model entry {} requires an entry the manifest does not have",
+                    model.id
+                )));
+            }
+        }
         Ok(manifest)
     }
 
+    /// Replaces the manifest's default download location. Entries with a
+    /// `base_url` of their own keep it: theirs is pinned to a repository and
+    /// revision that another host would not serve.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Result<Self, ModelManagerError> {
         let base_url = base_url.into();
         validate_base_url(&base_url)?;
         self.base_url = base_url;
         Ok(self)
     }
+
+    fn model(&self, id: &str) -> Result<&ModelSpec, ModelManagerError> {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .ok_or_else(|| ModelManagerError::UnknownModel(id.to_owned()))
+    }
+
+    /// Every entry `id` needs, directly or through another requirement, each
+    /// once and before the entries that need it. `id` itself is not included.
+    fn requirements(&self, id: &str) -> Result<Vec<&ModelSpec>, ModelManagerError> {
+        fn visit<'a>(
+            manifest: &'a ModelManifest,
+            model: &'a ModelSpec,
+            seen: &mut HashSet<&'a str>,
+            found: &mut Vec<&'a ModelSpec>,
+        ) -> Result<(), ModelManagerError> {
+            for required in &model.requires {
+                let required = manifest.model(required)?;
+                if seen.insert(required.id.as_str()) {
+                    visit(manifest, required, seen, found)?;
+                    found.push(required);
+                }
+            }
+            Ok(())
+        }
+        let model = self.model(id)?;
+        let (mut seen, mut found) = (HashSet::from([model.id.as_str()]), Vec::new());
+        visit(self, model, &mut seen, &mut found)?;
+        Ok(found)
+    }
 }
 
 impl ModelSpec {
+    /// Where this entry is downloaded from: below its own `base_url` when it
+    /// has one, else below `base_url` (the manifest's). A gzip entry is
+    /// fetched as `<file>.gz`.
     pub fn download_url(&self, base_url: &str) -> Result<String, ModelManagerError> {
-        let mut base = reqwest::Url::parse(base_url)
+        let mut base = reqwest::Url::parse(self.base_url.as_deref().unwrap_or(base_url))
             .map_err(|error| ModelManagerError::InvalidManifest(error.to_string()))?;
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        base.join(&self.file)
+        let served = if self.gzip {
+            format!("{}.gz", self.file)
+        } else {
+            self.file.clone()
+        };
+        base.join(&served)
             .map(|url| url.to_string())
             .map_err(|error| ModelManagerError::InvalidManifest(error.to_string()))
+    }
+
+    pub fn details(&self) -> ModelDetails {
+        ModelDetails {
+            engine: self.engine,
+            languages: self.languages.clone(),
+        }
     }
 }
 
@@ -125,6 +238,9 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
+    /// The embedded manifest. `WHISPERSPREE_MODEL_BASE_URL` replaces the
+    /// manifest's default download location only, see
+    /// [`ModelManifest::with_base_url`].
     pub fn new(models_dir: impl Into<PathBuf>) -> Result<Self, ModelManagerError> {
         let manifest = ModelManifest::embedded()?;
         let manifest = match std::env::var("WHISPERSPREE_MODEL_BASE_URL") {
@@ -147,37 +263,63 @@ impl ModelManager {
         })
     }
 
+    pub fn manifest(&self) -> &ModelManifest {
+        &self.manifest
+    }
+
+    /// The models a user can choose, in manifest order. VAD files are not
+    /// listed. A model is installed when its file and every file it requires
+    /// are present.
     pub fn list_models(&self) -> Result<Vec<InstalledModel>, ModelManagerError> {
         self.manifest
             .models
             .iter()
+            .filter(|model| model.engine != ModelEngine::Vad)
             .map(|model| {
-                let path = self.model_path(model)?;
-                let installed = path.is_file();
+                let installed = self.is_installed(model)?;
                 Ok(InstalledModel {
                     id: model.id.clone(),
-                    label: label_for(&model.id),
-                    size_bytes: model.approx_bytes,
+                    label: label_for(model),
+                    size_bytes: self.download_bytes(model)?,
                     installed,
-                    path: installed.then_some(path),
+                    path: installed.then(|| self.models_dir.join(&model.file)),
                 })
             })
             .collect()
     }
 
+    /// Engine and languages of a manifest entry.
+    pub fn details(&self, id: &str) -> Result<ModelDetails, ModelManagerError> {
+        Ok(self.model(id)?.details())
+    }
+
     /// Resolve only a verified, installed manifest entry for session startup.
     /// A model id never becomes a filesystem path directly, so settings cannot
-    /// escape the manager's confined models directory.
+    /// escape the manager's confined models directory. An entry whose required
+    /// files are missing is not installed.
     pub fn resolve_installed(&self, id: &str) -> Result<PathBuf, ModelManagerError> {
         let model = self.model(id)?;
         let path = self.model_path(model)?;
-        if !path.is_file() {
+        if !self.is_installed(model)? {
             return Err(ModelManagerError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("model {id} is not installed"),
             )));
         }
         Ok(path)
+    }
+
+    /// The entries [`Self::download`] fetches for `id`, in order: every
+    /// required entry whose file is missing, then `id` itself.
+    pub fn download_plan(&self, id: &str) -> Result<Vec<String>, ModelManagerError> {
+        let mut plan = Vec::new();
+        for required in self.manifest.requirements(id)? {
+            if !self.model_path(required)?.is_file() {
+                plan.push(required.id.clone());
+            }
+        }
+        plan.push(self.model(id)?.id.clone());
+        Ok(plan)
     }
 
     /// Installs bytes supplied by an already-open source. Tests use this boundary
@@ -196,6 +338,7 @@ impl ModelManager {
         fs::create_dir_all(&self.models_dir)?;
         let destination = self.model_path(model)?;
         let part = part_path(&destination);
+        let unpacked = unpacked_part_path(&destination);
         let mut file = create_new_part_file(&part)?;
         let result = (|| {
             let mut hash = Sha256::new();
@@ -217,35 +360,65 @@ impl ModelManager {
             }
             file.sync_all()?;
             verify_checksum(model, format!("{:x}", hash.finalize()))?;
-            fs::rename(&part, destination)?;
+            match Unpack::of(model) {
+                None => fs::rename(&part, &destination)?,
+                Some(unpack) => {
+                    let actual = inflate(&part, &unpacked, unpack.bytes, &AtomicBool::new(false))?;
+                    unpack.verify(model, actual)?;
+                    fs::rename(&unpacked, &destination)?;
+                    fs::remove_file(&part)?;
+                }
+            }
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&part);
+            remove_temp_files(&[&part, &unpacked]);
         }
         result
     }
 
-    /// Streams the verified remote model to disk. This is deliberately not used
-    /// by unit tests: tests inject bytes through [`Self::install_from_stream`].
-    pub async fn download<F>(&self, id: &str, on_progress: F) -> Result<(), ModelManagerError>
+    /// Streams the verified remote model to disk, after every required entry
+    /// that is not on disk yet (a tinyasr pack brings its VAD file). A failed
+    /// requirement fails the download before the model itself is fetched.
+    /// Progress is reported under `id` only and covers the whole download:
+    /// `received` and `total` count the requirements fetched with it too, so
+    /// `total` stays the same from the first event to the last.
+    /// This is deliberately not used by unit tests: tests inject bytes
+    /// through [`Self::install_from_stream`].
+    pub async fn download<F>(&self, id: &str, mut on_progress: F) -> Result<(), ModelManagerError>
     where
         F: FnMut(DownloadProgress),
     {
-        let url = self.model(id)?.download_url(&self.manifest.base_url)?;
-        let request = NetworkGuard::new()?.request(&url)?.send();
-        let response = tokio::time::timeout(STALL_TIMEOUT, request)
-            .await
-            .map_err(|_| stalled())??
-            .error_for_status()?;
-        let total = response.content_length();
-        let chunks = Box::pin(response.bytes_stream().map_err(ModelManagerError::from));
-        self.install_from_stream(id, chunks, total, STALL_TIMEOUT, on_progress)
-            .await
+        let plan = self.download_plan(id)?;
+        let sizes = plan
+            .iter()
+            .map(|entry| Ok(self.model(entry)?.approx_bytes))
+            .collect::<Result<Vec<u64>, ModelManagerError>>()?;
+        let mut before = 0_u64;
+        for (index, entry) in plan.iter().enumerate() {
+            let after: u64 = sizes[index + 1..].iter().sum();
+            let url = self.model(entry)?.download_url(&self.manifest.base_url)?;
+            let request = NetworkGuard::new()?.request(&url)?.send();
+            let response = tokio::time::timeout(STALL_TIMEOUT, request)
+                .await
+                .map_err(|_| stalled())??
+                .error_for_status()?;
+            let total = response.content_length();
+            let chunks = Box::pin(response.bytes_stream().map_err(ModelManagerError::from));
+            let mut received = 0_u64;
+            self.install_from_stream(entry, chunks, total, STALL_TIMEOUT, |progress| {
+                received = progress.received;
+                on_progress(overall_progress(id, before, after, progress));
+            })
+            .await?;
+            before += received;
+        }
+        Ok(())
     }
 
     /// Installs a model that arrives in chunks. Gives up when the source is
     /// silent for `stall` or sends clearly more than the manifest announces.
+    /// A gzip entry is inflated once its downloaded bytes are verified.
     async fn install_from_stream<S, B, F>(
         &self,
         id: &str,
@@ -265,6 +438,7 @@ impl ModelManager {
         fs::create_dir_all(&self.models_dir)?;
         let destination = self.model_path(model)?;
         let part = part_path(&destination);
+        let unpacked = unpacked_part_path(&destination);
         let mut writer = PartWriter {
             file: create_new_part_file(&part)?,
             hash: Sha256::new(),
@@ -298,45 +472,72 @@ impl ModelManager {
             verify_checksum(model, actual)?;
             // Renamed here, not on the blocking pool: a cancelled download must
             // not promote a file that a newer download is already writing.
-            fs::rename(&part, destination)?;
+            let Some(unpack) = Unpack::of(model) else {
+                fs::rename(&part, &destination)?;
+                return Ok(());
+            };
+            // Dropping this future (a cancelled download) stops the inflate.
+            let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+            let (cancelled, from, to) = (cancel.0.clone(), part.clone(), unpacked.clone());
+            let actual =
+                run_blocking_model(move || inflate(&from, &to, unpack.bytes, &cancelled)).await?;
+            unpack.verify(model, actual)?;
+            fs::rename(&unpacked, &destination)?;
+            fs::remove_file(&part)?;
             Ok(())
         }
         .await;
         if result.is_err() {
-            let _ = fs::remove_file(&part);
+            remove_temp_files(&[&part, &unpacked]);
         }
         result
     }
 
+    /// Removes the model and what a download of it left behind. Files it
+    /// requires stay: other models share them.
     pub fn delete(&self, id: &str) -> Result<(), ModelManagerError> {
         let destination = self.model_path(self.model(id)?)?;
-        for path in [destination.clone(), part_path(&destination)] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+        remove_if_present(&destination)?;
+        self.remove_partial(id)
+    }
+
+    /// Removes only an incomplete download: the temp files of `id` and of the
+    /// entries downloaded with it. Cancellation must never delete a verified
+    /// model that was already installed before the download started.
+    pub fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError> {
+        let mut entries = self.manifest.requirements(id)?;
+        entries.push(self.model(id)?);
+        for entry in entries {
+            let destination = self.model_path(entry)?;
+            remove_if_present(&part_path(&destination))?;
+            remove_if_present(&unpacked_part_path(&destination))?;
         }
         Ok(())
     }
 
-    /// Removes only an incomplete download. Cancellation must never delete a
-    /// verified model that was already installed before the download started.
-    pub fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError> {
-        let destination = self.model_path(self.model(id)?)?;
-        match fs::remove_file(part_path(&destination)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+    /// Bytes a download of `model` fetches when nothing is installed: its
+    /// own and those of every entry it requires.
+    fn download_bytes(&self, model: &ModelSpec) -> Result<u64, ModelManagerError> {
+        let required = self.manifest.requirements(&model.id)?;
+        Ok(required.iter().fold(model.approx_bytes, |bytes, entry| {
+            bytes.saturating_add(entry.approx_bytes)
+        }))
+    }
+
+    fn is_installed(&self, model: &ModelSpec) -> Result<bool, ModelManagerError> {
+        if !self.model_path(model)?.is_file() {
+            return Ok(false);
         }
+        for required in self.manifest.requirements(&model.id)? {
+            if !self.model_path(required)?.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn model(&self, id: &str) -> Result<&ModelSpec, ModelManagerError> {
-        self.manifest
-            .models
-            .iter()
-            .find(|model| model.id == id)
-            .ok_or_else(|| ModelManagerError::UnknownModel(id.to_owned()))
+        self.manifest.model(id)
     }
 
     fn model_path(&self, model: &ModelSpec) -> Result<PathBuf, ModelManagerError> {
@@ -380,6 +581,120 @@ async fn run_blocking<T: Send + 'static>(
     Ok(result?)
 }
 
+async fn run_blocking_model<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ModelManagerError> + Send + 'static,
+) -> Result<T, ModelManagerError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Tells the inflate on the blocking pool to stop once its download is gone.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a gzip entry must inflate to.
+struct Unpack {
+    bytes: u64,
+    sha256: String,
+}
+
+impl Unpack {
+    /// `None` for an entry that is stored as downloaded. A gzip entry always
+    /// announces both values, see [`validate_spec`].
+    fn of(model: &ModelSpec) -> Option<Self> {
+        match (model.gzip, model.unpacked_bytes, &model.unpacked_sha256) {
+            (true, Some(bytes), Some(sha256)) => Some(Self {
+                bytes,
+                sha256: sha256.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn verify(&self, model: &ModelSpec, actual: String) -> Result<(), ModelManagerError> {
+        if actual.eq_ignore_ascii_case(&self.sha256) {
+            return Ok(());
+        }
+        Err(ModelManagerError::ChecksumMismatch {
+            id: model.id.clone(),
+            expected: self.sha256.clone(),
+            actual,
+        })
+    }
+}
+
+/// Inflates the verified gzip download `part` into the new file `unpacked`
+/// and returns the SHA-256 of what it wrote. The output is streamed through
+/// one buffer and hashed while it is written. It must be exactly `expected`
+/// bytes of a single gzip member with nothing after it: a longer output is
+/// refused before the excess reaches the disk, never cut off.
+fn inflate(
+    part: &Path,
+    unpacked: &Path,
+    expected: u64,
+    cancelled: &AtomicBool,
+) -> Result<String, ModelManagerError> {
+    let refuse = |problem: &str| {
+        ModelManagerError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the downloaded model {problem}"),
+        ))
+    };
+    let mut decoder = GzDecoder::new(BufReader::new(File::open(part)?));
+    let mut output = create_new_part_file(unpacked)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; INFLATE_BUFFER_BYTES];
+    let mut written = 0_u64;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(ModelManagerError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the model download was cancelled",
+            )));
+        }
+        let count = decoder.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        written += count as u64;
+        if written > expected {
+            return Err(refuse("inflates to more than its announced size"));
+        }
+        output.write_all(&buffer[..count])?;
+        hash.update(&buffer[..count]);
+    }
+    if written != expected {
+        return Err(refuse("inflates to less than its announced size"));
+    }
+    if !decoder.into_inner().fill_buf()?.is_empty() {
+        return Err(refuse("has data after its gzip stream"));
+    }
+    output.sync_all()?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// The progress of one entry of a download as progress of the whole download
+/// of `id`: `before` bytes came from the entries already installed and `after`
+/// bytes are still to come from the entries that follow.
+fn overall_progress(
+    id: &str,
+    before: u64,
+    after: u64,
+    entry: DownloadProgress,
+) -> DownloadProgress {
+    DownloadProgress {
+        id: id.to_owned(),
+        received: before.saturating_add(entry.received),
+        total: before.saturating_add(entry.total).saturating_add(after),
+    }
+}
+
 fn stalled() -> ModelManagerError {
     ModelManagerError::Io(io::Error::new(
         io::ErrorKind::TimedOut,
@@ -398,20 +713,49 @@ fn verify_checksum(model: &ModelSpec, actual: String) -> Result<(), ModelManager
     })
 }
 
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A bare file name of the kind the entry's engine stores. The name is joined
+/// to the models directory, so nothing that could leave it is accepted on any
+/// platform: no separators, drive prefixes or `..`.
+fn is_safe_file(file: &str, engine: ModelEngine) -> bool {
+    let bare = !file.starts_with('.')
+        && !file.contains("..")
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    bare && match engine {
+        ModelEngine::Whisper => {
+            file.len() > "ggml-.bin".len() && file.starts_with("ggml-") && file.ends_with(".bin")
+        }
+        ModelEngine::Tinyasr => file.len() > ".tzf".len() && file.ends_with(".tzf"),
+        ModelEngine::Vad => file == "silero_vad.onnx",
+    }
+}
+
 fn validate_spec(model: &ModelSpec) -> Result<(), ModelManagerError> {
-    let file_path = Path::new(&model.file);
-    let safe_file = file_path
-        .file_name()
-        .is_some_and(|name| name == std::ffi::OsStr::new(&model.file))
-        && model.file.starts_with("ggml-")
-        && model.file.ends_with(".bin");
-    let checksum =
-        model.sha256.len() == 64 && model.sha256.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if model.id.is_empty() || !safe_file || !checksum || model.approx_bytes == 0 {
+    let unpacked = !model.gzip
+        || (model.unpacked_bytes.is_some_and(|bytes| bytes > 0)
+            && model.unpacked_sha256.as_deref().is_some_and(is_sha256));
+    let languages = model.languages.iter().all(|language| {
+        !language.is_empty() && language.bytes().all(|byte| byte.is_ascii_lowercase())
+    });
+    if model.id.is_empty()
+        || !is_safe_file(&model.file, model.engine)
+        || !is_sha256(&model.sha256)
+        || model.approx_bytes == 0
+        || !unpacked
+        || !languages
+    {
         return Err(ModelManagerError::InvalidManifest(format!(
             "invalid model entry {}",
             model.id
         )));
+    }
+    if let Some(base_url) = &model.base_url {
+        validate_base_url(base_url)?;
     }
     Ok(())
 }
@@ -453,8 +797,38 @@ fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}{}", path.display(), PART_SUFFIX))
 }
 
-fn label_for(id: &str) -> String {
-    match id {
+fn unpacked_part_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}{}", path.display(), UNPACKED_PART_SUFFIX))
+}
+
+fn remove_if_present(path: &Path) -> Result<(), ModelManagerError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Best-effort cleanup after a failed install.
+fn remove_temp_files(paths: &[&Path]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn label_for(model: &ModelSpec) -> String {
+    if model.engine == ModelEngine::Tinyasr {
+        let languages: Vec<&str> = model
+            .languages
+            .iter()
+            .map(|code| language_name(code))
+            .collect();
+        return match languages.is_empty() {
+            true => format!("TinyASR · {}", model.id),
+            false => format!("TinyASR · {}", languages.join(", ")),
+        };
+    }
+    match model.id.as_str() {
         "tiny" => "Tiny",
         "base" => "Base",
         "small" => "Small",
@@ -463,6 +837,19 @@ fn label_for(id: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+/// English name of a pack language; the code itself when it is not known.
+fn language_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "de" => "German",
+        "fr" => "French",
+        other => other,
+    }
 }
 
 #[cfg(test)]

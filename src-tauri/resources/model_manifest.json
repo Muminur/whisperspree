@@ -1,6 +1,8 @@
 {
   "base_url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/",
   "models": [
+    { "id": "en-es-it-pt", "file": "en-es-it-pt.tzf", "engine": "tinyasr", "base_url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/", "gzip": true, "approx_bytes": 32201841, "sha256": "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20", "unpacked_bytes": 36923569, "unpacked_sha256": "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3", "languages": ["en", "es", "it", "pt"], "requires": ["silero-vad"] },
+    { "id": "silero-vad", "file": "silero_vad.onnx", "engine": "vad", "base_url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/", "gzip": true, "approx_bytes": 1936861, "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13", "unpacked_bytes": 2204103, "unpacked_sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31" },
     { "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 77691713, "sha256": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21" },
     { "id": "base", "file": "ggml-base.bin", "approx_bytes": 147951465, "sha256": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe" },
     { "id": "small", "file": "ggml-small.bin", "approx_bytes": 487601967, "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" },
