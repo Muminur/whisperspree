@@ -79,6 +79,7 @@ import {
   downloading,
   fakeEventBus,
   fakeModelBackend,
+  type FakeModelBackend,
   installed,
   PACK,
   PACK_DE_FR,
@@ -99,6 +100,9 @@ const settle = () =>
 
 const ALL = [PACK, PACK_DE_FR, WHISPER_SMALL, WHISPER_TURBO];
 
+/** How often the panel under test rechecks a running download. */
+const RECHECK_MS = 5;
+
 function renderModels(
   models: readonly ModelInfo[] = ALL,
   options: { recheckLimitMs?: number } = {},
@@ -112,7 +116,7 @@ function renderModels(
       cancel={backend.cancel}
       remove={backend.remove}
       eventListener={bus.listen}
-      recheckMs={5}
+      recheckMs={RECHECK_MS}
       {...options}
     />,
   );
@@ -474,17 +478,19 @@ describe("Models panel download (FR-1.2 / T3.19)", () => {
   });
 
   it("fr_1_2_a_background_failure_event_fails_the_active_download", async () => {
-    const { emit, progress } = renderModels();
+    const { backend, emit, progress } = renderModels();
     const pack = await startDownload(PACK);
     await progress(PACK.id, 300, 1000);
 
+    // The backend lets go of the download, then reports why.
+    backend.setDownloading(PACK.id, false);
     await emit("app:error", {
       code: "ASR-LOAD",
       message:
         "checksum mismatch for /Users/someone/models/en-es-it-pt.tzf.part",
       recoverable: true,
     });
-    const alert = within(pack).getByRole("alert");
+    const alert = await within(pack).findByRole("alert");
     expect(alert).toHaveTextContent("Download failed (ASR-LOAD)");
     expect(alert).not.toHaveTextContent("someone");
     expect(within(pack).queryByRole("progressbar")).toBeNull();
@@ -498,17 +504,18 @@ describe("Models panel download (FR-1.2 / T3.19)", () => {
   });
 
   it("fr_1_2_a_failure_during_verification_ends_the_finishing_state", async () => {
-    const { emit, progress } = renderModels();
+    const { backend, emit, progress } = renderModels();
     const pack = await startDownload(PACK);
     await progress(PACK.id, 1000, 1000);
     expect(pack).toHaveTextContent("Finishing…");
 
+    backend.setDownloading(PACK.id, false);
     await emit("app:error", {
       code: "ASR-LOAD",
       message: "checksum mismatch",
       recoverable: true,
     });
-    expect(within(pack).getByRole("alert")).toHaveTextContent(
+    expect(await within(pack).findByRole("alert")).toHaveTextContent(
       "Download failed (ASR-LOAD)",
     );
     expect(pack).not.toHaveTextContent("Finishing…");
@@ -536,11 +543,95 @@ describe("Models panel download (FR-1.2 / T3.19)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "30");
   });
+
+  it("fr_1_2_a_model_load_error_from_a_dictation_leaves_a_running_download_alone", async () => {
+    const { backend, emit, progress } = renderModels();
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 300, 1000);
+
+    // A dictation could not load its model. The download is still running,
+    // and the list says so.
+    await emit("app:error", {
+      code: "ASR-LOAD",
+      message: "bad model",
+      recoverable: true,
+    });
+    await rechecksRan(backend);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "30");
+    expect(button(pack, `Cancel download of ${PACK.label}`)).toBeEnabled();
+
+    // It goes on to finish as if nothing had happened.
+    await progress(PACK.id, 1000, 1000);
+    backend.setInstalled(PACK.id, true);
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("fr_1_2_a_dictation_error_does_not_lend_its_code_to_a_later_silent_end", async () => {
+    const { backend, emit } = renderModels();
+    const pack = await startDownload(PACK);
+    await emit("app:error", {
+      code: "ASR-LOAD",
+      message: "bad model",
+      recoverable: true,
+    });
+    await rechecksRan(backend);
+
+    // Later the task ends without a word: that failure has no code.
+    backend.setDownloading(PACK.id, false);
+    const alert = await within(pack).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed");
+    expect(alert).not.toHaveTextContent("(");
+  });
+
+  it("fr_1_2_a_failure_whose_listing_cannot_be_read_still_fails_with_its_code", async () => {
+    const { backend, emit } = renderModels();
+    const pack = await startDownload(PACK);
+    backend.setDownloading(PACK.id, false);
+    // Whichever reading this hits, the error itself or a recheck.
+    backend.list.mockRejectedValueOnce(apiError("DB-IO", "busy"));
+    await emit("app:error", {
+      code: "ASR-LOAD",
+      message: "checksum mismatch",
+      recoverable: true,
+    });
+    expect(await within(pack).findByRole("alert")).toHaveTextContent(
+      "Download failed (ASR-LOAD)",
+    );
+  });
 });
 
-/** Long enough for several rechecks at `recheckMs={5}`. */
-const severalRechecks = () =>
-  act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
+/**
+ * Waits until the list was read `count` more times: that many rechecks of a
+ * running download have really happened, however slow the machine is.
+ */
+const rechecksRan = async (backend: FakeModelBackend, count = 3) => {
+  const before = backend.list.mock.calls.length;
+  await waitFor(() =>
+    expect(backend.list.mock.calls.length).toBeGreaterThanOrEqual(
+      before + count,
+    ),
+  );
+  await settle();
+};
+
+/**
+ * For "no recheck happens any more", where there is no call to wait for:
+ * lets the time of `count` rechecks pass, measured by timers of the recheck
+ * period that are chained like the rechecks themselves. A recheck that was
+ * due is an older timer of the same delay and so has fired, and its listing
+ * was answered, before a period of this chain ends. A wall-clock wait could
+ * end on a starved runner before any recheck had its turn.
+ */
+const timeOfRechecks = (count = 6) =>
+  act(async () => {
+    for (let period = 0; period < count; period += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, RECHECK_MS));
+    }
+  });
 
 describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => {
   it("fr_1_2_a_download_that_is_already_running_is_shown_when_the_panel_opens", async () => {
@@ -600,7 +691,7 @@ describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => 
     expect(backend.cancel).toHaveBeenCalledExactlyOnceWith(PACK.id);
     expect(within(pack).queryByRole("progressbar")).toBeNull();
     expect(button(pack, `Download ${PACK.label}`)).toBeEnabled();
-    await severalRechecks();
+    await timeOfRechecks();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -629,7 +720,8 @@ describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => 
 
     fireEvent.click(button(pack, `Download ${PACK.label}`));
     await settle();
-    await severalRechecks();
+    // The adopted download is rechecked, and still nothing is reported.
+    await rechecksRan(backend);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(bar(pack, PACK)).not.toHaveAttribute("aria-valuenow");
     expect(pack).toHaveTextContent("Downloading…");
@@ -661,12 +753,13 @@ describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => 
   it("fr_1_2_a_failed_download_that_another_window_restarted_is_adopted_on_the_next_listing", async () => {
     const { backend, emit } = renderModels([PACK, installed(WHISPER_SMALL)]);
     const pack = await startDownload(PACK);
+    backend.setDownloading(PACK.id, false);
     await emit("app:error", {
       code: "ASR-LOAD",
       message: "checksum mismatch",
       recoverable: true,
     });
-    expect(within(pack).getByRole("alert")).toBeInTheDocument();
+    expect(await within(pack).findByRole("alert")).toBeInTheDocument();
 
     // Another window retries it; this panel lists again after a delete.
     backend.setDownloading(PACK.id, true);
@@ -742,9 +835,9 @@ describe("Models panel cancel and install race (FR-1.2 / T3.19)", () => {
     // Stop the rechecks of the running download from counting.
     fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
     await settle();
-    await severalRechecks();
+    await timeOfRechecks();
     const listed = backend.list.mock.calls.length;
-    await severalRechecks();
+    await timeOfRechecks();
     expect(backend.list).toHaveBeenCalledTimes(listed);
     expect(backend.cancel).toHaveBeenCalledTimes(2);
     expect(button(pack, `Download ${PACK.label}`)).toBeEnabled();
@@ -764,7 +857,7 @@ describe("Models panel cancel and install race (FR-1.2 / T3.19)", () => {
     });
 
     fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
-    await severalRechecks();
+    await timeOfRechecks();
     expect(screen.queryByRole("alert")).toBeNull();
 
     await act(async () => finishCancel());
@@ -796,7 +889,7 @@ describe("Models panel and a download that ends without a word (FR-1.2 / T3.19)"
 
     // The rechecks have stopped.
     const listed = backend.list.mock.calls.length;
-    await severalRechecks();
+    await timeOfRechecks();
     expect(backend.list).toHaveBeenCalledTimes(listed);
   });
 
@@ -901,7 +994,7 @@ describe("Models panel and a download that ends without a word (FR-1.2 / T3.19)"
     const rechecks = backend.list.mock.calls.length - listed;
     expect(rechecks).toBeGreaterThanOrEqual(8);
     expect(rechecks).toBeLessThanOrEqual(9);
-    await severalRechecks();
+    await timeOfRechecks();
     expect(backend.list.mock.calls.length - listed).toBe(rechecks);
   });
 
