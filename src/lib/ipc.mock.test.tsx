@@ -84,6 +84,7 @@ describe("IPC mock model and settings commands (E2E-2 / T3.19)", () => {
   beforeEach(() => {
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     Reflect.deleteProperty(window, "__TAURI_MOCK__");
+    window.sessionStorage.clear();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   });
   afterEach(() => {
@@ -94,6 +95,14 @@ describe("IPC mock model and settings commands (E2E-2 / T3.19)", () => {
   const pack = async () => (await listModels()).find((model) => model.engine === "tinyasr")!;
   const isInstalled = async (id: string) =>
     (await listModels()).find((model) => model.id === id)!.installed;
+  const isDownloading = async (id: string) =>
+    (await listModels()).find((model) => model.id === id)!.downloading;
+  /** What a page reload does to the adapter: a new one over the same tab. */
+  const reloadPage = () => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    Reflect.deleteProperty(window, "__TAURI_MOCK__");
+    return installIpcMock();
+  };
 
   /** Subscribe to progress and failures before a download starts. */
   async function recordEvents() {
@@ -240,6 +249,126 @@ describe("IPC mock model and settings commands (E2E-2 / T3.19)", () => {
     await vi.advanceTimersByTimeAsync(1_500);
     expect(errors).toHaveLength(1);
     expect(await isInstalled(id)).toBe(true);
+  });
+
+  it("e2e_2_list_models_reports_downloading_only_while_the_download_runs", async () => {
+    const mock = installIpcMock();
+    const models = await listModels();
+    expect(models.every((model) => model.downloading === false)).toBe(true);
+    const { id } = await pack();
+
+    await invoke("download_model", { id });
+    expect(await isDownloading(id)).toBe(true);
+    expect((await listModels()).filter((model) => model.downloading)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await isInstalled(id)).toBe(true);
+    expect(await isDownloading(id)).toBe(false);
+
+    const whisper = models.find((model) => model.engine === "whisper")!;
+    await invoke("download_model", { id: whisper.id });
+    await invoke("cancel_download", { id: whisper.id });
+    expect(await isDownloading(whisper.id)).toBe(false);
+
+    mock.failNextDownload();
+    await invoke("download_model", { id: whisper.id });
+    expect(await isDownloading(whisper.id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await isDownloading(whisper.id)).toBe(false);
+    expect(await isInstalled(whisper.id)).toBe(false);
+  });
+
+  it("e2e_2_a_second_download_of_a_running_model_is_refused_like_the_backend_does", async () => {
+    installIpcMock();
+    const { progress } = await recordEvents();
+    const { id } = await pack();
+    await invoke("download_model", { id });
+    await vi.advanceTimersByTimeAsync(299);
+
+    await expect(invoke("download_model", { id })).rejects.toMatchObject({
+      code: "ASR-LOAD",
+      message: expect.stringContaining("already active"),
+    });
+    // The first one runs on, from where it was.
+    await vi.advanceTimersByTimeAsync(1_201);
+    expect(await isInstalled(id)).toBe(true);
+    const received = progress.map((event) => event.received);
+    expect(new Set(received).size).toBe(received.length);
+  });
+
+  it("e2e_2_a_running_download_survives_a_page_reload_and_then_installs", async () => {
+    installIpcMock();
+    const { id } = await pack();
+    await invoke("download_model", { id });
+    await vi.advanceTimersByTimeAsync(299);
+
+    reloadPage();
+    const { progress, errors } = await recordEvents();
+    // Away from the page nothing happens: the reopened window finds it running.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(progress).toEqual([]);
+    expect(await isDownloading(id)).toBe(true);
+    expect(await isInstalled(id)).toBe(false);
+
+    // It goes on from the first listing, with the progress it had.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await isInstalled(id)).toBe(true);
+    expect(await isDownloading(id)).toBe(false);
+    expect(errors).toEqual([]);
+    expect(progress.length).toBeGreaterThanOrEqual(1);
+    expect(progress[0]!.received).toBeGreaterThan(0);
+    const last = progress[progress.length - 1]!;
+    expect(last.received).toBe(last.total);
+
+    // Finished: the next reload has nothing to resume.
+    reloadPage();
+    expect(await isDownloading(id)).toBe(false);
+  });
+
+  it("e2e_2_a_reloaded_download_can_be_cancelled", async () => {
+    installIpcMock();
+    const { id } = await pack();
+    await invoke("download_model", { id });
+    await vi.advanceTimersByTimeAsync(200);
+
+    reloadPage();
+    expect(await isDownloading(id)).toBe(true);
+    await invoke("cancel_download", { id });
+    expect(await isDownloading(id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await isInstalled(id)).toBe(false);
+    reloadPage();
+    expect(await isDownloading(id)).toBe(false);
+  });
+
+  it("e2e_2_paused_downloads_send_nothing_until_the_page_is_reloaded", async () => {
+    const mock = installIpcMock();
+    const { progress } = await recordEvents();
+    const { id } = await pack();
+    mock.pauseDownloads();
+
+    await invoke("download_model", { id });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(progress).toEqual([]);
+    expect(await isDownloading(id)).toBe(true);
+    expect(await isInstalled(id)).toBe(false);
+
+    reloadPage();
+    expect(await isDownloading(id)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await isInstalled(id)).toBe(true);
+  });
+
+  it("e2e_2_unreadable_saved_downloads_are_ignored", async () => {
+    window.sessionStorage.setItem("ipc.mock.downloads", "not json");
+    installIpcMock();
+    expect((await listModels()).some((model) => model.downloading)).toBe(false);
+
+    window.sessionStorage.setItem(
+      "ipc.mock.downloads",
+      JSON.stringify({ "no-such-model": { tick: 1, fails: false } }),
+    );
+    reloadPage();
+    expect((await listModels()).some((model) => model.downloading)).toBe(false);
   });
 
   it("e2e_2_get_settings_answers_with_the_tinyasr_defaults", async () => {

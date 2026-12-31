@@ -60,6 +60,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelInfo, PermissionSnapshot } from "../lib/ipc";
 import {
   apiError,
+  downloading,
   fakeEventBus,
   fakeModelBackend,
   installed,
@@ -298,6 +299,86 @@ describe("Onboarding speech model step (FR-5.4 / T3.19)", () => {
     // Nothing the dead download still sends revives it.
     await progress(PACK.id, 350, 1000);
     expect(within(step()).queryByRole("progressbar")).toBeNull();
+  });
+
+  it("fr_5_4_a_download_started_in_another_window_is_shown_and_can_be_cancelled", async () => {
+    // Settings started it; onboarding opens while it runs.
+    backend = fakeModelBackend([WHISPER_SMALL, downloading(PACK)]);
+    await renderOnboarding();
+
+    expect(bar()).not.toHaveAttribute("aria-valuenow");
+    expect(step()).toHaveTextContent("Downloading…");
+    noStepButton("Download speech model");
+    noStepButton("Skip for now");
+    expect(finish()).toBeDisabled();
+    expect(backend.download).not.toHaveBeenCalled();
+
+    await progress(PACK.id, 250, 1000);
+    expect(bar()).toHaveAttribute("aria-valuenow", "25");
+    expect(step()).toHaveTextContent("25%");
+
+    fireEvent.click(stepButton("Cancel download"));
+    await settle();
+    expect(backend.cancel).toHaveBeenCalledExactlyOnceWith(PACK.id);
+    expect(within(step()).queryByRole("progressbar")).toBeNull();
+    expect(stepButton("Download speech model")).toBeEnabled();
+  });
+
+  it("fr_5_4_a_download_started_in_another_window_finishes_the_step", async () => {
+    backend = fakeModelBackend([WHISPER_SMALL, downloading(PACK)]);
+    await renderOnboarding();
+    expect(bar()).toBeInTheDocument();
+
+    // No progress event arrives any more: the list is what tells.
+    backend.setInstalled(PACK.id, true);
+    await waitFor(() => expect(step()).toHaveTextContent("Speech model installed"));
+    expect(within(step()).queryByRole("alert")).toBeNull();
+    expect(finish()).toBeEnabled();
+  });
+
+  it("fr_5_4_a_refused_download_that_another_window_is_running_is_adopted", async () => {
+    await renderOnboarding();
+    backend.setDownloading(PACK.id, true);
+    backend.download.mockRejectedValueOnce(
+      apiError("ASR-LOAD", "model download already active: tinyasr-en-es-it-pt"),
+    );
+
+    await pressDownload();
+    await waitFor(() => expect(step()).toHaveTextContent("Downloading…"));
+    expect(within(step()).queryByRole("alert")).toBeNull();
+    expect(bar()).not.toHaveAttribute("aria-valuenow");
+    expect(stepButton("Cancel download")).toBeEnabled();
+  });
+
+  it("fr_5_4_a_download_that_ends_without_a_word_fails_and_offers_retry", async () => {
+    await renderOnboarding();
+    await pressDownload();
+    await progress(PACK.id, 1000, 1000);
+    expect(step()).toHaveTextContent("Finishing…");
+
+    // The task ended: nothing installed, nothing downloading, no `app:error`.
+    backend.setDownloading(PACK.id, false);
+    const alert = await within(step()).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed");
+    expect(alert).not.toHaveTextContent("(");
+    expect(step()).not.toHaveTextContent("Finishing…");
+    expect(finish()).toBeDisabled();
+
+    fireEvent.click(stepButton("Retry download"));
+    await settle();
+    expect(backend.download).toHaveBeenCalledTimes(2);
+    expect(within(step()).queryByRole("alert")).toBeNull();
+  });
+
+  it("fr_5_4_a_cancel_that_lost_to_the_install_marks_the_step_done", async () => {
+    await renderOnboarding();
+    await pressDownload();
+    await progress(PACK.id, 1000, 1000);
+    backend.cancel.mockImplementationOnce(async (id: string) => backend.setInstalled(id, true));
+
+    fireEvent.click(stepButton("Cancel download"));
+    await waitFor(() => expect(step()).toHaveTextContent("Speech model installed"));
+    expect(finish()).toBeEnabled();
   });
 
   it("fr_5_4_a_model_load_error_with_no_download_running_is_not_shown_in_the_step", async () => {

@@ -8,7 +8,8 @@
 //   - the §9.2 event transport (`model:download:progress`, `app:error`).
 //
 // The fixtures are written against the T3.19 `ModelInfo` shape:
-//   engine: "whisper" | "tinyasr"   and   languages: string[]
+//   engine: "whisper" | "tinyasr",   languages: string[]   and
+//   downloading: boolean (a download of the model is running in the backend)
 
 import type { listen } from "@tauri-apps/api/event";
 import { vi } from "vitest";
@@ -23,6 +24,7 @@ export const PACK: ModelInfo = {
   installed: false,
   engine: "tinyasr",
   languages: ["en", "es", "it", "pt"],
+  downloading: false,
 };
 
 export const PACK_DE_FR: ModelInfo = {
@@ -32,6 +34,7 @@ export const PACK_DE_FR: ModelInfo = {
   installed: false,
   engine: "tinyasr",
   languages: ["de", "fr"],
+  downloading: false,
 };
 
 export const WHISPER_SMALL: ModelInfo = {
@@ -41,6 +44,7 @@ export const WHISPER_SMALL: ModelInfo = {
   installed: false,
   engine: "whisper",
   languages: [],
+  downloading: false,
 };
 
 export const WHISPER_TURBO: ModelInfo = {
@@ -50,6 +54,7 @@ export const WHISPER_TURBO: ModelInfo = {
   installed: false,
   engine: "whisper",
   languages: [],
+  downloading: false,
 };
 
 /** The backend hides these; the UI must not show one even if it slips through. */
@@ -60,11 +65,18 @@ export const VAD = {
   installed: true,
   engine: "vad",
   languages: [],
+  downloading: false,
 } as unknown as ModelInfo;
 
 export const installed = (model: ModelInfo): ModelInfo => ({
   ...model,
   installed: true,
+});
+
+/** A model whose download is running, e.g. started from another window. */
+export const downloading = (model: ModelInfo): ModelInfo => ({
+  ...model,
+  downloading: true,
 });
 
 /** An error as the IPC boundary rejects with (`ApiErrorLike`). */
@@ -73,21 +85,34 @@ export const apiError = (code: string, message: string) => ({ code, message });
 /** In-memory model commands; `list` always answers with the current state. */
 export function fakeModelBackend(initial: readonly ModelInfo[]) {
   let models = initial.map((model) => ({ ...model }));
-  const setInstalled = (id: string, value: boolean) => {
+  const change = (id: string, values: Partial<ModelInfo>) => {
     models = models.map((model) =>
-      model.id === id ? { ...model, installed: value } : model,
+      model.id === id ? { ...model, ...values } : model,
     );
   };
+  // Like the backend: a finished download is no longer running.
+  const setInstalled = (id: string, value: boolean) =>
+    change(id, value ? { installed: true, downloading: false } : { installed: false });
   return {
     list: vi.fn(async (): Promise<ModelInfo[]> =>
       models.map((model) => ({ ...model })),
     ),
     /** Like the real command: resolves at once, the work continues behind it. */
-    download: vi.fn(async (_id: string): Promise<void> => undefined),
-    cancel: vi.fn(async (_id: string): Promise<void> => undefined),
+    download: vi.fn(async (id: string): Promise<void> =>
+      change(id, { downloading: true }),
+    ),
+    cancel: vi.fn(async (id: string): Promise<void> =>
+      change(id, { downloading: false }),
+    ),
     remove: vi.fn(async (id: string): Promise<void> => setInstalled(id, false)),
     /** What the background download does once its files are verified. */
     setInstalled,
+    /**
+     * What `list` says about a download: true for one that runs (also one
+     * another window started), false for one whose task has ended.
+     */
+    setDownloading: (id: string, value: boolean) =>
+      change(id, { downloading: value }),
   };
 }
 

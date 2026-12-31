@@ -5,9 +5,14 @@ import { expect, test, type Page } from "@playwright/test";
 // `get_settings` answers with the TinyASR defaults, `update_settings`
 // deep-merges, `list_models` offers an uninstalled TinyASR pack (en/es/it/pt)
 // plus Whisper models, and `download_model` sends progress for 0.3–1.5 s and
-// then reports the model installed.
+// then reports the model installed. `list_models` says `downloading` while a
+// download runs, and a running download survives a page reload: it goes on
+// when the reopened window first lists the models.
 type MockedWindow = {
-  __TAURI_MOCK__?: { invoked: Array<{ cmd: string; args: unknown }> };
+  __TAURI_MOCK__?: {
+    invoked: Array<{ cmd: string; args: unknown }>;
+    pauseDownloads: () => void;
+  };
 };
 
 const invocations = (page: Page, command: string) =>
@@ -20,8 +25,8 @@ const invocations = (page: Page, command: string) =>
   );
 
 /** Open Settings and wait until the models panel has read the model list. */
-const openSettings = async (page: Page) => {
-  await page.goto("/?e2e=1&window=settings");
+const openSettings = async (page: Page, open = () => page.goto("/?e2e=1&window=settings")) => {
+  await open();
   const panel = page.getByRole("region", { name: "Speech models" });
   const pack = panel
     .getByRole("group", { name: "TinyASR" })
@@ -127,6 +132,36 @@ test("fr_1_2_settings_models_panel_download_can_be_cancelled", async ({
     timeout: 5_000,
   });
   expect(await invocations(page, "download_model")).toHaveLength(2);
+});
+
+test("fr_1_2_settings_shows_a_download_that_was_running_when_the_window_opened", async ({
+  page,
+}) => {
+  const first = await openSettings(page);
+  // Hold the download at its start, so the reload is certain to interrupt it.
+  await page.evaluate(() =>
+    (window as unknown as MockedWindow).__TAURI_MOCK__!.pauseDownloads(),
+  );
+  await first.pack.getByRole("button", { name: /^Download / }).click();
+  await expect(first.pack.getByRole("progressbar")).toBeAttached();
+  expect(await invocations(page, "download_model")).toHaveLength(1);
+
+  // Closing and reopening the window loses everything the page knew.
+  const { pack, note } = await openSettings(page, () => page.reload());
+  await expect(pack.getByRole("progressbar")).toBeAttached();
+  await expect(
+    pack.getByRole("button", { name: /^Cancel download of / }),
+  ).toBeVisible();
+  await expect(pack.getByRole("button", { name: /^Download / })).toHaveCount(0);
+  await expect(pack.getByRole("alert")).toHaveCount(0);
+
+  await expect(pack.getByText("Installed", { exact: true })).toBeVisible({
+    timeout: 5_000,
+  });
+  await expect(pack.getByRole("progressbar")).toHaveCount(0);
+  await expect(note).toHaveCount(0);
+  // The reopened window adopted the download; it did not start another.
+  expect(await invocations(page, "download_model")).toEqual([]);
 });
 
 test("t3_19_settings_language_pack_note_starts_the_pack_download", async ({

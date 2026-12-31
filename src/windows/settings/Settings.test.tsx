@@ -40,6 +40,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings as SettingsValue } from "../../lib/ipc";
 import {
   apiError,
+  downloading,
   fakeEventBus,
   fakeModelBackend,
   installed,
@@ -191,6 +192,9 @@ describe("Settings mode persistence (FR-1.1 / T3.2)", () => {
 //   note "Language pack" (role="note", aria-label="Language pack"), shown only
 //   while the local engine is TinyASR and no INSTALLED tinyasr model lists the
 //   language in use ("auto" means "en"):
+//     Either way it says what dictation does meanwhile: it "falls back to
+//     the configured Whisper model if that is installed, and otherwise does
+//     not start" (asr/engines.rs `installed_local_files`).
 //     - a listed pack has it: text "<Language> … must be downloaded" and a
 //       button "Download <pack label>" (first tinyasr model listing it) that
 //       starts that download in the Models panel; no button while it runs;
@@ -224,6 +228,9 @@ const optionsOf = (select: HTMLElement) =>
     .getAllByRole("option")
     .map((option) => [(option as HTMLOptionElement).value, option.textContent]);
 const packNote = () => screen.queryByRole("note", { name: "Language pack" });
+/** What dictation does while the pack for the language is missing. */
+const FALLBACK =
+  /falls back to the configured Whisper model if that is installed, and otherwise does not start/;
 const choose = (select: HTMLElement, value: string) =>
   fireEvent.change(select, { target: { value } });
 
@@ -438,6 +445,7 @@ describe("Settings language (T3.19)", () => {
 
     const note = packNote()!;
     expect(note).toHaveTextContent(/no TinyASR language pack/i);
+    expect(note).toHaveTextContent(FALLBACK);
     expect(within(note).queryByRole("button")).toBeNull();
   });
 
@@ -458,6 +466,9 @@ describe("Settings language (T3.19)", () => {
     await renderSettings(settingsWith({ language: "auto" }));
     const note = packNote()!;
     expect(note).toHaveTextContent(/English.*must be downloaded/);
+    // It does not claim that dictation fails: Whisper may take over.
+    expect(note).toHaveTextContent(FALLBACK);
+    expect(note).not.toHaveTextContent(/dictation (fails|will fail)/i);
     expect(within(note).getByRole("button", { name: `Download ${PACK.label}` })).toBeEnabled();
     expect(backend.download).not.toHaveBeenCalled();
   });
@@ -521,6 +532,28 @@ describe("Settings language (T3.19)", () => {
     choose(engineSelect(), "tinyasr");
     await waitFor(() => expect(packNote()).not.toBeNull());
     expect(packNote()).toHaveTextContent(/German.*must be downloaded/);
+  });
+});
+
+describe("Settings and a download another window started (T3.19)", () => {
+  it("t3_19_a_running_pack_download_is_shown_and_the_note_offers_no_second_start", async () => {
+    backend = fakeModelBackend([downloading(PACK), WHISPER_SMALL]);
+    await renderSettings();
+
+    const panel = screen.getByRole("region", { name: "Speech models" });
+    const bar = within(panel).getByRole("progressbar", {
+      name: `Download progress for ${PACK.label}`,
+    });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    expect(panel).toHaveTextContent("Downloading…");
+    // The note still explains the missing pack, without a Download button.
+    expect(packNote()).toHaveTextContent(/English.*must be downloaded/);
+    expect(within(packNote()!).queryByRole("button")).toBeNull();
+    expect(backend.download).not.toHaveBeenCalled();
+
+    backend.setInstalled(PACK.id, true);
+    await waitFor(() => expect(packNote()).toBeNull(), { timeout: 3_000 });
+    expect(within(panel).queryByRole("progressbar")).toBeNull();
   });
 });
 

@@ -11,6 +11,7 @@
 //            remove?: (id: string) => Promise<void>;     // default ipc.deleteModel
 //            eventListener?: typeof listen;              // default @tauri-apps/api/event listen
 //            recheckMs?: number;                         // default 500
+//            recheckLimitMs?: number;                    // default 120000
 //          })
 //
 // Backend facts the panel has to live with (src-tauri/src/ipc/commands.rs):
@@ -26,6 +27,16 @@
 //     active download; every other code is somebody else's error.
 //   - Backend messages can contain paths and URLs: show the code, never the
 //     message (PRD §12 P-3).
+//   - `list()` says `downloading: true` for a model whose download runs,
+//     whichever window started it, and there is no other way to ask. A panel
+//     that opens meanwhile adopts that download: bar without a value and the
+//     text "Downloading…" until the next progress event, a working Cancel.
+//     While a download runs the list is re-read every `recheckMs`: installed
+//     ends it; neither installed nor downloading on two rechecks in a row
+//     means its task ended without a word ("Download failed", no code); so do
+//     `recheckLimitMs` of rechecks that were not answered.
+//   - `download()` is refused while that model is downloading already (another
+//     window): the list then says `downloading`, and the download is adopted.
 //
 // Roles, names and texts the tests rely on:
 //   region  "Speech models"                    the panel root
@@ -65,6 +76,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModelInfo } from "../../lib/ipc";
 import {
   apiError,
+  downloading,
   fakeEventBus,
   fakeModelBackend,
   installed,
@@ -87,7 +99,10 @@ const settle = () =>
 
 const ALL = [PACK, PACK_DE_FR, WHISPER_SMALL, WHISPER_TURBO];
 
-function renderModels(models: readonly ModelInfo[] = ALL) {
+function renderModels(
+  models: readonly ModelInfo[] = ALL,
+  options: { recheckLimitMs?: number } = {},
+) {
   const backend = fakeModelBackend(models);
   const bus = fakeEventBus();
   const utils = render(
@@ -98,6 +113,7 @@ function renderModels(models: readonly ModelInfo[] = ALL) {
       remove={backend.remove}
       eventListener={bus.listen}
       recheckMs={5}
+      {...options}
     />,
   );
   const emit = (name: string, payload: unknown) =>
@@ -522,6 +538,370 @@ describe("Models panel download (FR-1.2 / T3.19)", () => {
   });
 });
 
+/** Long enough for several rechecks at `recheckMs={5}`. */
+const severalRechecks = () =>
+  act(() => new Promise<void>((resolve) => setTimeout(resolve, 60)));
+
+describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => {
+  it("fr_1_2_a_download_that_is_already_running_is_shown_when_the_panel_opens", async () => {
+    const { backend, progress } = renderModels([
+      downloading(PACK),
+      PACK_DE_FR,
+      WHISPER_SMALL,
+    ]);
+    const pack = await row(PACK);
+
+    // No progress event yet: the bar has no value to show.
+    const adopted = bar(pack, PACK);
+    expect(adopted).not.toHaveAttribute("aria-valuenow");
+    expect(adopted).not.toHaveAttribute("value");
+    expect(pack).toHaveTextContent("Downloading…");
+    expect(pack).not.toHaveTextContent("%");
+    expect(within(pack).getByText("Not installed")).toBeInTheDocument();
+    expect(button(pack, `Cancel download of ${PACK.label}`)).toBeEnabled();
+    expect(
+      within(pack).queryByRole("button", { name: `Download ${PACK.label}` }),
+    ).toBeNull();
+    // One download at a time holds for a download from elsewhere too.
+    expect(
+      button(await row(WHISPER_SMALL), `Download ${WHISPER_SMALL.label}`),
+    ).toBeDisabled();
+    expect(backend.download).not.toHaveBeenCalled();
+
+    await progress(PACK.id, 400, 1000);
+    expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "40");
+    expect(pack).toHaveTextContent("40%");
+    expect(pack).not.toHaveTextContent("Downloading…");
+  });
+
+  it("fr_1_2_an_adopted_download_is_seen_to_finish_without_any_progress_event", async () => {
+    const { backend } = renderModels([downloading(PACK), WHISPER_SMALL]);
+    const pack = await row(PACK);
+    expect(bar(pack, PACK)).toBeInTheDocument();
+
+    // It was being verified when the panel opened: no event will come.
+    backend.setInstalled(PACK.id, true);
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      button(await row(WHISPER_SMALL), `Download ${WHISPER_SMALL.label}`),
+    ).toBeEnabled();
+  });
+
+  it("fr_1_2_an_adopted_download_can_be_cancelled", async () => {
+    const { backend } = renderModels([downloading(PACK), WHISPER_SMALL]);
+    const pack = await row(PACK);
+
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await settle();
+    expect(backend.cancel).toHaveBeenCalledExactlyOnceWith(PACK.id);
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(button(pack, `Download ${PACK.label}`)).toBeEnabled();
+    await severalRechecks();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("fr_1_2_an_installed_model_is_never_adopted_as_a_download", async () => {
+    // The download task has promoted the file and is about to end.
+    renderModels([downloading(installed(PACK)), WHISPER_SMALL]);
+    const pack = await row(PACK);
+    expect(within(pack).getByText("Installed")).toBeInTheDocument();
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(
+      button(await row(WHISPER_SMALL), `Download ${WHISPER_SMALL.label}`),
+    ).toBeEnabled();
+  });
+
+  it("fr_1_2_a_refused_download_that_is_already_running_is_adopted_not_failed", async () => {
+    const { backend, progress } = renderModels();
+    const pack = await row(PACK);
+    // Another window started it after this panel read the list.
+    backend.setDownloading(PACK.id, true);
+    backend.download.mockRejectedValueOnce(
+      apiError(
+        "ASR-LOAD",
+        "model download already active: tinyasr-en-es-it-pt",
+      ),
+    );
+
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await settle();
+    await severalRechecks();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(bar(pack, PACK)).not.toHaveAttribute("aria-valuenow");
+    expect(pack).toHaveTextContent("Downloading…");
+    expect(button(pack, `Cancel download of ${PACK.label}`)).toBeEnabled();
+    expect(backend.download).toHaveBeenCalledTimes(1);
+
+    await progress(PACK.id, 900, 1000);
+    expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "90");
+    backend.setInstalled(PACK.id, true);
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+  });
+
+  it("fr_1_2_a_refused_download_of_a_model_that_got_installed_is_not_a_failure", async () => {
+    const { backend } = renderModels();
+    const pack = await row(PACK);
+    backend.setInstalled(PACK.id, true);
+    backend.download.mockRejectedValueOnce(apiError("ASR-LOAD", "refused"));
+
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+  });
+
+  it("fr_1_2_a_refused_download_still_fails_when_the_list_cannot_be_read", async () => {
+    const { backend } = renderModels();
+    const pack = await row(PACK);
+    backend.download.mockRejectedValueOnce(apiError("ASR-LOAD", "refused"));
+    backend.list.mockRejectedValueOnce(apiError("DB-IO", "busy"));
+
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    const alert = await within(pack).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed (ASR-LOAD)");
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+  });
+});
+
+describe("Models panel cancel and install race (FR-1.2 / T3.19)", () => {
+  it("fr_1_2_a_cancel_that_lost_to_the_install_shows_the_model_installed", async () => {
+    const { backend, progress } = renderModels();
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 1000, 1000);
+    // The rename won: the cancel found nothing left to stop.
+    backend.cancel.mockImplementationOnce(async (id: string) =>
+      backend.setInstalled(id, true),
+    );
+
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+    expect(within(pack).queryByText("Not installed")).toBeNull();
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(button(pack, `Delete ${PACK.label}`)).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("fr_1_2_a_failed_cancel_of_a_download_that_finished_shows_the_model_installed", async () => {
+    const { backend } = renderModels();
+    const pack = await startDownload(PACK);
+    backend.cancel.mockImplementationOnce(async (id: string) => {
+      backend.setInstalled(id, true);
+      throw apiError("ASR-LOAD", "cannot remove /Users/someone/models/x.part");
+    });
+
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await waitFor(() =>
+      expect(within(pack).getByText("Installed")).toBeInTheDocument(),
+    );
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(
+      within(pack).queryByRole("button", {
+        name: `Cancel download of ${PACK.label}`,
+      }),
+    ).toBeNull();
+  });
+
+  it("fr_1_2_rechecks_stop_once_a_download_is_cancelled", async () => {
+    const { backend } = renderModels();
+    const pack = await startDownload(PACK);
+    backend.cancel.mockRejectedValueOnce(apiError("DB-IO", "lock failed"));
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await within(pack).findByRole("alert");
+
+    // Stop the rechecks of the running download from counting.
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await settle();
+    await severalRechecks();
+    const listed = backend.list.mock.calls.length;
+    await severalRechecks();
+    expect(backend.list).toHaveBeenCalledTimes(listed);
+    expect(backend.cancel).toHaveBeenCalledTimes(2);
+    expect(button(pack, `Download ${PACK.label}`)).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("fr_1_2_a_cancel_in_flight_is_not_mistaken_for_a_download_that_died", async () => {
+    const { backend } = renderModels();
+    const pack = await startDownload(PACK);
+    let finishCancel = () => {};
+    backend.cancel.mockImplementationOnce(async (id: string) => {
+      // The backend stops reporting the download while it cleans up.
+      backend.setDownloading(id, false);
+      await new Promise<void>((resolve) => {
+        finishCancel = resolve;
+      });
+    });
+
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await severalRechecks();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => finishCancel());
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button(pack, `Download ${PACK.label}`)).toBeEnabled();
+  });
+});
+
+describe("Models panel and a download that ends without a word (FR-1.2 / T3.19)", () => {
+  it("fr_1_2_a_download_the_backend_no_longer_has_fails_without_a_code", async () => {
+    const { backend, progress } = renderModels();
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 1000, 1000);
+    expect(pack).toHaveTextContent("Finishing…");
+
+    // Its task ended without installing the model and without `app:error`.
+    backend.setDownloading(PACK.id, false);
+    const alert = await within(pack).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed");
+    expect(alert).not.toHaveTextContent("(");
+    expect(pack).not.toHaveTextContent("Finishing…");
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(within(pack).getByText("Not installed")).toBeInTheDocument();
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+    expect(
+      button(await row(WHISPER_SMALL), `Download ${WHISPER_SMALL.label}`),
+    ).toBeEnabled();
+
+    // The rechecks have stopped.
+    const listed = backend.list.mock.calls.length;
+    await severalRechecks();
+    expect(backend.list).toHaveBeenCalledTimes(listed);
+  });
+
+  it("fr_1_2_a_download_that_died_before_all_bytes_arrived_fails_too", async () => {
+    const { backend, progress } = renderModels();
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 300, 1000);
+
+    backend.setDownloading(PACK.id, false);
+    const alert = await within(pack).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed");
+    expect(alert).not.toHaveTextContent("(");
+  });
+
+  it("fr_1_2_the_failure_event_that_follows_the_end_of_the_task_still_names_its_code", async () => {
+    vi.useFakeTimers();
+    const oneRecheck = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(5);
+      });
+    const { backend, emit, progress } = renderModels();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const pack = screen.getByRole("listitem", { name: PACK.label });
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await oneRecheck();
+    await progress(PACK.id, 1000, 1000);
+
+    // The backend releases the download just before it reports the failure:
+    // one recheck that misses it is not yet the end.
+    backend.setDownloading(PACK.id, false);
+    await oneRecheck();
+    expect(within(pack).queryByRole("alert")).toBeNull();
+    expect(pack).toHaveTextContent("Finishing…");
+
+    await emit("app:error", {
+      code: "ASR-LOAD",
+      message: "checksum mismatch",
+      recoverable: true,
+    });
+    await oneRecheck();
+    await oneRecheck();
+    expect(within(pack).getByRole("alert")).toHaveTextContent(
+      "Download failed (ASR-LOAD)",
+    );
+  });
+
+  it("fr_1_2_two_rechecks_in_a_row_without_the_download_end_it", async () => {
+    vi.useFakeTimers();
+    const oneRecheck = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(5);
+      });
+    const { backend } = renderModels();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const pack = screen.getByRole("listitem", { name: PACK.label });
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await oneRecheck();
+
+    // Missing once, then back: the count starts again.
+    backend.setDownloading(PACK.id, false);
+    await oneRecheck();
+    backend.setDownloading(PACK.id, true);
+    await oneRecheck();
+    backend.setDownloading(PACK.id, false);
+    await oneRecheck();
+    expect(within(pack).queryByRole("alert")).toBeNull();
+
+    await oneRecheck();
+    expect(within(pack).getByRole("alert")).toHaveTextContent(/^Download failed$/);
+  });
+
+  it("fr_1_2_a_model_that_left_the_list_ends_its_download", async () => {
+    const { backend } = renderModels();
+    const pack = await startDownload(PACK);
+    const small = await row(WHISPER_SMALL);
+    expect(button(small, `Download ${WHISPER_SMALL.label}`)).toBeDisabled();
+
+    backend.list.mockResolvedValue([WHISPER_SMALL]);
+    await waitFor(() =>
+      expect(button(small, `Download ${WHISPER_SMALL.label}`)).toBeEnabled(),
+    );
+    expect(pack).not.toBeInTheDocument();
+  });
+
+  it("fr_1_2_rechecks_that_are_never_answered_give_up_after_the_limit", async () => {
+    const { backend, progress } = renderModels(ALL, { recheckLimitMs: 40 });
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 1000, 1000);
+    backend.list.mockRejectedValue(apiError("DB-IO", "models directory busy"));
+    const listed = backend.list.mock.calls.length;
+
+    const alert = await within(pack).findByRole("alert");
+    expect(alert).toHaveTextContent("Download failed");
+    expect(alert).not.toHaveTextContent("(");
+    expect(pack).not.toHaveTextContent("Finishing…");
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+    // 40 ms of rechecks every 5 ms, not one more.
+    const rechecks = backend.list.mock.calls.length - listed;
+    expect(rechecks).toBeGreaterThanOrEqual(8);
+    expect(rechecks).toBeLessThanOrEqual(9);
+    await severalRechecks();
+    expect(backend.list.mock.calls.length - listed).toBe(rechecks);
+  });
+
+  it("fr_1_2_an_answered_recheck_starts_the_limit_again", async () => {
+    const { backend, progress } = renderModels(ALL, { recheckLimitMs: 40 });
+    const pack = await startDownload(PACK);
+    await progress(PACK.id, 1000, 1000);
+    // Fewer unanswered rechecks in a row than the limit allows, many times.
+    let call = 0;
+    const answer = backend.list.getMockImplementation()!;
+    backend.list.mockImplementation(async () => {
+      call += 1;
+      if (call % 4 !== 0) throw apiError("DB-IO", "models directory busy");
+      return answer();
+    });
+    await waitFor(() => expect(call).toBeGreaterThan(40), { timeout: 5_000 });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(pack).toHaveTextContent("Finishing…");
+  });
+});
+
 describe("Models panel delete (FR-1.2 / T3.19)", () => {
   it("fr_1_2_delete_asks_for_confirmation_and_keep_changes_nothing", async () => {
     const { backend } = renderModels([installed(PACK), WHISPER_SMALL]);
@@ -583,6 +963,79 @@ describe("Models panel delete (FR-1.2 / T3.19)", () => {
     expect(alert).not.toHaveTextContent("someone");
     expect(within(pack).getByText("Installed")).toBeInTheDocument();
     expect(button(pack, `Delete ${PACK.label}`)).toBeEnabled();
+  });
+});
+
+describe("Models panel delete keeps keyboard focus (FR-1.2 / T3.19)", () => {
+  /** Press a button the way a keyboard does: it has the focus. */
+  const press = (target: HTMLElement) => {
+    target.focus();
+    fireEvent.click(target);
+  };
+
+  it("fr_1_2_asking_to_delete_moves_focus_to_confirm_delete", async () => {
+    renderModels([installed(PACK), WHISPER_SMALL]);
+    const pack = await row(PACK);
+
+    press(button(pack, `Delete ${PACK.label}`));
+    expect(button(pack, "Confirm delete")).toHaveFocus();
+  });
+
+  it("fr_1_2_keep_model_returns_focus_to_the_delete_button", async () => {
+    renderModels([installed(PACK), WHISPER_SMALL]);
+    const pack = await row(PACK);
+    press(button(pack, `Delete ${PACK.label}`));
+
+    press(button(pack, "Keep model"));
+    expect(button(pack, `Delete ${PACK.label}`)).toHaveFocus();
+  });
+
+  it("fr_1_2_a_confirmed_delete_leaves_focus_on_the_download_button", async () => {
+    renderModels([installed(PACK), WHISPER_SMALL]);
+    const pack = await row(PACK);
+    press(button(pack, `Delete ${PACK.label}`));
+
+    press(button(pack, "Confirm delete"));
+    await waitFor(() =>
+      expect(within(pack).getByText("Not installed")).toBeInTheDocument(),
+    );
+    expect(button(pack, `Download ${PACK.label}`)).toHaveFocus();
+  });
+
+  it("fr_1_2_a_failed_delete_leaves_focus_on_the_delete_button", async () => {
+    const { backend } = renderModels([installed(PACK)]);
+    backend.remove.mockRejectedValueOnce(apiError("ASR-LOAD", "refused"));
+    const pack = await row(PACK);
+    press(button(pack, `Delete ${PACK.label}`));
+
+    press(button(pack, "Confirm delete"));
+    await within(pack).findByRole("alert");
+    expect(button(pack, `Delete ${PACK.label}`)).toHaveFocus();
+  });
+
+  it("fr_1_2_focus_that_moved_on_during_a_delete_is_left_where_it_is", async () => {
+    const { backend } = renderModels([installed(PACK), installed(WHISPER_SMALL)]);
+    let finishRemove = () => {};
+    backend.remove.mockImplementationOnce(async (id: string) => {
+      await new Promise<void>((resolve) => {
+        finishRemove = resolve;
+      });
+      backend.setInstalled(id, false);
+    });
+    const pack = await row(PACK);
+    press(button(pack, `Delete ${PACK.label}`));
+    press(button(pack, "Confirm delete"));
+
+    const elsewhere = button(
+      await row(WHISPER_SMALL),
+      `Delete ${WHISPER_SMALL.label}`,
+    );
+    elsewhere.focus();
+    await act(async () => finishRemove());
+    await waitFor(() =>
+      expect(within(pack).getByText("Not installed")).toBeInTheDocument(),
+    );
+    expect(elsewhere).toHaveFocus();
   });
 });
 

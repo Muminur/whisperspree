@@ -7,6 +7,8 @@
 //
 // CONTRACT FOR THE IMPLEMENTER (src/lib/ipc.ts)
 //   ModelInfo gains        engine: "whisper" | "tinyasr";  languages: string[]
+//                          downloading: boolean (always sent: a download of
+//                          the model is running, started from any window)
 //   Settings["asr"] gains  localEngine: "tinyasr" | "whisper"
 //   updateSettings accepts a nested partial patch ({ asr: { localEngine } }),
 //   because `update_settings` deep-merges; a full `asr` object must not be
@@ -37,6 +39,7 @@ const modelInfoContract: Assert<
       path?: string;
       engine: "whisper" | "tinyasr";
       languages: string[];
+      downloading: boolean;
     }
   >
 > = true;
@@ -66,12 +69,14 @@ const TINYASR_PACK: ModelInfo = {
   installed: false,
   engine: "tinyasr",
   languages: ["en", "es", "it", "pt"],
+  downloading: false,
 };
 
 describe("T3.19 model and speech-engine TypeScript contract", () => {
-  it("t3_19_model_info_carries_engine_and_languages", () => {
+  it("t3_19_model_info_carries_engine_languages_and_downloading", () => {
     expect(modelInfoContract).toBe(true);
     expect(Object.keys(TINYASR_PACK).sort()).toEqual([
+      "downloading",
       "engine",
       "id",
       "installed",
@@ -95,6 +100,13 @@ describe("T3.19 model and speech-engine TypeScript contract", () => {
       engine: "vad",
     };
     expect(hidden.id).toBe(TINYASR_PACK.id);
+  });
+
+  it("t3_19_model_info_requires_downloading_at_compile_time", () => {
+    const { downloading: _downloading, ...withoutFlag } = TINYASR_PACK;
+    // @ts-expect-error the backend always sends `downloading`.
+    const incomplete: ModelInfo = withoutFlag;
+    expect(incomplete.id).toBe(TINYASR_PACK.id);
   });
 
   it("t3_19_settings_reject_an_unknown_local_engine_at_compile_time", () => {
