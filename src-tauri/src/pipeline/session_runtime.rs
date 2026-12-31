@@ -9,8 +9,8 @@ use super::{
     session::warn_emit,
     session_pump::{CapturePoller, FrameGate},
     session_task::{LiveCaptureSession, SessionTask, SessionTaskEvent},
-    ContextDetector, CoordinatorRuntime, DictationRuntime, Microphone, SessionEventSink,
-    SessionState,
+    ContextDetector, CoordinatorRuntime, DictationRuntime, Microphone, PendingStop,
+    SessionEventSink, SessionState,
 };
 use crate::{
     asr::{
@@ -183,6 +183,13 @@ where
 
     pub fn set_event_sink(&mut self, sink: Arc<dyn SessionEventSink>) {
         self.sink = Some(sink);
+    }
+
+    /// The flag a cancel request raises before it is queued. A `stop` that
+    /// waits for the recognizer reads it, because the request itself is only
+    /// read after that `stop` has returned.
+    pub fn set_cancel_signal(&mut self, requested: Arc<AtomicBool>) {
+        self.cancel_requested = Some(requested);
     }
 
     pub fn start(&mut self) -> Result<(), Error> {
@@ -649,7 +656,7 @@ impl SessionRuntime {
             .spawn(move || {
                 let mut session = build();
                 match &mut session {
-                    Ok(session) => session.cancel_requested = Some(requested),
+                    Ok(session) => session.set_cancel_signal(requested),
                     Err(error) => {
                         tracing::error!(code = %error.code(), %error, "dictation is unavailable");
                     }
@@ -676,13 +683,19 @@ impl SessionRuntime {
     }
 
     fn call(&self, command: fn(Sender<Result<(), Error>>) -> Command) -> Result<(), Error> {
+        self.request(command)()
+    }
+
+    /// Queues `command` now; the returned closure waits for its result.
+    fn request(&self, command: fn(Sender<Result<(), Error>>) -> Command) -> PendingStop {
         let (reply, result) = mpsc::channel();
-        self.commands
-            .send(command(reply))
-            .map_err(|_| Error::DbIo("session runtime thread stopped".into()))?;
-        result
-            .recv()
-            .map_err(|_| Error::DbIo("session runtime reply dropped".into()))?
+        let queued = self.commands.send(command(reply));
+        Box::new(move || {
+            queued.map_err(|_| Error::DbIo("session runtime thread stopped".into()))?;
+            result
+                .recv()
+                .map_err(|_| Error::DbIo("session runtime reply dropped".into()))?
+        })
     }
 }
 
@@ -721,6 +734,9 @@ impl DictationRuntime for SessionRuntime {
     }
     fn stop_dictation(&self) -> Result<(), Error> {
         self.call(Command::Stop)
+    }
+    fn stop_dictation_queued(&self) -> PendingStop {
+        self.request(Command::Stop)
     }
     fn cancel_dictation(&self) -> Result<(), Error> {
         // The session thread may be waiting for a recognizer to finish and

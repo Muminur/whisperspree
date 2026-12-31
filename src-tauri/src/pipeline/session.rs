@@ -95,12 +95,25 @@ pub trait Microphone {
     fn close(&mut self) -> Result<(), Error>;
 }
 
+/// Waits for a stop that [`DictationRuntime::stop_dictation_queued`] requested.
+pub type PendingStop = Box<dyn FnOnce() -> Result<(), Error> + Send>;
+
 /// Synchronous control boundary shared by hotkeys, tray actions, and §9.1 IPC.
 /// Implementations serialize all calls onto the one session owner; they never
 /// run inside CPAL's callback.
 pub trait DictationRuntime: Send + Sync {
     fn start_dictation(&self) -> Result<(), Error>;
     fn stop_dictation(&self) -> Result<(), Error>;
+    /// Requests a stop and returns before it has ended; the returned closure
+    /// waits for its result. The stop takes its place behind every request
+    /// made before this call and ahead of every request made after it, so a
+    /// caller that must keep serving requests (a cancel for the session that
+    /// is finishing) can do so without changing their order. A runtime that
+    /// cannot split a stop runs it here.
+    fn stop_dictation_queued(&self) -> PendingStop {
+        let stopped = self.stop_dictation();
+        Box::new(move || stopped)
+    }
     fn cancel_dictation(&self) -> Result<(), Error>;
     /// Silently discard an accidental sub-200 ms tap. Idle runtimes treat this
     /// as a no-op; active runtimes close the session without publishing a user
