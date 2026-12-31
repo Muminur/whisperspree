@@ -72,6 +72,9 @@ struct ActiveSession<R, G> {
     mode: EngineMode,
     /// Final segments of the utterance, for the voice commands.
     segments: Vec<String>,
+    /// Cancelled while finalizing: a result the recognizer still delivered
+    /// is not published.
+    cancelled: bool,
 }
 
 impl<R, G> ActiveSession<R, G> {
@@ -366,6 +369,7 @@ where
             id: id.clone(),
             mode,
             segments: Vec::new(),
+            cancelled: false,
         })
     }
 
@@ -422,7 +426,11 @@ where
             tokio::pin!(stop);
             loop {
                 tokio::select! {
-                    finished = &mut stop => break Some(finished.map(|_| ())),
+                    // A recognizer that finishes between two looks at the
+                    // flag must not get a cancelled dictation typed.
+                    finished = &mut stop => {
+                        break (!cancel_requested()).then(|| finished.map(|_| ()));
+                    }
                     () = tokio::time::sleep(POLL_INTERVAL) => {
                         if cancel_requested() {
                             break None;
@@ -432,6 +440,7 @@ where
             }
         });
         if finished.is_none() {
+            current.cancelled = true;
             let cancelled = self.executor.block_on(current.session.cancel());
             warn_emit(cancelled, "cancelling a finalizing session failed");
         }
@@ -534,6 +543,9 @@ where
         let mut drained = Drained::default();
         while let Ok(event) = current.events.try_recv() {
             match &event {
+                SessionTaskEvent::Final(_) | SessionTaskEvent::SilenceOnly if current.cancelled => {
+                    continue;
+                }
                 SessionTaskEvent::SilenceOnly => drained.silence_only = true,
                 SessionTaskEvent::Final(transcript) => {
                     drained.final_text = Some(transcript.text.clone());
