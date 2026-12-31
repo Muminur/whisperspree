@@ -377,7 +377,11 @@ impl TinyBackend for Tiny {
             all_zeros: pcm.iter().all(|sample| *sample == 0.0),
         });
         self.samples += pcm.len();
-        if self.script.push_fails_at.is_some_and(|at| at <= self.samples) {
+        if self
+            .script
+            .push_fails_at
+            .is_some_and(|at| at <= self.samples)
+        {
             return Err(Error::AsrLoad("double: the model died".into()));
         }
         let mut events = Vec::new();
@@ -2136,7 +2140,10 @@ fn t3_19_a_tinyasr_model_that_dies_while_listening_ends_the_session_in_error_the
         "{log:?}"
     );
     assert_eq!(world.count("silence"), 0, "{log:?}");
-    assert!(!log.iter().any(|line| line.starts_with("final ")), "{log:?}");
+    assert!(
+        !log.iter().any(|line| line.starts_with("final ")),
+        "{log:?}"
+    );
     assert!(world.injected().is_empty(), "a cut-off dictation was typed");
 
     // The next dictation gets a new engine and works.

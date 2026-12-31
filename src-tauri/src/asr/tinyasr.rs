@@ -9,6 +9,7 @@
 use super::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer};
 use crate::{error::Error, ipc::events::WordTiming};
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -49,11 +50,16 @@ pub enum TinyEvent {
     },
 }
 
-/// The installed model files of one language pack.
+/// The installed model files of one language pack, with the SHA-256 each must
+/// have. The download checksum does not protect a file that is replaced
+/// afterwards, so [`RealBackend`] checks the bytes again before it parses
+/// them and refuses a file without an expected checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TinyFiles {
     pub asr: PathBuf,
     pub vad: PathBuf,
+    pub asr_sha256: Option<String>,
+    pub vad_sha256: Option<String>,
 }
 
 /// The model-owning boundary. It is created on the caller's thread and from
@@ -61,8 +67,7 @@ pub struct TinyFiles {
 /// initiate a network request: models are installed by `ModelManager`.
 pub trait TinyBackend: Send + 'static {
     /// Loads the model files and opens one session; returns the language code in use.
-    fn open(&mut self, asr: &Path, vad: &Path, lang: &str, threads: usize)
-        -> Result<String, Error>;
+    fn open(&mut self, files: &TinyFiles, lang: &str, threads: usize) -> Result<String, Error>;
     /// An error means the model is gone: the session then fails as a whole.
     fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error>;
     fn finish(&mut self) -> Result<Vec<TinyEvent>, Error>;
@@ -200,9 +205,9 @@ impl SpeechRecognizer for TinyAsrEngine {
             generation: self.generation,
             reply,
         })?;
-        finished.await.map_err(|_| {
-            Error::AsrLoad("tinyasr session ended before it was finalized".into())
-        })?
+        finished
+            .await
+            .map_err(|_| Error::AsrLoad("tinyasr session ended before it was finalized".into()))?
     }
 
     async fn abort(&mut self) {
@@ -389,7 +394,7 @@ impl Worker {
         let started = Instant::now();
         let language = self
             .backend
-            .open(&files.asr, &files.vad, language, threads)
+            .open(files, language, threads)
             .inspect_err(|error| {
                 tracing::warn!(code = error.code(), "tinyasr session did not open");
             })?;
@@ -581,26 +586,21 @@ impl RealBackend {
             calls
         });
         let (reply, answer) = std_mpsc::channel();
-        let sent = calls.send(call(reply)).is_ok();
-        if !sent {
+        let answered = calls
+            .send(call(reply))
+            .ok()
+            .and_then(|()| answer.recv().ok());
+        if answered.is_none() {
+            // Dropping the sender ends a thread that is still there.
             self.calls = None;
         }
-        answer.recv().map_err(|_| model_stopped())
+        answered.ok_or_else(model_stopped)
     }
 }
 
 impl TinyBackend for RealBackend {
-    fn open(
-        &mut self,
-        asr: &Path,
-        vad: &Path,
-        lang: &str,
-        threads: usize,
-    ) -> Result<String, Error> {
-        let files = TinyFiles {
-            asr: asr.to_path_buf(),
-            vad: vad.to_path_buf(),
-        };
+    fn open(&mut self, files: &TinyFiles, lang: &str, threads: usize) -> Result<String, Error> {
+        let files = files.clone();
         let lang = lang.to_owned();
         self.ask(|reply| Call::Open {
             files,
@@ -636,14 +636,22 @@ fn model_stopped() -> Error {
 fn serve_models(cache: &ModelCache, queue: &std_mpsc::Receiver<Call>) {
     let mut next = queue.recv().ok();
     while let Some(call) = next.take() {
-        // Without an open session only `Open` means anything; the other calls
-        // drop their reply channel, which the caller reads as a failed model.
-        if let Call::Open {
-            files,
-            lang,
-            threads,
-            reply,
-        } = call
+        // Without an open session only `Open` means anything. Any other call
+        // is dropped here, before the next one is awaited: its caller waits
+        // on the reply channel inside it and reads the drop as a failed model.
+        let (files, lang, threads, reply) = match call {
+            Call::Open {
+                files,
+                lang,
+                threads,
+                reply,
+            } => (files, lang, threads, reply),
+            other => {
+                drop(other);
+                next = queue.recv().ok();
+                continue;
+            }
+        };
         {
             match load_models(cache, &files, threads) {
                 Err(error) => drop(reply.send(Err(error))),
@@ -679,8 +687,10 @@ fn serve_session(
     }
 }
 
-/// The cached models for `files`, loaded again only when the files or the
-/// thread count change.
+/// The cached models for `files`, loaded again only when the paths, the
+/// expected checksums or the thread count change. The files are read and
+/// verified once: a file replaced while the app runs is not read again, so it
+/// has no effect until the next launch, where it is verified.
 fn load_models(
     cache: &ModelCache,
     files: &TinyFiles,
@@ -700,12 +710,49 @@ fn load_models(
             "no installed tinyasr language pack".into(),
         ));
     }
-    let mut models = ::tinyasr::Models::load_file(&files.asr, &files.vad)
-        .map_err(|error| Error::AsrLoad(format!("loading tinyasr model: {error}")))?;
+    let started = Instant::now();
+    let asr = read_verified(&files.asr, files.asr_sha256.as_deref(), "language pack")?;
+    let vad = read_verified(
+        &files.vad,
+        files.vad_sha256.as_deref(),
+        "voice-activity model",
+    )?;
+    let verify_ms = started.elapsed().as_millis() as u64;
+    // The library parses exactly the bytes that were verified.
+    let mut models = ::tinyasr::Models::load(::tinyasr::Files {
+        asr: &asr,
+        vad: &vad,
+    })
+    .map_err(|error| Error::AsrLoad(format!("loading tinyasr model: {error}")))?;
+    tracing::debug!(
+        verify_ms,
+        load_ms = started.elapsed().as_millis() as u64,
+        "tinyasr models verified and loaded"
+    );
     models.set_threads(threads);
     let models = Arc::new(models);
     *cached = Some((files.clone(), threads, Arc::clone(&models)));
     Ok(models)
+}
+
+/// The bytes of an installed model file, once they match the SHA-256 the
+/// manifest pins for it. `kind` names the file in the message; a path never
+/// appears there.
+fn read_verified(path: &Path, expected: Option<&str>, kind: &str) -> Result<Vec<u8>, Error> {
+    let refused = |reason: &str| {
+        let error = Error::AsrLoad(format!("the installed tinyasr {kind} {reason}"));
+        tracing::warn!(code = error.code(), "tinyasr model file refused");
+        error
+    };
+    let Some(expected) = expected else {
+        return Err(refused("has no expected checksum"));
+    };
+    let bytes = std::fs::read(path).map_err(|_| refused("cannot be read"))?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(refused("does not match its checksum"));
+    }
+    Ok(bytes)
 }
 
 fn tiny_events(events: Vec<::tinyasr::Event>) -> Vec<TinyEvent> {
@@ -733,4 +780,63 @@ fn tiny_events(events: Vec<::tinyasr::Event>) -> Vec<TinyEvent> {
             ::tinyasr::Event::Eou { .. } => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_word(text: &str, start: f32, end: f32, join: bool) -> ::tinyasr::Word {
+        ::tinyasr::Word {
+            text: text.to_owned(),
+            start,
+            end,
+            join,
+        }
+    }
+
+    fn word(text: &str, start_s: f32, end_s: f32, join: bool) -> TinyWord {
+        TinyWord {
+            text: text.to_owned(),
+            start_s,
+            end_s,
+            join,
+        }
+    }
+
+    #[test]
+    fn model_events_keep_their_order_and_words_and_diagnostics_are_dropped() {
+        let events = vec![
+            ::tinyasr::Event::Partial {
+                open: vec![model_word("hel", 0.0, 0.25, false)],
+                tail: vec![model_word("lo", 0.25, 0.5, true)],
+            },
+            ::tinyasr::Event::Eou { at: 0.5, p: 0.9 },
+            ::tinyasr::Event::Commit(vec![
+                model_word("hello", 0.0, 0.5, false),
+                model_word(",", 0.5, 0.5, true),
+            ]),
+            ::tinyasr::Event::Replace(vec![model_word("Hello", 0.0, 0.5, false)]),
+            ::tinyasr::Event::Commit(Vec::new()),
+        ];
+
+        assert_eq!(
+            tiny_events(events),
+            [
+                TinyEvent::Partial {
+                    open: vec![word("hel", 0.0, 0.25, false)],
+                    tail: vec![word("lo", 0.25, 0.5, true)],
+                },
+                TinyEvent::Commit(vec![
+                    word("hello", 0.0, 0.5, false),
+                    word(",", 0.5, 0.5, true),
+                ]),
+                TinyEvent::Replace(vec![word("Hello", 0.0, 0.5, false)]),
+                TinyEvent::Commit(Vec::new()),
+            ]
+        );
+        assert_eq!(tiny_events(Vec::new()), []);
+        let only_diagnostics = vec![::tinyasr::Event::Eou { at: 1.0, p: 0.1 }];
+        assert_eq!(tiny_events(only_diagnostics), []);
+    }
 }

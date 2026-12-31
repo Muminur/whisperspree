@@ -242,12 +242,24 @@ pub fn resolve_tiny_pack(settings: &Settings, models: &ModelManager) -> Result<T
             .is_ok_and(|details| details.engine == ModelEngine::Vad)
     });
     let vad = vad.ok_or_else(|| missing(&"the pack names no voice-activity model"))?;
+    // What the installed file must be: checked again when it is loaded.
+    let vad_sha256 = models
+        .manifest()
+        .models
+        .iter()
+        .find(|model| model.id == *vad);
+    let vad_sha256 = vad_sha256.and_then(|model| model.unpacked_sha256.clone());
     let vad = models
         .resolve_installed(vad)
         .map_err(|error| missing(&error))?;
     Ok(TinyPack {
         id: pack.id.clone(),
-        files: TinyFiles { asr, vad },
+        files: TinyFiles {
+            asr,
+            vad,
+            asr_sha256: pack.unpacked_sha256.clone(),
+            vad_sha256,
+        },
         language,
     })
 }
