@@ -9,7 +9,7 @@ use super::{
     mode::{resolve_mode, EngineMode, ModeAvailability},
     model_manager::{ModelEngine, ModelManager},
     tiny_models::{normalize_lang, pack_for},
-    tinyasr::{TinyAsrEngine, TinyBackend, TinyFiles},
+    tinyasr::{TinyAsrEngine, TinyBackend, TinyFiles, TinyLimits},
     AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer,
 };
 use crate::{
@@ -345,6 +345,7 @@ pub struct InstalledEngines<D, S, B> {
     decoders: DecoderCache<D>,
     load: LoadDecoder<D>,
     tiny_backend: NewTinyBackend<B>,
+    tiny_limits: TinyLimits,
 }
 
 impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngines<D, S, B> {
@@ -366,7 +367,14 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
             decoders: DecoderCache::default(),
             load: Box::new(load),
             tiny_backend: Box::new(tiny_backend),
+            tiny_limits: TinyLimits::default(),
         }
+    }
+
+    /// Other bounds for the tinyasr engines built from now on; tests shorten
+    /// them, production keeps [`TinyLimits::default`].
+    pub fn set_tiny_limits(&mut self, limits: TinyLimits) {
+        self.tiny_limits = limits;
     }
 
     fn local_files(&self, kind: LocalKind, settings: &Settings) -> Result<LocalFiles, Error> {
@@ -453,7 +461,8 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
             // The pack is loaded by the engine's `start`, off this thread.
             LocalFiles::Tiny(pack) => {
                 let backend = (self.tiny_backend)();
-                let engine = TinyAsrEngine::new(backend, pack.files, tiny_thread_count());
+                let (threads, limits) = (tiny_thread_count(), self.tiny_limits);
+                let engine = TinyAsrEngine::with_limits(backend, pack.files, threads, limits);
                 let config = AsrConfig {
                     language: Some(pack.language),
                     ..AsrConfig::local(pack.id)

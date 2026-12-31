@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc as std_mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -74,6 +74,46 @@ pub trait TinyBackend: Send + 'static {
     fn close(&mut self);
 }
 
+/// How long the engine waits for the model and how much audio it holds for
+/// it. Production uses [`TinyLimits::default`]; tests shorten the bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TinyLimits {
+    /// `finalize` gives up after this long plus `finalize_audio_factor` times
+    /// the audio the model has not processed yet.
+    pub finalize_base: Duration,
+    pub finalize_audio_factor: u32,
+    /// More unprocessed audio than this fails the session: the model does
+    /// not keep up, and the queue must not grow without limit.
+    pub max_queued_audio: Duration,
+}
+
+impl Default for TinyLimits {
+    /// The model decodes at 0.3 to 0.5 times real time on a desktop CPU and
+    /// `finish` takes up to 1.3 s there. Twice the queued audio plus 5 s
+    /// leaves a slow machine a fourfold margin before it is taken for a hung
+    /// model. The queue holds a whole EC-1.1 replay (30 s) plus what is said
+    /// while a model at real-time speed works through it (another 30 s), so
+    /// `finalize` never waits longer than 125 s.
+    fn default() -> Self {
+        Self {
+            finalize_base: Duration::from_secs(5),
+            finalize_audio_factor: 2,
+            max_queued_audio: Duration::from_secs(60),
+        }
+    }
+}
+
+impl TinyLimits {
+    /// How long `finalize` may take with `queued_samples` still unprocessed.
+    pub fn finalize_bound(&self, queued_samples: u64) -> Duration {
+        self.finalize_base + audio_duration(queued_samples) * self.finalize_audio_factor
+    }
+}
+
+fn audio_duration(samples: u64) -> Duration {
+    Duration::from_micros(samples * 1_000 / SAMPLES_PER_MS as u64)
+}
+
 enum Command {
     Start {
         generation: u64,
@@ -86,10 +126,12 @@ enum Command {
     Audio {
         generation: u64,
         samples: Vec<f32>,
+        queued: Arc<AtomicU64>,
     },
     Silence {
         generation: u64,
         samples: usize,
+        queued: Arc<AtomicU64>,
     },
     Finish {
         generation: u64,
@@ -108,12 +150,25 @@ pub struct TinyAsrEngine {
     generation: u64,
     files: TinyFiles,
     threads: usize,
+    limits: TinyLimits,
+    /// Samples of the current session the worker has not processed yet.
+    queued: Arc<AtomicU64>,
 }
 
 impl TinyAsrEngine {
     /// Starts the worker thread. Nothing is loaded until `start`. The thread
     /// ends when the engine is dropped; it is never joined.
     pub fn new(backend: impl TinyBackend, files: TinyFiles, threads: usize) -> Self {
+        Self::with_limits(backend, files, threads, TinyLimits::default())
+    }
+
+    /// [`Self::new`] with other bounds than production's.
+    pub fn with_limits(
+        backend: impl TinyBackend,
+        files: TinyFiles,
+        threads: usize,
+        limits: TinyLimits,
+    ) -> Self {
         let (commands, queue) = std_mpsc::channel();
         let shared = Arc::new(Shared::default());
         let worker = Worker {
@@ -134,7 +189,14 @@ impl TinyAsrEngine {
             generation: 0,
             files,
             threads,
+            limits,
+            queued: Arc::default(),
         }
+    }
+
+    /// The audio of the current session the model has not processed yet.
+    pub fn queued_audio(&self) -> Duration {
+        audio_duration(self.queued.load(Ordering::SeqCst))
     }
 
     /// Ends the current generation and returns the next one.
@@ -154,6 +216,40 @@ impl TinyAsrEngine {
             _ => Ok(()),
         }
     }
+
+    /// Queues `command`, which carries `samples` of audio or silence, unless
+    /// the session has failed or the model is too far behind.
+    fn enqueue(
+        &mut self,
+        samples: usize,
+        command: impl FnOnce(u64, Arc<AtomicU64>) -> Command,
+    ) -> Result<(), Error> {
+        self.failure()?;
+        let queued = self.queued.load(Ordering::SeqCst) + samples as u64;
+        if audio_duration(queued) > self.limits.max_queued_audio {
+            let behind = self.limits.max_queued_audio.as_secs();
+            return Err(self.give_up(Error::AsrSlow(format!(
+                "tinyasr fell more than {behind} s behind the microphone"
+            ))));
+        }
+        self.queued.fetch_add(samples as u64, Ordering::SeqCst);
+        self.send(command(self.generation, Arc::clone(&self.queued)))
+    }
+
+    /// Ends the current session as failed without waiting for the model: the
+    /// worker drops what is queued and whatever the model still returns, and
+    /// every later call of this session reports `error`.
+    fn give_up(&mut self, error: Error) -> Error {
+        tracing::warn!(
+            code = error.code(),
+            queued_ms = self.queued_audio().as_millis() as u64,
+            "tinyasr session abandoned"
+        );
+        *self.shared.failed() = Some((self.generation, error.clone()));
+        self.shared.live.fetch_add(1, Ordering::SeqCst);
+        let _ = self.commands.send(Command::Aborted);
+        error
+    }
 }
 
 fn worker_stopped() -> Error {
@@ -164,6 +260,8 @@ fn worker_stopped() -> Error {
 impl SpeechRecognizer for TinyAsrEngine {
     async fn start(&mut self, cfg: AsrConfig, tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
         let generation = self.next_generation();
+        // Audio of an earlier session is counted where that session left it.
+        self.queued = Arc::default();
         let (reply, opened) = oneshot::channel();
         self.send(Command::Start {
             generation,
@@ -177,10 +275,11 @@ impl SpeechRecognizer for TinyAsrEngine {
     }
 
     fn feed(&mut self, pcm_16k_mono: &[f32]) -> Result<(), Error> {
-        self.failure()?;
-        self.send(Command::Audio {
-            generation: self.generation,
-            samples: pcm_16k_mono.to_vec(),
+        let samples = pcm_16k_mono.to_vec();
+        self.enqueue(samples.len(), |generation, queued| Command::Audio {
+            generation,
+            samples,
+            queued,
         })
     }
 
@@ -192,22 +291,36 @@ impl SpeechRecognizer for TinyAsrEngine {
 
     /// The voice gate drops silence; the model needs it to end a sentence.
     fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
-        self.failure()?;
-        self.send(Command::Silence {
-            generation: self.generation,
-            samples: silence_ms as usize * SAMPLES_PER_MS,
+        let samples = silence_ms as usize * SAMPLES_PER_MS;
+        self.enqueue(samples, |generation, queued| Command::Silence {
+            generation,
+            samples,
+            queued,
         })
     }
 
+    /// Waits for the model to work through what is queued, but not for good:
+    /// a model that hangs or cannot keep up fails the session with `ASR-SLOW`
+    /// and is left behind, so the session thread is free again.
     async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        self.failure()?;
         let (reply, finished) = oneshot::channel();
         self.send(Command::Finish {
             generation: self.generation,
             reply,
         })?;
-        finished
-            .await
-            .map_err(|_| Error::AsrLoad("tinyasr session ended before it was finalized".into()))?
+        let bound = self
+            .limits
+            .finalize_bound(self.queued.load(Ordering::SeqCst));
+        match tokio::time::timeout(bound, finished).await {
+            Ok(finished) => finished.map_err(|_| {
+                Error::AsrLoad("tinyasr session ended before it was finalized".into())
+            })?,
+            Err(_) => Err(self.give_up(Error::AsrSlow(format!(
+                "tinyasr did not finish within {} s",
+                bound.as_secs()
+            )))),
+        }
     }
 
     async fn abort(&mut self) {
@@ -358,18 +471,26 @@ impl Worker {
                 Command::Audio {
                     generation,
                     samples,
+                    queued,
                 } => {
-                    self.push(generation, &samples);
+                    self.push(generation, &samples, &queued);
                 }
                 Command::Silence {
                     generation,
                     samples,
+                    queued,
                 } => {
                     let zeros = vec![0.0; samples.min(MAX_SLICE_SAMPLES)];
                     let mut left = samples;
-                    while left > 0 && self.push(generation, &zeros[..left.min(zeros.len())]) {
-                        left -= left.min(zeros.len());
+                    while left > 0 {
+                        let slice = &zeros[..left.min(zeros.len())];
+                        left -= slice.len();
+                        if !self.push(generation, slice, &queued) {
+                            break;
+                        }
                     }
+                    // What an ended session did not hear is off the queue too.
+                    queued.fetch_sub(left as u64, Ordering::SeqCst);
                 }
                 Command::Finish { generation, reply } => {
                     if let Some(finished) = self.finish(generation) {
@@ -418,27 +539,40 @@ impl Worker {
 
     /// Pushes `samples` in slices. False once the session is gone, aborted or
     /// failed; what the model returns after an abort is dropped.
-    fn push(&mut self, generation: u64, samples: &[f32]) -> bool {
-        for slice in samples.chunks(MAX_SLICE_SAMPLES) {
-            let Some(session) = current(&mut self.session, generation) else {
-                return false;
-            };
-            let pushed = self.backend.push(slice);
-            if !session.is_live() {
-                return false;
+    /// Every sample leaves `queued`, heard or not.
+    fn push(&mut self, generation: u64, samples: &[f32], queued: &AtomicU64) -> bool {
+        let mut left = samples.len();
+        let pushed = samples.chunks(MAX_SLICE_SAMPLES).all(|slice| {
+            let pushed = self.push_slice(generation, slice);
+            if pushed {
+                left -= slice.len();
+                queued.fetch_sub(slice.len() as u64, Ordering::SeqCst);
             }
-            match pushed {
-                Ok(events) => {
-                    session.samples += slice.len();
-                    session.apply(events);
-                }
-                Err(error) => {
-                    self.fail(generation, error);
-                    return false;
-                }
+            pushed
+        });
+        queued.fetch_sub(left as u64, Ordering::SeqCst);
+        pushed
+    }
+
+    fn push_slice(&mut self, generation: u64, slice: &[f32]) -> bool {
+        let Some(session) = current(&mut self.session, generation) else {
+            return false;
+        };
+        let pushed = self.backend.push(slice);
+        if !session.is_live() {
+            return false;
+        }
+        match pushed {
+            Ok(events) => {
+                session.samples += slice.len();
+                session.apply(events);
+                true
+            }
+            Err(error) => {
+                self.fail(generation, error);
+                false
             }
         }
-        true
     }
 
     /// `None` when there is no such session to answer for: the caller then
