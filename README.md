@@ -190,6 +190,7 @@ Limits of the tinyasr engine as it stands:
 - **No language detection.** tinyasr is given one language when a session starts. With the language set to `auto` it uses English.
 - **Output varies between runs.** The same recording can come back with different punctuation and capitals, and on longer recordings with different words.
 - **Accuracy has been measured on two short clips only.** With the real model on this repository's fixtures, on a Windows development machine: the English clip (`fixtures/f1_short.wav`) had 0 word errors in 8 words, and the Spanish clip (`fixtures/f3_es.wav`) had 2 in 11, both in the brand name.
+- **A model that stops answering ends the dictation.** When you release the key, tinyasr gets 5 seconds plus twice the audio it has not processed yet; after that, or with more than 60 seconds of audio waiting, the dictation ends with `ASR-SLOW` instead of hanging.
 - **Where it has run.** Dictation itself runs only on macOS. As of 2026-12-31 the tinyasr engine has been run with the real model only on Windows x86_64, through the opt-in test below; a run on macOS and Apple silicon has not been done yet.
 
 ## Tech stack
