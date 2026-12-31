@@ -1,10 +1,60 @@
 //! Whole-session tests of the runtime behind the hotkey: real speech through
 //! the real VAD, model manager, settings store and engines. Only the
-//! microphone, the Whisper model, the websocket and the target app are doubles.
+//! microphone, the Whisper model, the tinyasr model, the websocket and the
+//! target app are doubles.
+//!
+//! # T3.19: tinyasr in engine selection, the session and the EC-1.1 fallback
+//!
+//! The seam these tests fix. `InstalledEngines` takes the tinyasr backend the
+//! same way it takes the Whisper decoder, as its sixth constructor argument:
+//!
+//! ```ignore
+//! pub struct InstalledEngines<D, S, B> { .. }
+//! impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngines<D, S, B> {
+//!     pub fn new(
+//!         settings: Arc<Mutex<SettingsStore>>,
+//!         models: ModelManager,
+//!         keys: Arc<dyn KeyStore>,
+//!         connector: S,
+//!         load: impl FnMut(&Path) -> Result<D, Error> + Send + 'static,
+//!         tiny_backend: impl FnMut() -> B + Send + 'static,
+//!     ) -> Self;
+//! }
+//! ```
+//!
+//! `tiny_backend` is called once for every tinyasr engine the provider builds
+//! (one per session that runs on tinyasr, also for an EC-1.1 fallback). The
+//! provider wraps the backend in the real `TinyAsrEngine` with the installed
+//! pack file, the installed VAD file and a thread count of at least one, so
+//! production passes `RealBackend::sharing_models` of one root backend and
+//! these tests pass an in-memory backend. How the two local engines share
+//! `EngineProvider::Recognizer` (the brief suggests
+//! `enum LocalEngine<W, T> { Whisper(W), Tiny(T) }`) is not named by any test.
+//!
+//! Behaviour:
+//! * `asr.localEngine` picks the local engine; its wire value stays `"local"`.
+//! * tinyasr serves one language per session: `asr.language`, lower-cased and
+//!   without its region tag, `"auto"` as `"en"`. The pack is the manifest entry
+//!   that lists the language and is installed together with its VAD file.
+//! * When the configured local engine has nothing installed and the other one
+//!   has, the other one is used and a warning is logged on the selecting
+//!   thread. `ASR-NOMODEL` only when neither can serve the session.
+//! * A language that no installed pack lists is never opened in another
+//!   language: the pack is not opened at all, and without an installed Whisper
+//!   model the start fails with `ASR-NOMODEL` before the microphone opens. The
+//!   message of that error names the language when tinyasr is the configured
+//!   engine.
+//! * Whisper only ever loads a Whisper manifest entry, whatever
+//!   `asr.localModel` names.
+//!
+//! Timing: nothing here relies on a short wait. Positive waits poll with a
+//! 10 s deadline (`tick_until`); the final text is read after `stop`, which
+//! returns only when the engine has finished.
 
 use std::{
     collections::VecDeque,
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,6 +64,7 @@ use whisperspree_lib::{
         engines::{asr_config, InstalledEngines},
         local_whisper::{DecodedWindow, LocalDecoder},
         model_manager::ModelManager,
+        tinyasr::{TinyBackend, TinyEvent, TinyWord},
         AsrConfig, AsrEvent,
     },
     audio::{
@@ -54,6 +105,10 @@ struct World {
     sockets: Arc<Mutex<VecDeque<Socket>>>,
     /// Whether the installed model file turns out to be unusable.
     load_fails: Arc<Mutex<bool>>,
+    /// What the tinyasr double saw, and its scripts.
+    tiny: Arc<Mutex<TinyState>>,
+    /// Samples the cloud provider accepted, over all connections.
+    cloud_samples: Arc<Mutex<usize>>,
 }
 
 impl World {
@@ -81,6 +136,32 @@ impl World {
             .as_mut()
             .expect("the microphone is open")
             .push_interleaved(samples, 1);
+    }
+    /// The script of the next tinyasr session that opens.
+    fn script_tiny(&self, script: TinyScript) {
+        self.tiny.lock().unwrap().scripts.push_back(script);
+    }
+    fn tiny_backends(&self) -> usize {
+        self.tiny.lock().unwrap().backends
+    }
+    fn tiny_opens(&self) -> Vec<TinyOpen> {
+        self.tiny.lock().unwrap().opens.clone()
+    }
+    /// The pushes of the tinyasr session opened as number `session`, from 0.
+    fn tiny_pushes(&self, session: usize) -> Vec<TinyPush> {
+        let state = self.tiny.lock().unwrap();
+        state.pushes.get(session).cloned().unwrap_or_default()
+    }
+    /// Samples of real audio that session heard; endpoint silence is zeros.
+    fn tiny_heard(&self, session: usize) -> usize {
+        let pushes = self.tiny_pushes(session);
+        let audio = pushes.iter().filter(|push| !push.all_zeros);
+        audio.map(|push| push.samples).sum()
+    }
+    fn loaded_whisper_models(&self) -> Vec<String> {
+        let mut log = self.log();
+        log.retain(|line| line.starts_with("load "));
+        log
     }
 }
 
@@ -182,6 +263,160 @@ impl LocalDecoder for Whisper {
     }
 }
 
+/// Manifest ids of the tinyasr pack and of the VAD file it requires.
+const PACK: &str = "en-es-it-pt";
+const VAD: &str = "silero-vad";
+const PACK_FILE: &str = "en-es-it-pt.tzf";
+const VAD_FILE: &str = "silero_vad.onnx";
+const PACK_LANGUAGES: [&str; 4] = ["en", "es", "it", "pt"];
+/// The log entry of the pack opened in English.
+const TINY_OPEN_EN: &str = "tiny open en-es-it-pt.tzf silero_vad.onnx en";
+/// 30 ms: the frame the session pump feeds while listening.
+const FRAME: usize = 480;
+/// Content of a pack file that the tinyasr double cannot load.
+const CORRUPT: &[u8] = b"corrupt";
+
+#[derive(Debug, Clone, PartialEq)]
+struct TinyOpen {
+    asr: PathBuf,
+    vad: PathBuf,
+    lang: String,
+    threads: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TinyPush {
+    samples: usize,
+    all_zeros: bool,
+}
+
+/// What the tinyasr double returns in one session.
+#[derive(Default)]
+struct TinyScript {
+    /// (samples, events): returned by the push that brings the session to
+    /// that many samples, however the engine slices the audio.
+    on_samples: Vec<(usize, Vec<TinyEvent>)>,
+    /// Returned by `finish`; without a script one commit of "tiny words".
+    on_finish: Option<Vec<TinyEvent>>,
+}
+
+#[derive(Default)]
+struct TinyState {
+    /// How often the provider asked for a backend.
+    backends: usize,
+    opens: Vec<TinyOpen>,
+    /// Per opened session.
+    pushes: Vec<Vec<TinyPush>>,
+    /// One per opened session, in order; none is the default script.
+    scripts: VecDeque<TinyScript>,
+}
+
+/// In-memory tinyasr model. Like the real one it refuses a missing file and a
+/// language outside the pack with `AsrNoModel`.
+struct Tiny {
+    world: World,
+    script: TinyScript,
+    session: usize,
+    samples: usize,
+}
+
+impl Tiny {
+    fn new(world: World) -> Self {
+        world.tiny.lock().unwrap().backends += 1;
+        Self {
+            world,
+            script: TinyScript::default(),
+            session: 0,
+            samples: 0,
+        }
+    }
+}
+
+impl TinyBackend for Tiny {
+    fn open(
+        &mut self,
+        asr: &Path,
+        vad: &Path,
+        lang: &str,
+        threads: usize,
+    ) -> Result<String, Error> {
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        self.world
+            .note(format!("tiny open {} {} {lang}", name(asr), name(vad)));
+        if !asr.is_file() || !vad.is_file() {
+            return Err(Error::AsrNoModel("double: a model file is missing".into()));
+        }
+        if std::fs::read(asr).is_ok_and(|bytes| bytes == CORRUPT) {
+            return Err(Error::AsrLoad("double: the model file is corrupt".into()));
+        }
+        if !PACK_LANGUAGES.contains(&lang) {
+            return Err(Error::AsrNoModel("double: language not in the pack".into()));
+        }
+        let mut state = self.world.tiny.lock().unwrap();
+        state.opens.push(TinyOpen {
+            asr: asr.to_path_buf(),
+            vad: vad.to_path_buf(),
+            lang: lang.to_owned(),
+            threads,
+        });
+        state.pushes.push(Vec::new());
+        self.session = state.opens.len() - 1;
+        self.script = state.scripts.pop_front().unwrap_or_default();
+        self.samples = 0;
+        Ok(lang.to_owned())
+    }
+
+    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent> {
+        self.world.tiny.lock().unwrap().pushes[self.session].push(TinyPush {
+            samples: pcm.len(),
+            all_zeros: pcm.iter().all(|sample| *sample == 0.0),
+        });
+        self.samples += pcm.len();
+        let mut events = Vec::new();
+        let mut index = 0;
+        while index < self.script.on_samples.len() {
+            if self.script.on_samples[index].0 <= self.samples {
+                events.extend(self.script.on_samples.remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Vec<TinyEvent> {
+        let scripted = self.script.on_finish.take();
+        scripted.unwrap_or_else(|| vec![commit("tiny words")])
+    }
+
+    fn close(&mut self) {}
+}
+
+/// `text` as words a quarter of a second apart.
+fn tiny_words(text: &str) -> Vec<TinyWord> {
+    let words = text.split_whitespace().enumerate();
+    words
+        .map(|(index, word)| TinyWord {
+            text: word.to_owned(),
+            start_s: index as f32 * 0.25,
+            end_s: index as f32 * 0.25 + 0.25,
+            join: false,
+        })
+        .collect()
+}
+
+fn commit(text: &str) -> TinyEvent {
+    TinyEvent::Commit(tiny_words(text))
+}
+
+/// A preview as the real model reports it: everything in `open`.
+fn partial(text: &str) -> TinyEvent {
+    TinyEvent::Partial {
+        open: tiny_words(text),
+        tail: Vec::new(),
+    }
+}
+
 /// A provider that answers `CloseStream` with a transcript of all audio.
 #[derive(Default)]
 struct Socket {
@@ -197,6 +432,8 @@ struct Socket {
     /// The number of samples after which sending fails.
     send_limit: Option<usize>,
     sent_samples: usize,
+    /// Where every accepted sample is counted, set by the connector.
+    accepted: Option<Arc<Mutex<usize>>>,
 }
 
 impl DeepgramSocket for Socket {
@@ -208,6 +445,9 @@ impl DeepgramSocket for Socket {
             return Err(Error::NetStream("send queue is full".into()));
         }
         self.sent_samples += bytes.len() / 2;
+        if let Some(accepted) = &self.accepted {
+            *accepted.lock().unwrap() += bytes.len() / 2;
+        }
         Ok(())
     }
     fn send_text(&mut self, text: &str) -> Result<(), Error> {
@@ -249,13 +489,16 @@ impl SocketConnector for World {
     fn connect(&self, request: &str, _: &str) -> Result<Box<dyn DeepgramSocket>, Error> {
         self.note(format!("connect {request}"));
         match self.sockets.lock().unwrap().pop_front() {
-            Some(socket) => Ok(Box::new(socket)),
+            Some(mut socket) => {
+                socket.accepted = Some(Arc::clone(&self.cloud_samples));
+                Ok(Box::new(socket))
+            }
             None => Err(Error::NetStream("offline".into())),
         }
     }
 }
 
-type Engines = InstalledEngines<Whisper, World>;
+type Engines = InstalledEngines<Whisper, World, Tiny>;
 type TestLoop = SessionLoop<TestMicrophone, Editor, Engines, VadSegmenter>;
 
 struct Fixture {
@@ -269,7 +512,12 @@ impl Fixture {
     fn new(settings: serde_json::Value, installed: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for model in installed {
-            std::fs::write(dir.path().join(format!("ggml-{model}.bin")), b"model").unwrap();
+            let file = match *model {
+                PACK => PACK_FILE.to_owned(),
+                VAD => VAD_FILE.to_owned(),
+                whisper => format!("ggml-{whisper}.bin"),
+            };
+            std::fs::write(dir.path().join(file), b"model").unwrap();
         }
         let store = SettingsStore::new(dir.path().to_path_buf());
         store.update(settings).unwrap();
@@ -291,6 +539,7 @@ impl Fixture {
 
     fn build(&self) -> TestLoop {
         let world = self.world.clone();
+        let tiny_world = self.world.clone();
         let engines = InstalledEngines::new(
             Arc::clone(&self.settings),
             ModelManager::new(self.dir.path()).unwrap(),
@@ -304,6 +553,7 @@ impl Fixture {
                 }
                 Ok(Whisper(world.clone()))
             },
+            move || Tiny::new(tiny_world.clone()),
         );
         let microphone = TestMicrophone {
             world: self.world.clone(),
@@ -832,4 +1082,687 @@ fn fr_1_3_every_cancel_and_every_failed_fallback_publishes_idle_once() {
         assert_eq!(world.count("Idle"), 1, "{:?}", world.log());
         assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// T3.19: tinyasr as a local engine. The contract is in the file header.
+// ---------------------------------------------------------------------------
+
+/// The session log without the recognizer's live results.
+fn lifecycle(world: &World) -> Vec<String> {
+    let mut log = world.log();
+    log.retain(|line| line != "segment" && !line.starts_with("partial "));
+    log
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Everything `run` logs on this thread, at every level.
+fn logged_during(run: impl FnOnce()) -> String {
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let logged = capture.0.lock().unwrap().clone();
+    String::from_utf8(logged).unwrap()
+}
+
+#[test]
+fn t3_19_local_dictation_runs_on_the_installed_tinyasr_pack_in_english() {
+    let local = |settings: serde_json::Value| Fixture::new(settings, &[PACK, VAD, "small"]);
+    let with_cloud_key = Fixture::cloud(
+        serde_json::json!({"mode": "local"}),
+        &[PACK, VAD, "small"],
+        vec![],
+    );
+    let cases = [
+        // tinyasr is the default local engine and "auto" is English.
+        ("local mode", local(serde_json::json!({"mode": "local"}))),
+        (
+            "local mode, engine and language spelled out",
+            local(serde_json::json!({
+                "mode": "local", "asr": {"localEngine": "tinyasr", "language": "auto"},
+            })),
+        ),
+        (
+            "auto mode without a cloud key",
+            local(serde_json::json!({"mode": "auto"})),
+        ),
+        ("local mode with a cloud key", with_cloud_key),
+    ];
+    for (case, fixture) in cases {
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        assert_eq!(
+            world.log(),
+            [TINY_OPEN_EN, "mic open", "Listening local"],
+            "{case}: the pack opens before the microphone and the engine is \"local\""
+        );
+        let opens = world.tiny_opens();
+        assert_eq!(opens.len(), 1, "{case}");
+        assert_eq!(opens[0].asr, fixture.dir.path().join(PACK_FILE), "{case}");
+        assert_eq!(opens[0].vad, fixture.dir.path().join(VAD_FILE), "{case}");
+        assert_eq!(opens[0].lang, "en", "{case}");
+        assert!(
+            opens[0].threads >= 1,
+            "{case}: {} threads",
+            opens[0].threads
+        );
+
+        world.speak(&speech("f1_short"));
+        session.stop().unwrap();
+        assert_eq!(
+            lifecycle(world),
+            [
+                TINY_OPEN_EN,
+                "mic open",
+                "Listening local",
+                "Finalizing",
+                "mic close",
+                "final tiny words",
+                "PostProcessing",
+                "Injecting",
+                "Idle"
+            ],
+            "{case}"
+        );
+        assert_eq!(world.injected(), ["tiny words"], "{case}");
+        assert!(world.tiny_heard(0) > 16_000, "{case}: the speech was fed");
+        assert_eq!(*world.speech_observed.lock().unwrap(), 1, "{case}");
+    }
+}
+
+#[test]
+fn t3_19_the_dictation_language_selects_the_language_of_the_pack() {
+    for (language, code) in [
+        ("es", "es"),
+        ("ES", "es"),
+        ("es-MX", "es"),
+        ("pt_BR", "pt"),
+        ("it", "it"),
+        ("en-US", "en"),
+    ] {
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "asr": {"language": language}}),
+            &[PACK, VAD],
+        );
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        let opens = world.tiny_opens();
+        assert_eq!(opens.len(), 1, "{language}: {:?}", world.log());
+        assert_eq!(opens[0].lang, code, "asr.language = {language}");
+        assert_eq!(opens[0].asr, fixture.dir.path().join(PACK_FILE));
+        assert_eq!(opens[0].vad, fixture.dir.path().join(VAD_FILE));
+        assert_eq!(world.count("Listening local"), 1);
+        world.speak(&speech("f3_es"));
+        session.stop().unwrap();
+        assert_eq!(world.injected(), ["tiny words"], "{language}");
+    }
+}
+
+#[test]
+fn t3_19_a_language_without_an_installed_pack_fails_before_the_microphone_opens() {
+    for engine in ["tinyasr", "whisper"] {
+        // The pack is installed, but it has no French; there is no Whisper model.
+        let fixture = Fixture::new(
+            serde_json::json!({
+                "mode": "local", "asr": {"localEngine": engine, "language": "fr"},
+            }),
+            &[PACK, VAD],
+        );
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        let error = session.start().unwrap_err();
+        assert_eq!(error.code(), "ASR-NOMODEL", "{engine}: {error}");
+        assert_eq!(
+            world.log(),
+            ["Error", "failed ASR-NOMODEL", "Idle"],
+            "{engine}: neither the microphone nor the pack may open; Idle re-arms the hotkey"
+        );
+        assert!(world.tiny_opens().is_empty(), "never another language");
+        if engine == "tinyasr" {
+            let message = error.to_string().to_lowercase();
+            assert!(
+                message
+                    .split(|letter: char| !letter.is_ascii_alphanumeric())
+                    .any(|token| token == "fr"),
+                "the message must name the language: {message}"
+            );
+        }
+        // The machine is usable again: the same request fails the same way.
+        assert_eq!(session.start().unwrap_err().code(), "ASR-NOMODEL");
+        assert!(world.tiny_opens().is_empty());
+        assert_eq!(world.count("mic open"), 0);
+    }
+}
+
+#[test]
+fn t3_19_a_pack_that_cannot_be_loaded_fails_before_the_microphone_opens() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let pack = fixture.dir.path().join(PACK_FILE);
+    std::fs::write(&pack, CORRUPT).unwrap();
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    assert_eq!(session.start().unwrap_err().code(), "ASR-LOAD");
+    assert_eq!(
+        world.log(),
+        [TINY_OPEN_EN, "Error", "failed ASR-LOAD", "Idle"],
+        "the model is loaded before the microphone opens; Idle re-arms the hotkey"
+    );
+
+    // Once the file is whole the next session starts normally.
+    std::fs::write(&pack, b"model").unwrap();
+    session.start().unwrap();
+    let log = world.log();
+    assert_eq!(
+        log[log.len() - 3..],
+        [TINY_OPEN_EN, "mic open", "Listening local"],
+        "{log:?}"
+    );
+}
+
+#[test]
+fn t3_19_a_missing_configured_local_engine_falls_back_to_the_installed_one_with_a_warning() {
+    const MARKER: &str = "zyzzyvaquokka";
+    const WHISPER: &str = "load ggml-small.bin";
+    // (configured engine, installed, the engine that runs, is it a fallback)
+    let cases: [(&str, &[&str], &str, bool); 5] = [
+        ("tinyasr", &["small"], WHISPER, true),
+        // A pack without its VAD file is not installed.
+        ("tinyasr", &[PACK, "small"], WHISPER, true),
+        ("whisper", &[PACK, VAD], TINY_OPEN_EN, true),
+        ("tinyasr", &[PACK, VAD, "small"], TINY_OPEN_EN, false),
+        ("whisper", &[PACK, VAD, "small"], WHISPER, false),
+    ];
+    for (engine, installed, runs, fallback) in cases {
+        let case = format!("localEngine {engine} with {installed:?} installed");
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "asr": {"localEngine": engine}}),
+            installed,
+        );
+        let world = &fixture.world;
+        *world.decodes.lock().unwrap() = [MARKER; 8].into();
+        world.script_tiny(TinyScript {
+            on_finish: Some(vec![commit(MARKER)]),
+            ..TinyScript::default()
+        });
+        let mut session = fixture.build();
+        let mut while_starting = String::new();
+        let while_dictating = logged_during(|| {
+            while_starting = logged_during(|| session.start().unwrap());
+            world.speak(&speech("f1_short"));
+            session.stop().unwrap();
+        });
+
+        assert_eq!(
+            world.log()[..3],
+            [runs, "mic open", "Listening local"],
+            "{case}"
+        );
+        let other = if runs == WHISPER {
+            "tiny open"
+        } else {
+            "load "
+        };
+        assert!(
+            !world.log().iter().any(|line| line.starts_with(other)),
+            "{case}: only one local engine may load: {:?}",
+            world.log()
+        );
+        assert_eq!(world.injected().len(), 1, "{case}");
+        assert!(world.injected()[0].contains(MARKER), "{case}");
+
+        let warned = while_starting.contains(" WARN ");
+        assert_eq!(
+            warned, fallback,
+            "{case}: a warning exactly when the other engine is used:\n{while_starting}"
+        );
+        // §12 P-3: counts and codes only.
+        for logged in [&while_starting, &while_dictating] {
+            assert!(!logged.contains(MARKER), "{case}: text logged:\n{logged}");
+        }
+    }
+}
+
+#[test]
+fn t3_19_without_any_usable_local_model_the_start_fails_for_either_local_engine() {
+    let incomplete: [&[&str]; 3] = [&[], &[VAD], &[PACK]];
+    for engine in ["tinyasr", "whisper"] {
+        for installed in incomplete {
+            let fixture = Fixture::new(
+                serde_json::json!({"mode": "local", "asr": {"localEngine": engine}}),
+                installed,
+            );
+            let mut session = fixture.build();
+            assert_eq!(session.start().unwrap_err().code(), "ASR-NOMODEL");
+            assert_eq!(
+                fixture.world.log(),
+                ["Error", "failed ASR-NOMODEL", "Idle"],
+                "localEngine {engine} with {installed:?} installed"
+            );
+        }
+    }
+}
+
+#[test]
+fn fr_1_1_whisper_stays_the_local_engine_when_it_is_configured() {
+    let asr = serde_json::json!({
+        "localEngine": "whisper", "localModel": "medium", "effectiveLocalModel": "small",
+        "language": "de",
+    });
+    let fixture = Fixture::new(
+        serde_json::json!({"mode": "local", "asr": asr}),
+        &[PACK, VAD, "small", "medium"],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.toggle().unwrap();
+    world.speak(&speech("f1_short"));
+    session.toggle().unwrap();
+    assert_eq!(
+        lifecycle(world),
+        [
+            "load ggml-small.bin",
+            "mic open",
+            "Listening local",
+            "Finalizing",
+            "mic close",
+            "final words",
+            "PostProcessing",
+            "Injecting",
+            "Idle"
+        ],
+        "the Whisper tier and its downgrade are untouched by the installed pack"
+    );
+    assert!(world.tiny_opens().is_empty());
+    let languages = world.languages.lock().unwrap().clone();
+    assert!(languages.iter().all(|code| code.as_deref() == Some("de")));
+}
+
+/// `asr.localModel` is a free string; the Whisper decoder must not be handed
+/// a pack or the VAD file because of it.
+#[test]
+fn t3_19_whisper_never_loads_a_tinyasr_file_named_as_its_model() {
+    let whisper = |model: &str| serde_json::json!({"localEngine": "whisper", "localModel": model});
+
+    // The pack is installed: Whisper has no model, so tinyasr runs.
+    let fixture = Fixture::new(
+        serde_json::json!({"mode": "local", "asr": whisper(PACK)}),
+        &[PACK, VAD],
+    );
+    fixture.build().start().unwrap();
+    assert_eq!(
+        fixture.world.log(),
+        [TINY_OPEN_EN, "mic open", "Listening local"]
+    );
+
+    let fixture = Fixture::new(
+        serde_json::json!({"mode": "local", "asr": whisper(VAD)}),
+        &[VAD],
+    );
+    assert_eq!(fixture.build().start().unwrap_err().code(), "ASR-NOMODEL");
+    assert_eq!(fixture.world.log(), ["Error", "failed ASR-NOMODEL", "Idle"]);
+}
+
+#[test]
+fn fr_1_2_a_cloud_key_still_selects_the_cloud_engine_next_to_installed_local_models() {
+    for mode in ["auto", "cloud"] {
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": mode}),
+            &[PACK, VAD, "small"],
+            vec![Socket {
+                transcript: "hello world",
+                ..Socket::default()
+            }],
+        );
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f1_short"));
+        session.stop().unwrap();
+
+        assert_eq!(world.injected(), ["hello world"], "mode {mode}");
+        assert_eq!(world.count("Listening cloud"), 1, "mode {mode}");
+        assert_eq!(world.count("Listening local"), 0, "mode {mode}");
+        assert!(world.tiny_opens().is_empty(), "mode {mode}");
+        assert!(world.loaded_whisper_models().is_empty(), "mode {mode}");
+    }
+}
+
+#[test]
+fn ec_1_1_a_stream_lost_while_listening_continues_on_tinyasr() {
+    let lost = || Err(Error::NetStream("connection reset".into()));
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &[PACK, VAD],
+        vec![Socket {
+            inbound: VecDeque::from([lost()]),
+            ..Socket::default()
+        }],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    let audio = speech("f2_long");
+    let (before, after) = audio.split_at(audio.len() / 2);
+    session.start().unwrap();
+    assert!(
+        world.tiny_opens().is_empty(),
+        "the cloud session needs no pack"
+    );
+    world.speak(before);
+    tick_until(&mut session, "the local engine", || {
+        world.count("Listening local") == 1
+    });
+    assert!(world.position("mic open") < world.position(TINY_OPEN_EN));
+    assert!(world.position(TINY_OPEN_EN) < world.position("Listening local"));
+    world.speak(after);
+    session.stop().unwrap();
+
+    assert_eq!(world.injected(), ["tiny words"]);
+    // The speech before the loss is replayed in one `feed`, which the engine
+    // hands to the model in 320 ms slices; live audio arrives frame by frame.
+    let pushes = world.tiny_pushes(0);
+    let replayed: usize = pushes
+        .iter()
+        .take_while(|push| push.samples > FRAME)
+        .map(|push| push.samples)
+        .sum();
+    assert!(
+        replayed >= 16_000,
+        "the start must be replayed at once: {replayed} of {} samples",
+        before.len()
+    );
+    assert!(
+        pushes.iter().any(|push| push.samples <= FRAME),
+        "the audio after the loss is fed as it arrives"
+    );
+    assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
+    assert_eq!(world.count("notice NET-STREAM"), 1);
+    assert_eq!(*world.speech_observed.lock().unwrap(), 1);
+    assert_eq!(world.count("Error"), 0, "{:?}", world.log());
+    assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
+}
+
+#[test]
+fn ec_1_1_text_finalized_by_the_cloud_is_kept_and_tinyasr_adds_only_the_rest() {
+    const COVERED: usize = 2 * 16_000;
+    for at_release in [false, true] {
+        let fixture = Fixture::cloud(
+            serde_json::json!({"mode": "cloud"}),
+            &[PACK, VAD],
+            vec![Socket {
+                finals: [(1.0, "First part."), (2.0, "Second part.")].into(),
+                breaks_after_finals: !at_release,
+                fails_on_close: at_release,
+                ..Socket::default()
+            }],
+        );
+        let world = &fixture.world;
+        world.script_tiny(TinyScript {
+            on_samples: vec![(1, vec![commit("Local one.")])],
+            on_finish: Some(vec![commit("Local two.")]),
+        });
+        let mut session = fixture.build();
+        session.start().unwrap();
+        dictate(&mut session, world, &speech("f2_long")[..8 * 16_000]);
+        if at_release {
+            assert!(world.tiny_opens().is_empty(), "nothing breaks yet");
+        } else {
+            assert_eq!(world.count("Listening local"), 1, "{:?}", world.log());
+        }
+        session.stop().unwrap();
+
+        let text = "First part. Second part. Local one. Local two.";
+        assert_eq!(world.injected(), [text], "at release: {at_release}");
+        assert_eq!(
+            world.count(&format!("final {text}")),
+            1,
+            "the HUD must show the same text"
+        );
+        assert_eq!(world.tiny_opens().len(), 1);
+        assert_eq!(world.tiny_opens()[0].lang, "en");
+        assert_eq!(world.count("failed NET-STREAM"), 0, "{:?}", world.log());
+        assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
+
+        let heard = world.tiny_heard(0);
+        assert!(
+            world.tiny_pushes(0)[0].samples > FRAME,
+            "the open speech is replayed in one feed"
+        );
+        if at_release {
+            // The cloud accepted all the audio and finalized its first 2 s.
+            let sent = *world.cloud_samples.lock().unwrap();
+            assert!(sent > COVERED + 16_000, "{sent} samples sent");
+            assert!(
+                heard.abs_diff(sent - COVERED) <= 16_000 / 2,
+                "only the audio the cloud left open is recognized again: \
+                 {heard} heard, {sent} sent, {COVERED} finalized"
+            );
+        }
+    }
+}
+
+#[test]
+fn ec_1_1_a_lost_stream_in_a_language_without_a_pack_ends_in_error_then_idle() {
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud", "asr": {"language": "fr"}}),
+        &[PACK, VAD],
+        vec![Socket {
+            inbound: VecDeque::from([Err(Error::NetStream("reset".into()))]),
+            ..Socket::default()
+        }],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    tick_until(&mut session, "the failure", || world.count("Idle") == 1);
+    let log = world.log();
+    assert_eq!(
+        log[log.len() - 3..],
+        ["Error", "failed NET-STREAM", "Idle"],
+        "{log:?}"
+    );
+    assert!(world.tiny_opens().is_empty(), "never another language");
+    assert_eq!(world.count("mic close"), 1);
+    assert!(world.injected().is_empty());
+}
+
+#[test]
+fn fr_5_2_tinyasr_previews_reach_the_hud_while_listening() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    world.script_tiny(TinyScript {
+        on_samples: vec![
+            (1, vec![partial("hel")]),
+            (16_000, vec![partial("hello wor")]),
+        ],
+        on_finish: Some(vec![commit("hello world")]),
+    });
+    let mut session = fixture.build();
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    tick_until(&mut session, "the second preview", || {
+        world.count("partial hello wor") == 1
+    });
+    assert_eq!(world.count("partial hel"), 1);
+    assert!(world.position("partial hel") < world.position("partial hello wor"));
+    assert!(world.injected().is_empty(), "a preview is not typed");
+    session.stop().unwrap();
+
+    assert_eq!(world.injected(), ["hello world"]);
+    assert!(world.position("partial hello wor") < world.position("final hello world"));
+    assert_eq!(world.count("Listening local"), 1);
+}
+
+#[test]
+fn fr_3_3_spoken_commands_edit_or_cancel_a_tinyasr_dictation() {
+    let dictate = |enabled: bool, live: &[&str], last: &str| {
+        let fixture = Fixture::new(
+            serde_json::json!({"mode": "local", "commands": {"enabled": enabled}}),
+            &[PACK, VAD],
+        );
+        let world = fixture.world.clone();
+        world.script_tiny(TinyScript {
+            // Every commit is one segment.
+            on_samples: vec![(1, live.iter().map(|text| commit(text)).collect())],
+            on_finish: Some(vec![commit(last)]),
+        });
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f1_short"));
+        tick_until(&mut session, "the live segments", || {
+            world.count("segment") == live.len()
+        });
+        session.stop().unwrap();
+        world
+    };
+
+    let world = dictate(true, &["Keep this.", "Remove this."], "Scratch that.");
+    assert_eq!(world.injected(), ["Keep this."], "{:?}", world.log());
+
+    let world = dictate(true, &["Never mind."], "Cancel dictation.");
+    assert!(world.injected().is_empty());
+    assert!(world.position("cancelled") < world.position("Idle"));
+
+    let world = dictate(false, &["Never mind."], "Cancel dictation.");
+    assert_eq!(world.injected(), ["Never mind. Cancel dictation."]);
+}
+
+#[test]
+fn fr_1_3_a_cancelled_tinyasr_session_ends_in_idle_and_the_next_one_starts_clean() {
+    type End = fn(&mut TestLoop) -> Result<(), Error>;
+    let ends: [(End, usize); 2] = [(SessionLoop::cancel, 1), (SessionLoop::cancel_silent, 0)];
+    for (end, shown) in ends {
+        let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+        let world = &fixture.world;
+        world.script_tiny(TinyScript {
+            on_samples: vec![(1, vec![partial("stale"), commit("Stale text.")])],
+            on_finish: Some(vec![commit("Stale end.")]),
+        });
+        world.script_tiny(TinyScript {
+            on_finish: Some(vec![commit("Fresh text.")]),
+            ..TinyScript::default()
+        });
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f1_short"));
+        tick_until(&mut session, "audio at the model", || {
+            !world.tiny_pushes(0).is_empty()
+        });
+        end(&mut session).unwrap();
+
+        assert_eq!(world.log().last().map(String::as_str), Some("Idle"));
+        assert_eq!(world.count("Idle"), 1, "{:?}", world.log());
+        assert_eq!(world.count("cancelled"), shown);
+        assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
+        assert!(world.injected().is_empty());
+
+        session.start().expect("the next session starts normally");
+        assert_eq!(world.tiny_opens().len(), 2);
+        assert_eq!(world.count("Listening local"), 2);
+        world.speak(&speech("f1_short"));
+        session.stop().unwrap();
+        assert_eq!(
+            world.injected(),
+            ["Fresh text."],
+            "nothing of the cancelled session may follow"
+        );
+        assert_eq!(world.count("final Fresh text."), 1);
+    }
+}
+
+/// Production passes `RealBackend::sharing_models` here, so that every later
+/// session reuses the models the first one loaded.
+#[test]
+fn t3_19_every_tinyasr_session_asks_for_a_backend_and_opens_the_same_files() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD, "small"]);
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    assert_eq!(
+        world.tiny_backends(),
+        0,
+        "nothing is built before a session"
+    );
+    for started in 1..=3 {
+        session.start().unwrap();
+        assert_eq!(world.tiny_backends(), started);
+        session.cancel().unwrap();
+    }
+    let opens = world.tiny_opens();
+    assert_eq!(opens.len(), 3);
+    assert!(opens.iter().all(|open| *open == opens[0]), "{opens:?}");
+    assert_eq!(opens[0].asr, fixture.dir.path().join(PACK_FILE));
+    assert_eq!(opens[0].vad, fixture.dir.path().join(VAD_FILE));
+    assert_eq!((world.count("mic open"), world.count("mic close")), (3, 3));
+    assert!(world.loaded_whisper_models().is_empty());
+}
+
+#[test]
+fn t3_19_a_whisper_session_builds_no_tinyasr_backend() {
+    let fixture = Fixture::new(
+        serde_json::json!({"mode": "local", "asr": {"localEngine": "whisper"}}),
+        &[PACK, VAD, "small"],
+    );
+    let mut session = fixture.build();
+    for _ in 0..2 {
+        session.start().unwrap();
+        session.cancel().unwrap();
+    }
+    assert_eq!(fixture.world.tiny_backends(), 0);
+    assert_eq!(fixture.world.count("load ggml-small.bin"), 1);
+}
+
+/// The voice gate drops silence; tinyasr needs it to end a sentence, so the
+/// endpoint must reach the model as zero samples (brief, measured behaviour).
+#[test]
+fn t3_19_endpoint_silence_reaches_tinyasr_as_zero_samples() {
+    const ENDPOINT: usize = 700 * 16;
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.start().unwrap();
+    let mut audio = speech("f1_short");
+    audio.extend(speech("silence_2s"));
+    audio.extend(speech("f1_short"));
+    world.speak(&audio);
+    session.stop().unwrap();
+
+    // Gated frames are at most 30 ms; the endpoint arrives as longer slices.
+    let pushes = world.tiny_pushes(0);
+    let silence: usize = pushes
+        .iter()
+        .filter(|push| push.all_zeros && push.samples > FRAME)
+        .map(|push| push.samples)
+        .sum();
+    assert!(
+        silence >= ENDPOINT && silence % ENDPOINT == 0,
+        "700 ms of zeros per endpoint, got {silence} samples in {} pushes",
+        pushes.len()
+    );
+    assert!(world.tiny_heard(0) > 2 * 16_000, "both sentences were fed");
+    assert_eq!(world.injected(), ["tiny words"]);
 }

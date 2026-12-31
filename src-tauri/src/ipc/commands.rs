@@ -1764,6 +1764,141 @@ mod tests {
         assert_eq!(*models.deleted.lock().unwrap(), vec!["tiny"]);
     }
 
+    /// A service that lists an installed tinyasr pack next to a Whisper model.
+    #[derive(Default)]
+    struct PackAndWhisperModels(ControlledModelDownloads);
+
+    impl ModelDownloadService for PackAndWhisperModels {
+        fn list_models(&self) -> Result<Vec<InstalledModel>, ModelManagerError> {
+            let mut models = self.0.list_models()?;
+            models.insert(
+                0,
+                InstalledModel {
+                    id: "en-es-it-pt".into(),
+                    label: "English, Spanish, Italian, Portuguese".into(),
+                    size_bytes: 34_138_702,
+                    installed: true,
+                    path: Some(std::path::PathBuf::from("models").join("en-es-it-pt.tzf")),
+                },
+            );
+            Ok(models)
+        }
+
+        fn model_details(&self, id: &str) -> Result<ModelDetails, ModelManagerError> {
+            match id {
+                "en-es-it-pt" => Ok(ModelDetails {
+                    engine: ModelEngine::Tinyasr,
+                    languages: ["en", "es", "it", "pt"].map(String::from).to_vec(),
+                }),
+                "tiny" => Ok(ModelDetails::default()),
+                other => Err(ModelManagerError::UnknownModel(other.into())),
+            }
+        }
+
+        fn download(&self, id: String, on_progress: ModelProgressCallback) -> ModelDownloadFuture {
+            self.0.download(id, on_progress)
+        }
+
+        fn delete(&self, id: &str) -> Result<(), ModelManagerError> {
+            self.0.delete(id)
+        }
+
+        fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError> {
+            self.0.remove_partial(id)
+        }
+    }
+
+    fn state_with_service(models: Arc<dyn ModelDownloadService>) -> IpcState {
+        let settings = SettingsStore::new(tempfile::tempdir().unwrap().keep());
+        IpcState::with_model_service(settings, Arc::new(InMemoryKeyStore::new()), models)
+    }
+
+    #[test]
+    fn fr_1_3_list_models_reports_the_engine_and_languages_of_a_tinyasr_pack() {
+        let state = state_with_service(Arc::new(PackAndWhisperModels::default()));
+        let listed = state
+            .list_models()
+            .unwrap_or_else(|_| panic!("list_models must use managed model state"));
+        assert_eq!(listed.len(), 2);
+
+        let pack = &listed[0];
+        assert_eq!(pack.id, "en-es-it-pt");
+        assert_eq!(pack.engine, ModelEngine::Tinyasr);
+        assert_eq!(pack.languages, ["en", "es", "it", "pt"]);
+        assert_eq!(pack.size_bytes, 34_138_702);
+        assert!(pack.installed);
+        let wire = serde_json::to_value(pack).unwrap();
+        assert_eq!(wire["engine"], "tinyasr");
+        assert_eq!(
+            wire["languages"],
+            serde_json::json!(["en", "es", "it", "pt"])
+        );
+        assert!(wire["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("en-es-it-pt.tzf")));
+
+        let whisper = &listed[1];
+        assert_eq!(whisper.id, "tiny");
+        assert_eq!(whisper.engine, ModelEngine::Whisper);
+        assert!(whisper.languages.is_empty());
+        let wire = serde_json::to_value(whisper).unwrap();
+        assert_eq!(wire["engine"], "whisper");
+        assert_eq!(wire["languages"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn fr_1_3_list_models_of_the_installed_manifest_names_each_engine_and_hides_the_vad() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::from_manifest_json(
+            dir.path(),
+            crate::asr::model_manager::EMBEDDED_MANIFEST,
+        )
+        .unwrap();
+        let state = state_with_service(Arc::new(manager));
+        let list = || {
+            state
+                .list_models()
+                .unwrap_or_else(|_| panic!("list_models must use managed model state"))
+        };
+
+        let listed = list();
+        let ids: Vec<&str> = listed.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "en-es-it-pt",
+                "tiny",
+                "base",
+                "small",
+                "medium",
+                "large-v3-turbo"
+            ],
+            "the default pack is listed first and the VAD file is not a model"
+        );
+        for model in &listed {
+            if model.id == "en-es-it-pt" {
+                assert_eq!(model.engine, ModelEngine::Tinyasr);
+                assert_eq!(model.languages, ["en", "es", "it", "pt"]);
+                assert_eq!(model.size_bytes, 34_138_702, "pack and VAD download");
+            } else {
+                assert_eq!(model.engine, ModelEngine::Whisper, "{}", model.id);
+                assert!(model.languages.is_empty(), "{}", model.id);
+            }
+            assert!(!model.installed, "{}", model.id);
+            assert_eq!(model.path, None, "{}", model.id);
+        }
+
+        // The pack file alone is not an installed model; with the VAD it is.
+        std::fs::write(dir.path().join("en-es-it-pt.tzf"), b"pack").unwrap();
+        assert!(!list()[0].installed);
+        std::fs::write(dir.path().join("silero_vad.onnx"), b"vad").unwrap();
+        let pack = list().remove(0);
+        assert!(pack.installed);
+        assert!(pack
+            .path
+            .is_some_and(|path| path.ends_with("en-es-it-pt.tzf")));
+    }
+
     #[test]
     fn fr_1_3_download_emits_progress_and_cancel_aborts_then_cleans_partial_only() {
         let models = Arc::new(ControlledModelDownloads::default());

@@ -1896,4 +1896,263 @@ mod tests {
         );
         assert_eq!(fs::read(temp.path().join("pack.tzf")).unwrap(), b"pack");
     }
+
+    // -----------------------------------------------------------------------
+    // Characterization of what the pack implementation added on top of the
+    // contract above: the download plan, the size shown for a pack, the two
+    // remaining inflate refusals and two manifest rules.
+    // -----------------------------------------------------------------------
+
+    /// A tinyasr pack `id` -> `<id>.tzf` that requires `requires`.
+    fn pack_requiring(id: &str, requires: &[&str]) -> Value {
+        let mut pack = gzip_entry(
+            id,
+            &format!("{id}.tzf"),
+            "tinyasr",
+            b"gz",
+            4,
+            &sha256_hex(b"pack"),
+        );
+        pack["languages"] = json!(["en"]);
+        pack["requires"] = json!(requires);
+        pack
+    }
+
+    fn vad_entry() -> Value {
+        gzip_entry(
+            "vad",
+            "silero_vad.onnx",
+            "vad",
+            b"gz",
+            3,
+            &sha256_hex(b"vad"),
+        )
+    }
+
+    fn manager_of(models: Vec<Value>) -> (tempfile::TempDir, ModelManager) {
+        let temp = tempfile::tempdir().expect("real model directory");
+        let manager = ModelManager::from_manifest_json(temp.path(), &manifest_of(models))
+            .expect("the fixture manifest is valid");
+        (temp, manager)
+    }
+
+    #[test]
+    fn fr_1_2_download_plan_fetches_a_missing_requirement_before_the_model() {
+        let (temp, manager) = pack_vad_whisper_manager();
+        assert_eq!(
+            manager.download_plan("pack").unwrap(),
+            ["vad", "pack"],
+            "the VAD file comes first: a pack is unusable without it"
+        );
+        assert_eq!(manager.download_plan("vad").unwrap(), ["vad"]);
+        assert_eq!(
+            manager.download_plan("tiny").unwrap(),
+            ["tiny"],
+            "a whisper model requires nothing"
+        );
+
+        // A pack file without its VAD does not change what is still needed.
+        fs::write(temp.path().join("pack.tzf"), b"pack").unwrap();
+        assert_eq!(manager.download_plan("pack").unwrap(), ["vad", "pack"]);
+
+        fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
+        assert_eq!(
+            manager.download_plan("pack").unwrap(),
+            ["pack"],
+            "an installed requirement is not fetched again"
+        );
+
+        assert!(matches!(
+            manager.download_plan("missing"),
+            Err(ModelManagerError::UnknownModel(_))
+        ));
+    }
+
+    #[test]
+    fn fr_1_2_download_plan_follows_transitive_requirements_once_and_in_order() {
+        let (temp, manager) = manager_of(vec![
+            pack_requiring("top", &["middle", "vad"]),
+            pack_requiring("middle", &["vad"]),
+            vad_entry(),
+        ]);
+        assert_eq!(
+            manager.download_plan("top").unwrap(),
+            ["vad", "middle", "top"],
+            "each requirement once, before the entry that needs it"
+        );
+
+        fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
+        assert_eq!(manager.download_plan("top").unwrap(), ["middle", "top"]);
+        fs::write(temp.path().join("top.tzf"), b"pack").unwrap();
+        assert!(
+            manager.resolve_installed("top").is_err(),
+            "a requirement of a requirement is still missing"
+        );
+        fs::write(temp.path().join("middle.tzf"), b"pack").unwrap();
+        assert_eq!(
+            manager.resolve_installed("top").unwrap(),
+            temp.path().join("top.tzf")
+        );
+    }
+
+    #[test]
+    fn fr_1_2_cyclic_requirements_end_instead_of_looping() {
+        let (temp, manager) = manager_of(vec![
+            pack_requiring("first", &["second"]),
+            pack_requiring("second", &["first", "vad"]),
+            vad_entry(),
+        ]);
+        assert_eq!(
+            manager.download_plan("first").unwrap(),
+            ["vad", "second", "first"]
+        );
+        let plan = manager.download_plan("second").unwrap();
+        assert_eq!(plan.last().map(String::as_str), Some("second"));
+        let mut sorted = plan.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["first", "second", "vad"], "each entry once");
+
+        // Everything else that walks the requirements ends as well.
+        let listed = manager.list_models().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed.iter().all(|model| model.size_bytes == 6),
+            "both packs fetch each other and the VAD: {listed:?}"
+        );
+        assert!(manager.resolve_installed("first").is_err());
+        for file in ["first.tzf", "second.tzf", "silero_vad.onnx"] {
+            fs::write(temp.path().join(file), b"file").unwrap();
+        }
+        assert!(manager.resolve_installed("first").is_ok());
+        assert!(manager.resolve_installed("second").is_ok());
+        manager.remove_partial("first").unwrap();
+    }
+
+    #[test]
+    fn fr_1_2_the_size_of_a_pack_includes_what_it_requires() {
+        let size_of = |manager: &ModelManager, id: &str| {
+            let models = manager.list_models().unwrap();
+            let model = models.into_iter().find(|model| model.id == id);
+            model.unwrap_or_else(|| panic!("{id} is listed")).size_bytes
+        };
+
+        let (temp, manager) = pack_vad_whisper_manager();
+        assert_eq!(size_of(&manager, "pack"), 4, "2 bytes of pack + 2 of VAD");
+        assert_eq!(size_of(&manager, "tiny"), 4, "a whisper model is its own");
+        // It is the size of a complete download, also once a part is on disk.
+        fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
+        assert_eq!(size_of(&manager, "pack"), 4);
+
+        let temp = tempfile::tempdir().unwrap();
+        let embedded = ModelManager::from_manifest_json(temp.path(), EMBEDDED_MANIFEST).unwrap();
+        assert_eq!(
+            size_of(&embedded, "en-es-it-pt"),
+            34_138_702,
+            "32,201,841 bytes of pack + 1,936,861 bytes of VAD"
+        );
+        assert_eq!(size_of(&embedded, "tiny"), 77_691_713);
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_an_inflate_shorter_than_announced_is_refused() {
+        let plain = b"tiny model";
+        let served = gzip_stored(plain);
+        // The announced checksum is that of the short output, so only the
+        // size can refuse it.
+        let (temp, manager) = pack_manager(&served, plain.len() + 6, &sha256_hex(plain));
+        let error = install_pack(&manager, &served)
+            .await
+            .expect_err("fewer inflated bytes than announced must be refused");
+        assert!(
+            matches!(&error, ModelManagerError::Io(cause) if cause.kind() == io::ErrorKind::InvalidData),
+            "{error}"
+        );
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+
+        // The same rule on the reader path.
+        let error = manager
+            .install_from_reader("pack", Cursor::new(served), |_| {})
+            .expect_err("the reader path refuses it too");
+        assert!(matches!(error, ModelManagerError::Io(_)), "{error}");
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+        assert!(manager.resolve_installed("pack").is_err());
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_bytes_after_the_gzip_member_are_refused() {
+        let plain = b"tiny model bytes";
+        let member = gzip_stored(plain);
+        let with_garbage = [member.as_slice(), b"trailing bytes"].concat();
+        let with_second_member = [member.as_slice(), member.as_slice()].concat();
+        for served in [with_garbage, with_second_member] {
+            // Size and checksum of the first member are exactly as announced.
+            let (temp, manager) = pack_manager(&served, plain.len(), &sha256_hex(plain));
+            let error = install_pack(&manager, &served)
+                .await
+                .expect_err("data after the gzip member must be refused");
+            assert!(
+                matches!(&error, ModelManagerError::Io(cause) if cause.kind() == io::ErrorKind::InvalidData),
+                "{error}"
+            );
+            assert_eq!(files_in(temp.path()), Vec::<String>::new());
+            assert!(manager.resolve_installed("pack").is_err());
+        }
+    }
+
+    #[test]
+    fn a_file_name_must_be_of_the_kind_its_engine_stores() {
+        let entry = |engine: &str, file: &str| {
+            let mut entry = gzip_entry("entry", file, engine, b"gz", 4, &sha256_hex(b"pack"));
+            if engine == "tinyasr" {
+                entry["languages"] = json!(["en"]);
+            }
+            manifest_of(vec![entry])
+        };
+        for (engine, file) in [
+            ("whisper", "ggml-tiny.bin"),
+            ("tinyasr", "pack.tzf"),
+            ("vad", "silero_vad.onnx"),
+        ] {
+            ModelManifest::from_json(&entry(engine, file))
+                .unwrap_or_else(|error| panic!("{engine} stores {file}: {error}"));
+        }
+        for (engine, file) in [
+            ("whisper", "pack.tzf"),
+            ("whisper", "silero_vad.onnx"),
+            ("whisper", "ggml-.bin"),
+            ("tinyasr", "ggml-pack.bin"),
+            ("tinyasr", "silero_vad.onnx"),
+            ("tinyasr", ".tzf"),
+            ("vad", "pack.tzf"),
+            ("vad", "ggml-vad.bin"),
+            ("vad", "other_vad.onnx"),
+        ] {
+            assert!(
+                matches!(
+                    ModelManifest::from_json(&entry(engine, file)),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "an entry of engine {engine} must not be stored as {file}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_cannot_require_itself() {
+        let own = manifest_of(vec![pack_requiring("pack", &["pack"]), vad_entry()]);
+        assert!(matches!(
+            ModelManifest::from_json(&own),
+            Err(ModelManagerError::InvalidManifest(_))
+        ));
+        let also_own = manifest_of(vec![pack_requiring("pack", &["vad", "pack"]), vad_entry()]);
+        assert!(matches!(
+            ModelManifest::from_json(&also_own),
+            Err(ModelManagerError::InvalidManifest(_))
+        ));
+        ModelManifest::from_json(&manifest_of(vec![
+            pack_requiring("pack", &["vad"]),
+            vad_entry(),
+        ]))
+        .expect("requiring another entry is valid");
+    }
 }

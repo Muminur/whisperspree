@@ -255,4 +255,75 @@ mod tests {
         let models = ModelManager::new(dir.path()).unwrap();
         assert_eq!(resolve_local_model(&stored, &models).unwrap().0, "base");
     }
+
+    // T3.19. The provider itself is specified through sessions in
+    // `tests/session_runtime.rs`; here only the Whisper tier lookup.
+
+    /// The named Whisper models next to an installed tinyasr pack and its VAD.
+    fn whisper_models_next_to_the_pack(whisper: &[&str]) -> (tempfile::TempDir, ModelManager) {
+        let dir = tempfile::tempdir().unwrap();
+        for model in whisper {
+            std::fs::write(dir.path().join(format!("ggml-{model}.bin")), b"model").unwrap();
+        }
+        for file in ["en-es-it-pt.tzf", "silero_vad.onnx"] {
+            std::fs::write(dir.path().join(file), b"model").unwrap();
+        }
+        let models = ModelManager::new(dir.path()).unwrap();
+        assert!(models.resolve_installed("en-es-it-pt").is_ok());
+        (dir, models)
+    }
+
+    #[test]
+    fn fr_1_1_the_whisper_tier_is_resolved_the_same_next_to_a_tinyasr_pack() {
+        let (dir, models) = whisper_models_next_to_the_pack(&["small", "medium"]);
+        for engine in ["tinyasr", "whisper"] {
+            let mut settings = Settings::default();
+            settings.asr.local_engine = engine.into();
+            settings.asr.local_model = "medium".into();
+            assert_eq!(
+                resolve_local_model(&settings, &models).unwrap(),
+                ("medium".to_owned(), dir.path().join("ggml-medium.bin"))
+            );
+            settings.asr.effective_local_model = Some("small".into());
+            assert_eq!(
+                resolve_local_model(&settings, &models).unwrap(),
+                ("small".to_owned(), dir.path().join("ggml-small.bin")),
+                "the automatic downgrade still wins"
+            );
+            settings.asr.effective_local_model = Some("base".into());
+            assert_eq!(
+                resolve_local_model(&settings, &models).unwrap().0,
+                "medium",
+                "a downgrade that is not installed is still only a hint"
+            );
+            settings.asr.local_model = "base".into();
+            let missing = resolve_local_model(&settings, &models).unwrap_err();
+            assert_eq!(missing.code(), "ASR-NOMODEL");
+        }
+    }
+
+    /// `asr.localModel` is a free string. Naming a pack or the VAD file must
+    /// not hand that file to the Whisper decoder.
+    #[test]
+    fn t3_19_the_whisper_tier_never_resolves_a_tinyasr_pack_or_the_vad_file() {
+        let (dir, models) = whisper_models_next_to_the_pack(&["small"]);
+        for not_whisper in ["en-es-it-pt", "silero-vad"] {
+            let mut settings = Settings::default();
+            settings.asr.local_model = not_whisper.into();
+            let resolved = resolve_local_model(&settings, &models);
+            assert_eq!(
+                resolved.as_ref().map_err(Error::code).err(),
+                Some("ASR-NOMODEL"),
+                "{not_whisper} is not a Whisper model: {resolved:?}"
+            );
+
+            settings.asr.local_model = "small".into();
+            settings.asr.effective_local_model = Some(not_whisper.into());
+            assert_eq!(
+                resolve_local_model(&settings, &models).unwrap(),
+                ("small".to_owned(), dir.path().join("ggml-small.bin")),
+                "{not_whisper} as the downgrade is ignored like a missing model"
+            );
+        }
+    }
 }
