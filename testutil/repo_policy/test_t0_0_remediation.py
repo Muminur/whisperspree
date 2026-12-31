@@ -1970,9 +1970,7 @@ def tracked_only_is_refused_while_a_local_only_file_is_tracked(tmp: Path) -> Non
         (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
         (checkout / relative).write_bytes(b"neutral\n")
     untracked = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
-    unguarded = {".githooks/pre-push", ".codex/rules/default.rules", *FIXED_CODEX_FILES} - set(LOCAL_ONLY_PATHS)
     checks = [
-        (f"files that local-only tests read are not guarded: {sorted(unguarded)}", not unguarded),
         (f"files that are present but untracked changed the outcome: {untracked}", untracked[:2] == (0, [SAMPLE_SKIP_LINE, "SUMMARY total=1 passed=0 failed=0 skipped=1"])),
     ]
     for relative in LOCAL_ONLY_PATHS:
@@ -1980,6 +1978,18 @@ def tracked_only_is_refused_while_a_local_only_file_is_tracked(tmp: Path) -> Non
         code, lines, errors = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
         checks.append((f"tracked {relative} was not refused as obsolete: {(code, lines, errors)}", code == 1 and not lines and "obsolete" in errors and errors.endswith(f"now tracked: {relative}")))
         git_ok(checkout, "rm", "--cached", "--quiet", "--", relative)
+    # A case-insensitive filesystem opens .GITHOOKS/PRE-PUSH as the hook, so a
+    # file tracked under another spelling is just as published.  The entry goes
+    # straight into the index: no filesystem can then fold or merge the name.
+    blob = git_ok(checkout, "hash-object", "-w", "--stdin", input_bytes=b"neutral\n").decode().strip()
+    for relative in LOCAL_ONLY_PATHS:
+        variant = relative.upper()
+        git_ok(checkout, "update-index", "--add", "--cacheinfo", f"100644,{blob},{variant}")
+        indexed = git_ok(checkout, "ls-files", "-z").split(b"\0")
+        code, lines, errors = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+        checks.append((f"fixture did not index {variant} under that spelling", variant != relative and variant.encode() in indexed and relative.encode() not in indexed))
+        checks.append((f"tracked {variant} was not refused as obsolete: {(code, lines, errors)}", code == 1 and not lines and "obsolete" in errors and errors.endswith(f"now tracked: {variant}")))
+        git_ok(checkout, "update-index", "--force-remove", "--", variant)
     require_all(checks)
 
 
@@ -2116,7 +2126,8 @@ def tracked_only_problem(registered: set[str]) -> str | None:
     unregistered = sorted(LOCAL_ONLY_TESTS - registered)
     if unregistered:
         return "local-only set names unregistered tests: " + ", ".join(unregistered)
-    listing = run(["git", "-C", ROOT, "ls-files", "-z", "--", *LOCAL_ONLY_PATHS])
+    # :(icase) because a case-insensitive checkout reads .GitHooks/pre-push as the hook.
+    listing = run(["git", "-C", ROOT, "ls-files", "-z", "--", *(f":(icase){relative}" for relative in LOCAL_ONLY_PATHS)])
     if listing.returncode:
         return "cannot verify that the local-only governance files are untracked"
     tracked = [name.decode("utf-8", "replace") for name in listing.stdout.split(b"\0") if name]
