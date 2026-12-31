@@ -237,7 +237,13 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
     async fn flush_forwarder(&mut self) {
         if let Some(flush) = self.flush.take() {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if flush.send(ack_tx).await.is_ok() {
+            let sent = flush.send(ack_tx).await.is_ok();
+            // A forwarder that ends by itself (a recognizer may close its
+            // event channel when it finishes) can miss a request sent at that
+            // moment. The request, and with it the acknowledgement this waits
+            // for, is only dropped once this last sender is gone.
+            drop(flush);
+            if sent {
                 let _ = ack_rx.await;
             }
         }
