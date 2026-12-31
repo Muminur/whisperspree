@@ -572,3 +572,241 @@ fn invalid_wire_values_name_the_actual_problem() {
         "\"F13\" is not a supported push-to-talk key"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FR-1.3: Esc while the session is still finalizing. The bridge serves the
+// hotkey actions one at a time; a stop does not end before the recognizer
+// has, so the bridge must not wait for it before it reads the next action.
+//
+// Timing: the runtime double holds every stop until the test lets it go, so
+// "the stop has not ended" is a fact, not a race. Positive waits have a 10 s
+// deadline.
+// ---------------------------------------------------------------------------
+
+type Outcome = Result<(), whisperspree_lib::error::Error>;
+type Request = (&'static str, mpsc::Sender<Outcome>);
+
+#[derive(Default)]
+struct Serial {
+    /// Requests in the order they reached the runtime.
+    requested: Vec<&'static str>,
+    /// Requests in the order the session thread finished them.
+    served: Vec<&'static str>,
+    stops_held: bool,
+    stops_fail: bool,
+}
+
+/// A runtime with one session thread, like the real one: requests are served
+/// in the order they were made, each caller waits for its own result, and a
+/// stop can be queued without waiting for it.
+struct SerialRuntime {
+    state: Arc<(Mutex<Serial>, std::sync::Condvar)>,
+    queue: Mutex<mpsc::Sender<Request>>,
+}
+
+impl SerialRuntime {
+    fn new(stops_held: bool, stops_fail: bool) -> Arc<Self> {
+        let state = Arc::new((
+            Mutex::new(Serial {
+                stops_held,
+                stops_fail,
+                ..Serial::default()
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let (queue, requests) = mpsc::channel::<Request>();
+        let session = Arc::clone(&state);
+        std::thread::spawn(move || {
+            while let Ok((name, reply)) = requests.recv() {
+                let (serial, changed) = &*session;
+                let mut serial = serial.lock().unwrap();
+                while name == "stop" && serial.stops_held {
+                    serial = changed.wait(serial).unwrap();
+                }
+                serial.served.push(name);
+                let outcome = if name == "stop" && serial.stops_fail {
+                    Err(whisperspree_lib::error::Error::AsrSlow("double".into()))
+                } else {
+                    Ok(())
+                };
+                changed.notify_all();
+                drop(serial);
+                let _ = reply.send(outcome);
+            }
+        });
+        Arc::new(Self {
+            state,
+            queue: Mutex::new(queue),
+        })
+    }
+
+    /// Queues the request now; the returned closure waits for its result.
+    fn request(&self, name: &'static str) -> whisperspree_lib::pipeline::PendingStop {
+        let (reply, outcome) = mpsc::channel();
+        {
+            // One lock for both, so `requested` is the order of the queue.
+            let mut serial = self.state.0.lock().unwrap();
+            serial.requested.push(name);
+            self.queue.lock().unwrap().send((name, reply)).unwrap();
+            self.state.1.notify_all();
+        }
+        Box::new(move || outcome.recv().unwrap())
+    }
+
+    fn release_stops(&self) {
+        self.state.0.lock().unwrap().stops_held = false;
+        self.state.1.notify_all();
+    }
+
+    fn requested(&self) -> Vec<&'static str> {
+        self.state.0.lock().unwrap().requested.clone()
+    }
+
+    fn served(&self) -> Vec<&'static str> {
+        self.state.0.lock().unwrap().served.clone()
+    }
+
+    /// Waits until the runtime has received `count` requests.
+    fn wait_for_requests(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (serial, changed) = &*self.state;
+        let mut serial = serial.lock().unwrap();
+        while serial.requested.len() < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Not while the state is locked: the stops are released on
+                // the way out and need it.
+                let requested = serial.requested.clone();
+                drop(serial);
+                panic!("the runtime received only {requested:?} within 10 s");
+            }
+            serial = changed.wait_timeout(serial, left).unwrap().0;
+        }
+    }
+}
+
+impl DictationRuntime for SerialRuntime {
+    fn start_dictation(&self) -> Outcome {
+        self.request("start")()
+    }
+    fn stop_dictation(&self) -> Outcome {
+        self.request("stop")()
+    }
+    fn stop_dictation_queued(&self) -> whisperspree_lib::pipeline::PendingStop {
+        self.request("stop")
+    }
+    fn cancel_dictation(&self) -> Outcome {
+        self.request("cancel")()
+    }
+    fn cancel_silent_dictation(&self) -> Outcome {
+        self.request("cancel_silent")()
+    }
+}
+
+/// Releases the held stops when the test ends, also when it fails.
+struct ReleaseStops(Arc<SerialRuntime>);
+
+impl Drop for ReleaseStops {
+    fn drop(&mut self) {
+        self.0.release_stops();
+    }
+}
+
+#[test]
+fn fr_1_3_escape_reaches_the_runtime_while_the_stop_of_the_key_release_has_not_ended() {
+    let runtime = SerialRuntime::new(true, false);
+    let release = ReleaseStops(Arc::clone(&runtime));
+    let (actions, receiver) = mpsc::channel();
+    let worker = whisperspree_lib::hotkey::spawn_action_bridge(runtime.clone(), receiver);
+
+    // Press, release (the recognizer does not finish), then Esc.
+    actions.send(HotkeyAction::Start).unwrap();
+    actions.send(HotkeyAction::Stop).unwrap();
+    actions.send(HotkeyAction::Cancel).unwrap();
+    runtime.wait_for_requests(3);
+    assert_eq!(runtime.requested(), ["start", "stop", "cancel"]);
+    assert_eq!(runtime.served(), ["start"], "the stop is still running");
+
+    drop(release);
+    drop(actions);
+    worker.join().unwrap();
+    assert_eq!(runtime.served(), ["start", "stop", "cancel"]);
+}
+
+#[test]
+fn fr_1_3_actions_reach_the_runtime_in_the_order_they_were_pressed() {
+    let runtime = SerialRuntime::new(true, false);
+    let release = ReleaseStops(Arc::clone(&runtime));
+    let (actions, receiver) = mpsc::channel();
+    let worker = whisperspree_lib::hotkey::spawn_action_bridge(runtime.clone(), receiver);
+
+    // A start that follows a stop waits for it; it never overtakes it.
+    for action in [
+        HotkeyAction::Stop,
+        HotkeyAction::Start,
+        HotkeyAction::Stop,
+        HotkeyAction::CancelSilent,
+        HotkeyAction::Start,
+    ] {
+        actions.send(action).unwrap();
+    }
+    runtime.wait_for_requests(2);
+    assert_eq!(runtime.requested(), ["stop", "start"]);
+    assert_eq!(runtime.served(), [""; 0], "nothing ends before the stop");
+
+    drop(release);
+    drop(actions);
+    worker.join().unwrap();
+    let pressed = ["stop", "start", "stop", "cancel_silent", "start"];
+    assert_eq!(runtime.requested(), pressed);
+    assert_eq!(runtime.served(), pressed);
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The result of a stop is read off the bridge thread now; a failure is
+/// still logged with its code and the action, as for every other action.
+#[test]
+fn fr_1_3_a_stop_that_fails_is_still_logged_with_its_code() {
+    // The line is written on another thread, so the capture is the process
+    // default. No other test of this file reads the log.
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+
+    let runtime = SerialRuntime::new(false, true);
+    let (actions, receiver) = mpsc::channel();
+    let worker = whisperspree_lib::hotkey::spawn_action_bridge(runtime.clone(), receiver);
+    actions.send(HotkeyAction::Stop).unwrap();
+    drop(actions);
+    // Joining the bridge also waits for the result of the stop.
+    worker.join().unwrap();
+
+    let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let line = logged
+        .lines()
+        .find(|line| line.contains("hotkey action dispatch failed"))
+        .unwrap_or_else(|| panic!("the failed stop was not logged: {logged}"));
+    assert!(line.contains("ASR-SLOW") && line.contains("Stop"), "{line}");
+}

@@ -2752,7 +2752,11 @@ fn t3_19_a_failed_warm_up_is_tried_again_once_the_files_on_disk_change() {
     });
     assert_eq!(world.tiny_warms()[1].0, pack_files(&fixture));
     idle_rounds(&mut session, 200);
-    assert_eq!(world.tiny_backends(), 2, "a loaded pack is not warmed again");
+    assert_eq!(
+        world.tiny_backends(),
+        2,
+        "a loaded pack is not warmed again"
+    );
     assert_eq!(world.log(), Vec::<String>::new(), "nothing is shown");
 }
 
@@ -2775,5 +2779,146 @@ fn t3_19_a_pack_that_stays_damaged_is_warmed_once_per_change_on_disk() {
         world.tiny_warms().len() == 2
     });
     idle_rounds(&mut session, 200);
-    assert_eq!(world.tiny_backends(), 2, "one attempt per state of the files");
+    assert_eq!(
+        world.tiny_backends(),
+        2,
+        "one attempt per state of the files"
+    );
+}
+
+fn wait_for_log(world: &World, entry: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while world.count(entry) < count {
+        let log = world.log();
+        assert!(
+            Instant::now() < deadline,
+            "no {count}. \"{entry}\" in 10 s: {log:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// N1: the hotkey route. The key release and Esc arrive one after the other
+/// on the bridge's single thread, so the bridge must hand the cancel on while
+/// the stop of the key release is still waiting for the model.
+#[test]
+fn fr_1_3_escape_after_the_key_release_cancels_a_finalizing_session_through_the_hotkey_bridge() {
+    use whisperspree_lib::hotkey::{spawn_action_bridge, HotkeyAction};
+    let fixture = Arc::new(Fixture::new(
+        serde_json::json!({"mode": "local"}),
+        &[PACK, VAD],
+    ));
+    let world = &fixture.world;
+    // Far beyond every deadline of this test: only the cancel can end it.
+    *world.tiny_limits.lock().unwrap() = Some(TinyLimits {
+        finalize_base: Duration::from_secs(600),
+        ..TinyLimits::default()
+    });
+    let builder = Arc::clone(&fixture);
+    let runtime = Arc::new(SessionRuntime::spawn(move || Ok(builder.build())));
+    let (actions, receiver) = std::sync::mpsc::channel();
+    let bridge = spawn_action_bridge(runtime, receiver);
+
+    actions.send(HotkeyAction::Start).unwrap();
+    wait_for_log(world, "Listening local", 1);
+    world.speak(&speech("f1_short"));
+    world.hold_tiny_finish();
+    let release = ReleaseTinyFinish(world);
+    actions.send(HotkeyAction::Stop).unwrap();
+    world.wait_for_tiny_finish(1);
+    actions.send(HotkeyAction::Cancel).unwrap();
+    wait_for_log(world, "Idle", 1);
+
+    let log = lifecycle(world);
+    assert_eq!(
+        &log[log.len() - 4..],
+        ["Finalizing", "mic close", "cancelled", "Idle"],
+        "{log:?}"
+    );
+    assert_eq!(world.count("Error"), 0, "{log:?}");
+    assert!(world.injected().is_empty());
+
+    // The next press and release dictate as usual.
+    actions.send(HotkeyAction::Start).unwrap();
+    wait_for_log(world, "Listening local", 2);
+    world.speak(&speech("f1_short"));
+    drop(release);
+    actions.send(HotkeyAction::Stop).unwrap();
+    drop(actions);
+    bridge.join().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
+    assert_eq!(world.count("Idle"), 2);
+}
+
+/// N1: a queued stop keeps its place: the requests made after it are served
+/// after it, and its result is the one a waiting stop would have returned.
+#[test]
+fn fr_1_3_a_queued_stop_runs_before_the_requests_made_after_it() {
+    let fixture = Arc::new(Fixture::new(
+        serde_json::json!({"mode": "local"}),
+        &[PACK, VAD],
+    ));
+    let world = &fixture.world;
+    let builder = Arc::clone(&fixture);
+    let runtime = SessionRuntime::spawn(move || Ok(builder.build()));
+    runtime.start_dictation().unwrap();
+    world.speak(&speech("f1_short"));
+    let stopped = runtime.stop_dictation_queued();
+    // Queued behind the stop: it starts the next session, not a second one.
+    runtime
+        .start_dictation()
+        .expect("the start is served after the stop");
+    stopped().expect("the stop finished the first session");
+    assert_eq!(world.injected(), ["tiny words"]);
+    let log = lifecycle(world);
+    assert_eq!(log.last().map(String::as_str), Some("Listening local"));
+    assert_eq!(world.count("Idle"), 1, "{log:?}");
+    runtime.cancel_dictation().unwrap();
+
+    // With nothing to stop the result is still the one of a waiting stop.
+    let idle = runtime.stop_dictation_queued()();
+    assert_eq!(
+        idle.map_err(|error| error.code()),
+        runtime.stop_dictation().map_err(|error| error.code())
+    );
+}
+
+/// N4: Esc was pressed, then the recognizer finishes at once. The wait for
+/// the recognizer looks at the cancel flag only every 20 ms, so a result that
+/// arrives sooner must look at it once more before the text is typed.
+#[test]
+fn fr_1_3_a_cancel_raised_before_the_recognizer_finishes_at_once_types_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    let requested = Arc::new(AtomicBool::new(false));
+    session.set_cancel_signal(Arc::clone(&requested));
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    // The cancel request raises this and is itself queued behind the stop.
+    requested.store(true, Ordering::SeqCst);
+    session.stop().expect("a cancelled stop is not a failure");
+
+    let log = lifecycle(world);
+    assert_eq!(
+        &log[log.len() - 4..],
+        ["Finalizing", "mic close", "cancelled", "Idle"],
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|line| line.starts_with("final ")),
+        "a cancelled dictation has no final transcript: {log:?}"
+    );
+    assert!(world.injected().is_empty(), "the text was typed");
+
+    // The queued request arrives: its session has ended already.
+    session.cancel().unwrap();
+    assert!(!requested.load(Ordering::SeqCst));
+    assert_eq!((world.count("cancelled"), world.count("Idle")), (1, 1));
+
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
 }
