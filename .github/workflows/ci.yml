@@ -89,7 +89,7 @@ jobs:
       # bootstrap) and `main.rs` (bin shim), which are GUI/process glue not
       # exercisable headless.
       - name: Coverage (enforced ≥85% lines)
-        run: cargo llvm-cov --manifest-path src-tauri/Cargo.toml --fail-under-lines 85 --ignore-filename-regex '(^|/)(hotkey/|inject/macos|context/macos|audio/capture)|(^|/)(lib\.rs|main\.rs)$'
+        run: cargo llvm-cov --manifest-path src-tauri/Cargo.toml --fail-under-lines 85 --ignore-filename-regex '(^|/)(hotkey/|inject/macos|context/macos|audio/capture)|(^|/)(lib\.rs|main\.rs)$|(^|/)vendor/'
 
       - name: Hygiene gates
         run: |
