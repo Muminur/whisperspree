@@ -621,4 +621,41 @@ mod tests {
             );
         }
     }
+
+    /// N3: a pack that is served unpacked is on disk what was downloaded, so
+    /// the download checksum is what the installed file must have.
+    #[test]
+    fn t3_19_a_pack_that_is_not_gzipped_is_checked_against_its_download_checksum() {
+        let (pack_sum, vad_sum, inflated) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let manifest = serde_json::json!({
+            "base_url": "https://huggingface.co/models/",
+            "models": [
+                {"id": "plain-pack", "file": "plain.tzf", "engine": "tinyasr", "approx_bytes": 5,
+                 "sha256": pack_sum, "languages": ["en"], "requires": ["plain-vad"]},
+                {"id": "plain-vad", "file": "silero_vad.onnx", "engine": "vad", "approx_bytes": 5,
+                 "sha256": vad_sum},
+                {"id": "packed-pack", "file": "packed.tzf", "engine": "tinyasr", "gzip": true,
+                 "approx_bytes": 5, "sha256": pack_sum, "unpacked_bytes": 5,
+                 "unpacked_sha256": inflated, "languages": ["es"], "requires": ["plain-vad"]},
+            ],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["plain.tzf", "packed.tzf", "silero_vad.onnx"] {
+            std::fs::write(dir.path().join(file), b"model").unwrap();
+        }
+        let models = ModelManager::from_manifest_json(dir.path(), &manifest.to_string()).unwrap();
+
+        let mut settings = Settings::default();
+        settings.asr.language = "en".into();
+        let plain = resolve_tiny_pack(&settings, &models).unwrap();
+        assert_eq!(plain.id, "plain-pack");
+        assert_eq!(plain.files.asr_sha256, Some(pack_sum));
+        assert_eq!(plain.files.vad_sha256, Some(vad_sum.clone()));
+
+        // A gzip entry is inflated on install: only the unpacked checksum fits.
+        settings.asr.language = "es".into();
+        let packed = resolve_tiny_pack(&settings, &models).unwrap();
+        assert_eq!(packed.files.asr_sha256, Some(inflated));
+        assert_eq!(packed.files.vad_sha256, Some(vad_sum));
+    }
 }
