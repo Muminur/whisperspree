@@ -2387,4 +2387,166 @@ mod tests {
             }
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Review round: manifest rules, leftovers, hosts and error texts.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_tinyasr_entry_must_require_a_vad_entry() {
+        let invalid = |models: Vec<Value>, reason: &str| {
+            assert!(
+                matches!(
+                    ModelManifest::from_json(&manifest_of(models)),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "{reason}"
+            );
+        };
+        invalid(
+            vec![pack_requiring("pack", &[]), vad_entry()],
+            "a pack that requires nothing would fail only when a session starts",
+        );
+        let whisper = json!({
+            "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 4, "sha256": WHISPER_TINY_SHA
+        });
+        invalid(
+            vec![pack_requiring("pack", &["tiny"]), whisper, vad_entry()],
+            "a requirement that is not a VAD entry does not count",
+        );
+
+        // Directly or through another entry, each is fine.
+        ModelManifest::from_json(&manifest_of(vec![
+            pack_requiring("top", &["middle"]),
+            pack_requiring("middle", &["vad"]),
+            vad_entry(),
+        ]))
+        .expect("a VAD required through another entry counts");
+        ModelManifest::embedded().expect("the embedded manifest still validates");
+    }
+
+    #[test]
+    fn ec_1_3_an_inflate_that_is_cancelled_or_refused_leaves_no_temp_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let part = temp.path().join("pack.tzf.part");
+        let unpacked = temp.path().join(format!("pack.tzf{INFLATE_PART_SUFFIX}"));
+        fs::write(&part, gzip_stored(b"tiny model bytes")).unwrap();
+
+        // The cancel arrived before the inflate got to its output file.
+        let cancelled = inflate(&part, &unpacked, 16, &AtomicBool::new(true))
+            .expect_err("a cancelled inflate must stop");
+        assert!(matches!(cancelled, ModelManagerError::Io(_)), "{cancelled}");
+        assert_eq!(files_in(temp.path()), ["pack.tzf.part"]);
+
+        // A refused one cleans up after itself as well.
+        inflate(&part, &unpacked, 4, &AtomicBool::new(false))
+            .expect_err("more bytes than announced must be refused");
+        assert_eq!(files_in(temp.path()), ["pack.tzf.part"]);
+
+        inflate(&part, &unpacked, 16, &AtomicBool::new(false)).expect("the intact part inflates");
+        assert_eq!(fs::read(&unpacked).unwrap(), b"tiny model bytes");
+    }
+
+    #[test]
+    fn a_base_url_outside_the_model_hosts_is_refused_when_the_manifest_loads() {
+        let whisper = |base_url: Option<&str>| {
+            let mut entry = json!({
+                "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 4, "sha256": WHISPER_TINY_SHA
+            });
+            if let Some(base_url) = base_url {
+                entry["base_url"] = json!(base_url);
+            }
+            entry
+        };
+        let manifest = |base_url: &str, entry: Value| {
+            ModelManifest::from_json(&json!({ "base_url": base_url, "models": [entry] }).to_string())
+        };
+
+        for allowed in [
+            "https://huggingface.co/org/repo/resolve/main/",
+            "https://cdn-lfs.huggingface.co/",
+            "https://us.aws.cdn.hf.co/",
+        ] {
+            manifest(allowed, whisper(None)).expect(allowed);
+            manifest("https://huggingface.co/", whisper(Some(allowed))).expect(allowed);
+        }
+        for elsewhere in [
+            "https://models.example.invalid/",
+            "https://huggingface.co.example.invalid/",
+            "https://evilhf.co/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(
+                matches!(
+                    manifest(elsewhere, whisper(None)),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "manifest base_url {elsewhere}"
+            );
+            assert!(
+                matches!(
+                    manifest("https://huggingface.co/", whisper(Some(elsewhere))),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "entry base_url {elsewhere}"
+            );
+            let valid = manifest("https://huggingface.co/", whisper(None)).unwrap();
+            assert!(
+                matches!(
+                    valid.with_base_url(elsewhere),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "override {elsewhere}"
+            );
+        }
+    }
+
+    /// A manifest that skipped validation must still not reach another host.
+    #[tokio::test]
+    async fn a_download_from_a_host_outside_the_model_hosts_is_refused_before_any_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (connected, was_connected) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                let _ = connected.send(());
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifest = ModelManifest::from_json(FIXTURE_MANIFEST).unwrap();
+        manifest.base_url = format!("https://{address}/models/");
+        let manager = ModelManager {
+            models_dir: temp.path().to_path_buf(),
+            manifest,
+        };
+
+        let error = manager
+            .download("tiny", |_| {})
+            .await
+            .expect_err("a host that is not a model host must be refused");
+        assert!(matches!(error, ModelManagerError::Network(_)), "{error}");
+        let reached = tokio::time::timeout(Duration::from_millis(300), was_connected).await;
+        assert!(reached.is_err(), "a connection was made");
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+    }
+
+    /// The text of an error is logged and sent over IPC; the request failure
+    /// with its URL is covered in `ipc/commands.rs`.
+    #[test]
+    fn p3_an_unsafe_part_path_error_does_not_name_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().to_string_lossy().into_owned();
+        let part = temp.path().join("ggml-tiny.bin.part");
+        fs::create_dir(&part).unwrap();
+        let manager = ModelManager::from_manifest_json(temp.path(), FIXTURE_MANIFEST).unwrap();
+        let error = manager
+            .install_from_reader("tiny", Cursor::new(b"1234".to_vec()), |_| {})
+            .expect_err("a part path that is a directory is refused");
+        assert!(
+            matches!(error, ModelManagerError::UnsafePartPath(_)),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(&directory), "{error}");
+        assert!(error.to_string().contains("partial-download"), "{error}");
+    }
 }
