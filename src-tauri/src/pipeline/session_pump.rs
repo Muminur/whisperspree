@@ -119,6 +119,11 @@ const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 30;
 /// How far the replay buffer overshoots the ceiling before it is trimmed, so
 /// that 30 s of audio is not shifted for every 30 ms frame.
 const UTTERANCE_TRIM_SAMPLES: usize = 16_000;
+/// The silence all pauses of one EC-1.1 replay stand for, at most. With the
+/// 30 s of retained speech a replay is then at most 45 s of audio, which
+/// leaves a recognizer that gives up at 60 s of unprocessed audio (tinyasr)
+/// room for what is said while it catches up.
+const MAX_REPLAY_SILENCE_MS: u32 = 15_000;
 
 impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     pub fn new(recognizer: R, gate: G) -> Self {
@@ -299,22 +304,30 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
     /// its predecessor did: the speech in order, and between two phrases the
     /// `endpoint_silence` that stands for the pause the gate dropped. Without
     /// the pauses a streaming recognizer hears the phrases butted together.
+    ///
+    /// The replay arrives at once, so all of it waits for the recognizer,
+    /// and a streaming one takes each pause as that much silence. Together
+    /// the pauses stand for at most [`MAX_REPLAY_SILENCE_MS`]: when there are
+    /// more than fit, each one is replayed equally shorter.
     pub fn replay_utterance(&mut self) -> Result<(), Error> {
         let start = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
         let audio = &self.utterance[start..];
         let first = self.gated_samples - audio.len() as u64;
+        // A pause at the very start has no speech before it anymore.
+        let replayed = |&(position, silence_ms): &(u64, u32)| {
+            let end = position.checked_sub(first).filter(|end| *end > 0)?;
+            Some((end, silence_ms))
+        };
+        let pauses = self.pauses.iter().filter_map(replayed).count();
+        let longest = MAX_REPLAY_SILENCE_MS / u32::try_from(pauses).unwrap_or(u32::MAX).max(1);
         let mut fed = 0;
-        for &(position, silence_ms) in &self.pauses {
-            // A pause at the very start has no speech before it anymore.
-            let Some(end) = position.checked_sub(first).filter(|end| *end > 0) else {
-                continue;
-            };
+        for (end, silence_ms) in self.pauses.iter().filter_map(replayed) {
             let end = usize::try_from(end).unwrap_or(usize::MAX).min(audio.len());
             if end > fed {
                 self.recognizer.feed(&audio[fed..end])?;
                 fed = end;
             }
-            self.recognizer.endpoint_silence(silence_ms)?;
+            self.recognizer.endpoint_silence(silence_ms.min(longest))?;
         }
         if fed < audio.len() {
             self.recognizer.feed(&audio[fed..])?;
