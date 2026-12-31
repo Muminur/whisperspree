@@ -7,7 +7,10 @@
 //! added.
 
 use crate::{
-    asr::model_manager::{DownloadProgress, InstalledModel, ModelManager, ModelManagerError},
+    asr::model_manager::{
+        DownloadProgress, InstalledModel, ModelDetails, ModelEngine, ModelManager,
+        ModelManagerError,
+    },
     audio::{self, AudioInputDevice},
     error::{ApiError, Error},
     hotkey::{HotkeyConfig, HotkeyControl, HotkeyController},
@@ -274,6 +277,10 @@ impl ModelDownloadService for ModelManager {
         self.list_models()
     }
 
+    fn model_details(&self, id: &str) -> Result<ModelDetails, ModelManagerError> {
+        self.details(id)
+    }
+
     fn download(&self, id: String, mut on_progress: ModelProgressCallback) -> ModelDownloadFuture {
         let manager = self.clone();
         Box::pin(async move { manager.download(&id, &mut on_progress).await })
@@ -509,10 +516,17 @@ impl IpcState {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, ApiError> {
-        self.model_service
-            .list_models()
-            .map(|models| models.into_iter().map(ModelInfo::from).collect())
-            .map_err(map_model_error)
+        let list = || {
+            let models = self.model_service.list_models()?;
+            models
+                .into_iter()
+                .map(|model| {
+                    let details = self.model_service.model_details(&model.id)?;
+                    Ok(ModelInfo::new(model, details))
+                })
+                .collect::<Result<_, ModelManagerError>>()
+        };
+        list().map_err(map_model_error)
     }
 
     fn delete_model(&self, id: &str) -> Result<(), ApiError> {
@@ -866,14 +880,16 @@ fn throttle_progress(
     }
 }
 
-impl From<InstalledModel> for ModelInfo {
-    fn from(model: InstalledModel) -> Self {
+impl ModelInfo {
+    fn new(model: InstalledModel, details: ModelDetails) -> Self {
         Self {
             id: model.id,
             label: model.label,
             size_bytes: model.size_bytes,
             installed: model.installed,
             path: model.path.map(|path| path.to_string_lossy().into_owned()),
+            engine: details.engine,
+            languages: details.languages,
         }
     }
 }
@@ -919,6 +935,10 @@ pub struct ModelInfo {
     pub installed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// `whisper` or `tinyasr`; VAD files are never listed.
+    pub engine: ModelEngine,
+    /// Language codes a tinyasr pack serves; empty for a Whisper model.
+    pub languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

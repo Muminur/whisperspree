@@ -4,7 +4,7 @@
 //! belongs here so the command module remains an adapter rather than the
 //! application-state definition.
 
-use crate::asr::model_manager::{DownloadProgress, ModelManagerError};
+use crate::asr::model_manager::{DownloadProgress, ModelDetails, ModelManagerError};
 use crate::inject::{InjectContext, Injector};
 use crate::pipeline::SessionEventSink;
 use crate::{
@@ -93,6 +93,11 @@ pub(crate) trait ModelDownloadService: Send + Sync {
     fn list_models(
         &self,
     ) -> Result<Vec<crate::asr::model_manager::InstalledModel>, ModelManagerError>;
+    /// Engine and languages of a listed model. A service that only knows
+    /// Whisper models keeps this default.
+    fn model_details(&self, _id: &str) -> Result<ModelDetails, ModelManagerError> {
+        Ok(ModelDetails::default())
+    }
     fn download(&self, id: String, on_progress: ModelProgressCallback) -> ModelDownloadFuture;
     fn delete(&self, id: &str) -> Result<(), ModelManagerError>;
     fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError>;
