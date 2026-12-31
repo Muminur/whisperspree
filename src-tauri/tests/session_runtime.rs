@@ -2312,8 +2312,10 @@ impl Drop for ReleaseTinyFinish<'_> {
 fn t3_19_a_tinyasr_model_that_hangs_at_the_release_ends_in_asr_slow_then_idle() {
     let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
     let world = &fixture.world;
+    // The next session of this test must finish within the same bound, so it
+    // is not shorter than 3 s.
     *world.tiny_limits.lock().unwrap() = Some(TinyLimits {
-        finalize_base: Duration::from_millis(100),
+        finalize_base: Duration::from_secs(3),
         ..TinyLimits::default()
     });
     let mut session = fixture.build();

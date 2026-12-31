@@ -1936,20 +1936,30 @@ async fn an_engine_on_the_real_backend_reports_a_bad_pack_at_start_and_starts_no
 // pile up without limit.
 //
 // Timing: the model double is held until the test lets it go, so a bound that
-// expires is never a race. The bounds below are short only to keep the tests
-// fast; every wait for them has the usual 10 s deadline.
+// expires is never a race. The same engines also run sessions that must
+// finish in time, so no bound here is shorter than 3 s; the queue tests keep
+// production's 5 s. Every wait has the usual 10 s deadline.
 // ---------------------------------------------------------------------------
 
-/// A started session whose `finalize` gives up after 100 ms plus twice the
-/// queued audio, and whose queue takes one second of audio.
-async fn started_with_short_limits() -> (TinyAsrEngine, Fake, mpsc::Receiver<AsrEvent>, Installed) {
+/// `finalize` gives up after 3 s plus twice the queued audio.
+const GIVES_UP_AFTER_3_S: TinyLimits = TinyLimits {
+    finalize_base: Duration::from_secs(3),
+    finalize_audio_factor: 2,
+    max_queued_audio: Duration::from_secs(60),
+};
+/// The queue takes one second of audio; `finalize` waits as in production.
+const QUEUES_ONE_SECOND: TinyLimits = TinyLimits {
+    finalize_base: Duration::from_secs(5),
+    finalize_audio_factor: 2,
+    max_queued_audio: Duration::from_secs(1),
+};
+
+/// A started session with other bounds than production's.
+async fn started_with(
+    limits: TinyLimits,
+) -> (TinyAsrEngine, Fake, mpsc::Receiver<AsrEvent>, Installed) {
     let installed = Installed::new();
     let fake = Fake::default();
-    let limits = TinyLimits {
-        finalize_base: Duration::from_millis(100),
-        max_queued_audio: Duration::from_secs(1),
-        ..TinyLimits::default()
-    };
     let mut engine = TinyAsrEngine::with_limits(fake.clone(), installed.files(), THREADS, limits);
     let (tx, rx) = mpsc::channel(256);
     within("start", engine.start(config(Some("en")), tx))
@@ -1981,7 +1991,7 @@ fn the_default_finalize_bound_is_five_seconds_plus_twice_the_queued_audio() {
 
 #[tokio::test]
 async fn finalize_gives_up_on_a_model_that_never_returns_from_finish() {
-    let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+    let (mut engine, fake, mut rx, _installed) = started_with(GIVES_UP_AFTER_3_S).await;
     fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["kept"], 0.0))]);
     fake.on_finish(1, vec![TinyEvent::Commit(words(&["late"], 1.0))]);
     engine.feed(&audio(FRAME, 0.25)).unwrap();
@@ -2032,7 +2042,7 @@ async fn finalize_gives_up_on_a_model_that_never_returns_from_finish() {
 
 #[tokio::test]
 async fn finalize_gives_up_on_a_model_that_never_returns_from_push() {
-    let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+    let (mut engine, fake, mut rx, _installed) = started_with(GIVES_UP_AFTER_3_S).await;
     fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["late"], 0.0))]);
     let hold = fake.hold_pushes();
     engine.feed(&audio(FRAME, 0.25)).unwrap();
@@ -2067,7 +2077,7 @@ async fn finalize_gives_up_on_a_model_that_never_returns_from_push() {
 /// of a dictation.
 #[tokio::test]
 async fn audio_the_model_has_processed_does_not_count_against_the_queue_limit() {
-    let (mut engine, fake, _rx, _installed) = started_with_short_limits().await;
+    let (mut engine, fake, _rx, _installed) = started_with(QUEUES_ONE_SECOND).await;
     for round in 1..=4 {
         // 900 ms each, 3.6 s in all, against a limit of one second.
         engine.feed(&audio(900 * SAMPLES_PER_MS, 0.25)).unwrap();
@@ -2087,7 +2097,7 @@ async fn audio_the_model_has_processed_does_not_count_against_the_queue_limit() 
 #[tokio::test]
 async fn more_queued_audio_than_the_limit_fails_the_session_instead_of_growing_the_queue() {
     for silence in [false, true] {
-        let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+        let (mut engine, fake, mut rx, _installed) = started_with(QUEUES_ONE_SECOND).await;
         let hold = fake.hold_pushes();
         // Exactly the limit is still accepted: half a second, twice.
         if silence {
