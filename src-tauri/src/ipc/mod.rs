@@ -4,6 +4,7 @@ use crate::ipc;
 
 pub mod commands;
 pub mod events;
+pub mod windows;
 
 pub use commands::IPC_COMMANDS;
 pub use events::IPC_EVENTS;

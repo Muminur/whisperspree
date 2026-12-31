@@ -168,20 +168,32 @@ fn strip_wake_prefix(transcript: &str) -> Option<String> {
     (!instruction.is_empty()).then(|| instruction.to_owned())
 }
 
+/// Recognizers punctuate and capitalize commands like any other sentence, so
+/// only the words themselves are compared.
 fn normalize_command(segment: &str) -> String {
     segment
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+        .trim_matches(|character: char| !character.is_alphanumeric())
         .to_lowercase()
 }
 
 fn replace_layout_commands(segment: &str) -> String {
     // Delimiters ensure command words embedded in a larger token are untouched.
-    let paragraph = regex::Regex::new(r"(?i)\bnew\s+paragraph\b").expect("literal regex");
-    let line = regex::Regex::new(r"(?i)\bnew\s+line\b").expect("literal regex");
-    line.replace_all(&paragraph.replace_all(segment, "\n\n"), "\n")
-        .into_owned()
+    // Punctuation the recognizer attached to the command goes with it.
+    let replaced = replace_command(segment, r"(?i)\bnew\s+paragraph\b[.,;:!?]*", "\n\n");
+    replace_command(&replaced, r"(?i)\bnew\s+line\b[.,;:!?]*", "\n")
+}
+
+fn replace_command(text: &str, pattern: &str, replacement: &str) -> String {
+    match regex::Regex::new(pattern) {
+        Ok(command) => command.replace_all(text, replacement).into_owned(),
+        Err(error) => {
+            tracing::warn!(%error, "layout command pattern rejected; keeping the literal words");
+            text.to_owned()
+        }
+    }
 }
 
 fn remove_most_recent(segments: &mut Vec<String>) {
@@ -195,15 +207,17 @@ fn remove_most_recent(segments: &mut Vec<String>) {
     }
 }
 
+/// Drops the last sentence, whether or not it ends with punctuation.
 fn without_preceding_sentence(segment: &str) -> &str {
-    let trimmed = segment.trim_end();
-    match trimmed.rfind(['.', '!', '?']) {
-        Some(last_boundary) => match trimmed[..last_boundary].rfind(['.', '!', '?']) {
-            Some(previous_boundary) => trimmed[..=previous_boundary].trim_end(),
-            None => "",
-        },
-        None => "",
-    }
+    let is_boundary = |character: char| matches!(character, '.' | '!' | '?');
+    let body = segment.trim_end().trim_end_matches(is_boundary);
+    body.char_indices()
+        .rev()
+        // A boundary ends a sentence only before whitespace ("3.5" is a number).
+        .find(|(index, character)| {
+            is_boundary(*character) && body[index + 1..].starts_with(char::is_whitespace)
+        })
+        .map_or("", |(index, _)| &body[..=index])
 }
 
 #[cfg(test)]
@@ -232,6 +246,41 @@ mod tests {
         let result =
             CommandLayer::default().apply(["Keep this. Remove this.".into(), "delete that".into()]);
         assert_eq!(result.text(), "Keep this.");
+    }
+
+    #[test]
+    fn fr_3_3_commands_match_punctuated_recognizer_output() {
+        let result = CommandLayer::default().apply([
+            "Keep this.".into(),
+            "Remove this.".into(),
+            "Scratch that.".into(),
+        ]);
+        assert_eq!(result.segments, ["Keep this."]);
+        assert!(
+            CommandLayer::default()
+                .apply(["x".into(), "Cancel dictation!".into()])
+                .cancelled
+        );
+    }
+
+    #[test]
+    fn fr_3_3_layout_command_takes_its_own_punctuation_with_it() {
+        let result =
+            CommandLayer::default().apply(["One. New paragraph. Two, new line, three".into()]);
+        assert_eq!(result.text(), "One. \n\n Two, \n three");
+    }
+
+    #[test]
+    fn fr_3_3_scratch_that_keeps_the_sentence_before_an_unterminated_one() {
+        for (spoken, kept) in [
+            ("Keep this. Remove this", "Keep this."),
+            ("Keep this. Remove 3.5 of it", "Keep this."),
+            ("Keep this. Remove this...", "Keep this."),
+            ("Remove this", ""),
+        ] {
+            let result = CommandLayer::default().apply([spoken.into(), "scratch that".into()]);
+            assert_eq!(result.text(), kept, "{spoken}");
+        }
     }
 
     #[test]

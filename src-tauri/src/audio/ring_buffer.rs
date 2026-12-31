@@ -42,24 +42,16 @@ impl AudioRingBuffer {
     }
 
     pub fn push_frames(&mut self, batch: &[f32]) {
-        for &sample in batch {
-            if self.samples.len() == self.cap_frames {
-                self.samples.pop_front();
-            }
-
-            self.samples.push_back(sample);
-        }
+        // Only the newest `cap_frames` of an oversized batch can survive.
+        let batch = &batch[batch.len().saturating_sub(self.cap_frames)..];
+        let excess = (self.samples.len() + batch.len()).saturating_sub(self.cap_frames);
+        self.samples.drain(..excess);
+        self.samples.extend(batch);
     }
 
     pub fn pop_frames(&mut self, want: usize) -> Vec<f32> {
         let actual = want.min(self.samples.len());
-        let mut out = Vec::with_capacity(actual);
-
-        for _ in 0..actual {
-            out.push(self.samples.pop_front().expect("ring-buffer underflow"));
-        }
-
-        out
+        self.samples.drain(..actual).collect()
     }
 }
 
@@ -85,6 +77,16 @@ mod tests {
         ring.push_frames(&[13.0, 14.0, 15.0]);
 
         assert_eq!(ring.pop_frames(4), vec![12.0, 13.0, 14.0, 15.0]);
+    }
+
+    #[test]
+    fn fr_1_1_ring_buffer_keeps_the_newest_of_an_oversized_batch() {
+        let mut ring = AudioRingBuffer::new(4);
+        ring.push_frames(&[1.0, 2.0]);
+        ring.push_frames(&[3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+
+        assert_eq!(ring.pop_frames(10), vec![5.0, 6.0, 7.0, 8.0]);
+        assert!(ring.is_empty());
     }
 
     #[test]

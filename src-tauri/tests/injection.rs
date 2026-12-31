@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use whisperspree_lib::inject::{
     pasteboard_carries_restorable_text, restore_action, ClipboardContents, ClipboardSnapshot,
     InjectContext, InjectMethod, InjectionService, InjectionSettings, PasteVerifier, RestoreAction,
-    Typist,
+    Typist, MIN_RESTORE_DELAY,
 };
 
 #[derive(Clone, Default)]
@@ -133,6 +133,112 @@ struct TestVerifier(Arc<Mutex<Option<bool>>>);
 impl PasteVerifier for TestVerifier {
     fn paste_succeeded(&self, _text: &str) -> Result<Option<bool>, whisperspree_lib::error::Error> {
         Ok(*self.0.lock().unwrap())
+    }
+}
+
+/// A target that reads the clipboard when the paste shortcut reaches it, and
+/// reports what it read together with the moment the shortcut was posted.
+#[derive(Clone)]
+struct ReadingTarget {
+    clipboard: TestClipboard,
+    pasted: std::sync::mpsc::Sender<(std::time::Instant, ClipboardContents)>,
+}
+
+impl Typist for ReadingTarget {
+    fn type_text(&self, _text: &str, _delay: u64) -> Result<(), whisperspree_lib::error::Error> {
+        Ok(())
+    }
+
+    fn paste(&self) -> Result<(), whisperspree_lib::error::Error> {
+        let posted = std::time::Instant::now();
+        let contents = self.clipboard.inner.lock().unwrap().contents.clone();
+        self.pasted.send((posted, contents)).unwrap();
+        Ok(())
+    }
+}
+
+/// A clipboard that reports the moment each restore begins.
+#[derive(Clone)]
+struct RestoreProbe {
+    clipboard: TestClipboard,
+    restoring: std::sync::mpsc::Sender<std::time::Instant>,
+}
+
+impl whisperspree_lib::inject::Clipboard for RestoreProbe {
+    fn snapshot(&self) -> Result<ClipboardSnapshot, whisperspree_lib::error::Error> {
+        self.clipboard.snapshot()
+    }
+
+    fn set_text(&self, text: &str) -> Result<(), whisperspree_lib::error::Error> {
+        self.clipboard.set_text(text)
+    }
+
+    fn restore(&self, snapshot: &ClipboardSnapshot) -> Result<(), whisperspree_lib::error::Error> {
+        let began = std::time::Instant::now();
+        self.clipboard.restore(snapshot)?;
+        self.restoring.send(began).unwrap();
+        Ok(())
+    }
+}
+
+/// What a target application is promised is time to read the pasteboard: a
+/// configured delay of 0 or 1 ms is raised to `MIN_RESTORE_DELAY`. The gap
+/// between the paste and the restore is measured rather than raced against a
+/// reader thread, so a stalled runner can only widen it and can never fail a
+/// correct implementation.
+#[test]
+fn short_restore_delays_still_let_the_target_read_the_dictation() {
+    // A sleep may end a hair before the monotonic clock agrees it is over.
+    let timer_granularity = std::time::Duration::from_millis(20);
+    let long_enough = std::time::Duration::from_secs(10);
+    for delay in [0, 1] {
+        let original = ClipboardContents::Text {
+            plain: "old clipboard".into(),
+            rtf: None,
+        };
+        let clipboard = TestClipboard::with_contents(original.clone());
+        let (pasted, paste) = std::sync::mpsc::channel();
+        let (restoring, restore) = std::sync::mpsc::channel();
+        let dictation = "x".repeat(201);
+        let method = InjectionService::new(
+            RestoreProbe {
+                clipboard: clipboard.clone(),
+                restoring,
+            },
+            ReadingTarget {
+                clipboard: clipboard.clone(),
+                pasted,
+            },
+            TestVerifier::default(),
+            InjectionSettings {
+                restore_clipboard_delay_ms: delay,
+                ..InjectionSettings::default()
+            },
+        )
+        .inject(&dictation, &normal_context())
+        .unwrap();
+        assert_eq!(method, InjectMethod::Paste, "restore delay {delay} ms");
+
+        let (posted, read) = paste
+            .recv_timeout(long_enough)
+            .expect("the paste shortcut is posted");
+        assert_eq!(
+            read,
+            ClipboardContents::Text {
+                plain: dictation,
+                rtf: None
+            },
+            "restore delay {delay} ms"
+        );
+        let restore_began = restore
+            .recv_timeout(long_enough)
+            .expect("the clipboard is restored after the paste");
+        let given = restore_began.duration_since(posted);
+        assert!(
+            given + timer_granularity >= MIN_RESTORE_DELAY,
+            "restore delay {delay} ms left the target only {given:?} to read the dictation"
+        );
+        assert_eq!(clipboard.inner.lock().unwrap().contents, original);
     }
 }
 
@@ -472,4 +578,39 @@ fn pasteboard_mixed_text_and_non_text_takes_the_guard() {
         "NSStringPboardType",
         "public.file-url",
     ]));
+}
+
+#[test]
+fn pasteboard_legacy_aliases_of_text_flavors_are_restorable() {
+    assert!(pasteboard_carries_restorable_text(&[
+        "public.rtf",
+        "NeXT Rich Text Format v1.0 pasteboard type",
+        "public.utf8-plain-text",
+        "NSStringPboardType",
+        "public.utf16-external-plain-text",
+    ]));
+    // Without public.rtf the rich payload could not be put back.
+    assert!(!pasteboard_carries_restorable_text(&[
+        "NeXT Rich Text Format v1.0 pasteboard type",
+        "public.utf8-plain-text",
+    ]));
+}
+
+#[test]
+fn restore_action_replays_non_utf8_rtf_bytes_unchanged() {
+    let rtf = b"{\\rtf1 don\x92t}".to_vec();
+    let snapshot = ClipboardSnapshot {
+        contents: ClipboardContents::Text {
+            plain: "don\u{2019}t".into(),
+            rtf: Some(rtf.clone()),
+        },
+        revision: 1,
+    };
+    assert_eq!(
+        restore_action(&snapshot).unwrap(),
+        RestoreAction::SetText {
+            plain: "don\u{2019}t".into(),
+            rtf: Some(rtf),
+        }
+    );
 }

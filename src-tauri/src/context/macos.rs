@@ -2,18 +2,15 @@
 //!
 //! Two independent probes compose the `secure_input` answer:
 //! 1. Carbon `IsSecureEventInputEnabled()` — system-wide, permission-free.
-//! 2. Best-effort AX role check of the focused element (`AXSecureTextField`),
+//! 2. Best-effort AX role/subrole check of the focused element,
 //!    only when Accessibility is trusted. Per EC-1.4, an unavailable or
 //!    untrusted AX surface never fails the snapshot and never fabricates a
 //!    positive; injection then degrades on its own conservative paths.
 
-use super::{inject_context, FrontmostSnapshot};
+use super::{bundle_identifier, inject_context, is_secure_text_field, FrontmostSnapshot};
 use crate::{error::Error, inject::InjectContext, pipeline::AppContext};
 use active_win_pos_rs::get_active_window;
-use std::{
-    ffi::{c_char, c_void, CStr},
-    path::Path,
-};
+use std::ffi::{c_char, c_void, CStr};
 
 pub struct MacFrontmostSnapshot;
 
@@ -83,20 +80,30 @@ fn ax_focused_element_is_secure_field() -> Option<bool> {
             return None;
         }
 
-        let role_attr = cf_string(K_AX_ROLE);
-        let mut role: *mut c_void = std::ptr::null_mut();
-        let status = AXUIElementCopyAttributeValue(focused.cast(), role_attr, &mut role);
-        CFRelease(role_attr.cast());
+        let role = ax_string_attribute(focused, K_AX_ROLE);
+        let subrole = ax_string_attribute(focused, K_AX_SUBROLE);
         CFRelease(focused.cast());
         CFRelease(system_wide.cast());
-        if status != K_AX_ERROR_SUCCESS || role.is_null() {
-            return None;
-        }
-
-        let matched = cf_string_matches(role.cast(), K_AX_SECURE_TEXT_FIELD_ROLE);
-        CFRelease(role.cast());
-        Some(matched)
+        Some(is_secure_text_field(role.as_deref(), subrole.as_deref()))
     }
+}
+
+/// Reads a string attribute; `None` when the element does not provide it.
+///
+/// # Safety
+/// `element` must be a live AXUIElement, and `name` must name an attribute
+/// whose value is a CFString.
+unsafe fn ax_string_attribute(element: AXUIElementRef, name: &str) -> Option<String> {
+    let attribute = cf_string(name);
+    let mut value: *mut c_void = std::ptr::null_mut();
+    let status = AXUIElementCopyAttributeValue(element, attribute, &mut value);
+    CFRelease(attribute.cast());
+    if status != K_AX_ERROR_SUCCESS || value.is_null() {
+        return None;
+    }
+    let text = cf_string_to_string(value.cast());
+    CFRelease(value.cast());
+    text
 }
 
 /// Whether this process may use the Accessibility API (and synthesize input).
@@ -105,10 +112,16 @@ pub fn accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) != 0 }
 }
 
+/// Whether Input Monitoring is granted. Never prompts.
+pub fn input_monitoring_granted() -> bool {
+    // SAFETY: no arguments; bool return per CoreGraphics CGEvent.h.
+    unsafe { CGPreflightListenEventAccess() }
+}
+
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_FOCUSED_ELEMENT: &str = "AXFocusedUIElement";
 const K_AX_ROLE: &str = "AXRole";
-const K_AX_SECURE_TEXT_FIELD_ROLE: &str = "AXSecureTextField";
+const K_AX_SUBROLE: &str = "AXSubrole";
 const K_CF_STRING_UTF8: u32 = 0x0800_0100;
 
 type CFStringRef = *const c_void;
@@ -153,7 +166,7 @@ unsafe fn cf_string(value: &str) -> CFStringRef {
     )
 }
 
-unsafe fn cf_string_matches(string: CFStringRef, expected: &str) -> bool {
+unsafe fn cf_string_to_string(string: CFStringRef) -> Option<String> {
     let mut buffer = [0u8; 128];
     let ok = CFStringGetCString(
         string,
@@ -162,11 +175,13 @@ unsafe fn cf_string_matches(string: CFStringRef, expected: &str) -> bool {
         K_CF_STRING_UTF8,
     );
     if ok == 0 {
-        return false;
+        return None;
     }
-    CStr::from_ptr(buffer.as_ptr().cast::<c_char>())
-        .to_string_lossy()
-        .eq_ignore_ascii_case(expected)
+    Some(
+        CStr::from_ptr(buffer.as_ptr().cast::<c_char>())
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Native FR-5.4 probes: Accessibility (HIServices), Input Monitoring
@@ -185,8 +200,7 @@ impl crate::state::PermissionProbe for MacPermissionProbe {
         }
     }
     fn input_monitoring(&self) -> crate::ipc::commands::PermissionState {
-        // SAFETY: no arguments; bool return per CoreGraphics CGEvent.h.
-        if unsafe { CGPreflightListenEventAccess() } {
+        if input_monitoring_granted() {
             crate::ipc::commands::PermissionState::Granted
         } else {
             crate::ipc::commands::PermissionState::Denied
@@ -208,14 +222,4 @@ extern "C" {
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
     static AVMediaTypeAudio: &'static objc2::runtime::AnyObject;
-}
-
-fn bundle_identifier(app_path: &Path) -> Option<String> {
-    let plist = app_path.join("Contents/Info.plist");
-    let text = std::fs::read_to_string(plist).ok()?;
-    let key = text.find("CFBundleIdentifier")?;
-    let after = &text[key..];
-    let start = after.find("<string>")? + "<string>".len();
-    let value = &after[start..];
-    Some(value.split("</string>").next()?.trim().to_string())
 }

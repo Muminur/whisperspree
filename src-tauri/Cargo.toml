@@ -65,6 +65,10 @@ sha2 = "0.10"
 # Deepgram live-websocket transport behind `SocketConnector`.
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
+# tokio-tungstenite enables rustls without a crypto provider, and rustls panics
+# on the first `wss://` connect when none is compiled in. Declared only to turn
+# on `ring`; the version follows the one tokio-tungstenite already resolves.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # T1.4 local ASR (§5.4 / §9.3): the trait surface and serialized CPU-bound
 # decode worker use Tokio. `async-trait` expresses the pinned async trait API.
@@ -80,6 +84,8 @@ whisper-rs = "0.16"
 rdev = "0.5"
 # macOS frontmost application/window snapshot behind `context::FrontmostSnapshot`.
 active-win-pos-rs = "0.8"
+# Info.plist of the frontmost app: many bundles ship the binary format.
+plist = "1"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 # PRD §4.2 requires Metal acceleration only on macOS Apple Silicon; Intel uses

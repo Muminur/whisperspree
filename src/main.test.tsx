@@ -4,17 +4,19 @@ import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./styles.css", () => ({}));
-const { createRoot, getCurrentWindow, render } = vi.hoisted(() => {
+const { createRoot, getCurrentWindow, installIpcMock, render } = vi.hoisted(() => {
   const render = vi.fn();
   return {
     createRoot: vi.fn(() => ({ render })),
     getCurrentWindow: vi.fn(),
+    installIpcMock: vi.fn(),
     render,
   };
 });
 
 vi.mock("react-dom/client", () => ({ createRoot }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow }));
+vi.mock("./lib/ipc.mock", () => ({ installIpcMock }));
 
 type WindowsElement = ReactElement<{ label: string }>;
 type StrictModeElement = ReactElement<{ children: WindowsElement }>;
@@ -34,6 +36,7 @@ describe("main entrypoint window routing", () => {
 
   afterEach(() => {
     document.body.replaceChildren();
+    window.history.replaceState({}, "", "/");
   });
 
   it("fr_0_5_entrypoint_passes_the_current_tauri_window_label_to_the_router", async () => {
@@ -55,5 +58,23 @@ describe("main entrypoint window routing", () => {
     await import("./main");
 
     expect(renderedWindowLabel()).toBe("main");
+    expect(installIpcMock).not.toHaveBeenCalled();
+  });
+
+  // Mount effects call the IPC at once and swallow failures, so an adapter
+  // installed after the first render leaves the window silently deaf.
+  it("e2e_2_installs_the_ipc_mock_before_the_first_render", async () => {
+    window.history.replaceState({}, "", "/?e2e=1&window=hud");
+
+    await import("./main");
+    await vi.waitFor(() => {
+      expect(installIpcMock).toHaveBeenCalled();
+      expect(render).toHaveBeenCalled();
+    });
+
+    expect(installIpcMock.mock.invocationCallOrder[0]).toBeLessThan(
+      render.mock.invocationCallOrder[0]!,
+    );
+    expect(renderedWindowLabel()).toBe("hud");
   });
 });

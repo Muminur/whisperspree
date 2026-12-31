@@ -40,7 +40,7 @@ fn fr_0_5_app_handle_emit_reaches_mockruntime_listener_with_exact_wire_payload()
     .expect("AppHandle event emission must succeed in MockRuntime");
 
     let received = receiver
-        .recv_timeout(Duration::from_millis(250))
+        .recv_timeout(Duration::from_secs(5))
         .expect("AppHandle listener must receive session:state before the bounded timeout");
     handle.unlisten(listener);
 

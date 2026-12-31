@@ -21,6 +21,10 @@ pub struct StreamingResampler {
     resampler: Option<SincFixedIn<f32>>,
     pending: Vec<f32>,
     output_scratch: Vec<f32>,
+    /// Native frames taken in and 16 kHz samples emitted by the filter for the
+    /// current stream.
+    frames_in: u64,
+    frames_out: u64,
 }
 
 impl StreamingResampler {
@@ -51,7 +55,41 @@ impl StreamingResampler {
             resampler,
             pending: Vec::with_capacity(MIN_CHUNK_SIZE),
             output_scratch: vec![0.0; output_capacity],
+            frames_in: 0,
+            frames_out: 0,
         }
+    }
+
+    /// Ends the stream: appends the output still owed for the input seen so far,
+    /// that is, the frames waiting for a full chunk and those the sinc filter is
+    /// holding back. The converter is then ready for a new stream.
+    pub fn finish(&mut self, output: &mut Vec<f32>) {
+        let Some(resampler) = self.resampler.as_mut() else {
+            return;
+        };
+        let owed = (self.frames_in as f64 * TARGET_RATE_HZ as f64 / f64::from(self.input_rate_hz))
+            .round() as u64;
+        let mut remaining = owed.saturating_sub(self.frames_out) as usize;
+        while remaining > 0 {
+            // Silence after the last frame pushes it through the filter.
+            self.pending.resize(resampler.input_frames_next(), 0.0);
+            let input = [self.pending.as_slice()];
+            let mut output_buffers = [self.output_scratch.as_mut_slice()];
+            let written = resampler
+                .process_into_buffer(&input, &mut output_buffers, None)
+                .map_or(0, |(_, written)| written);
+            self.pending.clear();
+            if written == 0 {
+                break;
+            }
+            let take = written.min(remaining);
+            output.extend_from_slice(&self.output_scratch[..take]);
+            remaining -= take;
+        }
+        resampler.reset();
+        self.pending.clear();
+        self.frames_in = 0;
+        self.frames_out = 0;
     }
 
     /// Appends 16 kHz output to `output`. This runs on
@@ -66,21 +104,25 @@ impl StreamingResampler {
             return;
         }
 
+        self.frames_in += input.len() as u64;
         self.pending.extend_from_slice(input);
         let resampler = self
             .resampler
             .as_mut()
             .expect("non-16k streams have a Rubato resampler");
         let needed = resampler.input_frames_next();
-        while self.pending.len() >= needed {
-            let input = [self.pending[..needed].as_ref()];
+        let chunks = self.pending.chunks_exact(needed);
+        let consumed = self.pending.len() - chunks.remainder().len();
+        for chunk in chunks {
             let mut output_buffers = [self.output_scratch.as_mut_slice()];
             let (_, written) = resampler
-                .process_into_buffer(&input, &mut output_buffers, None)
+                .process_into_buffer(&[chunk], &mut output_buffers, None)
                 .expect("preallocated Rubato buffers match fixed configuration");
             output.extend_from_slice(&self.output_scratch[..written]);
-            self.pending.drain(..needed);
+            self.frames_out += written as u64;
         }
+        // Compacted once: shifting the backlog after every chunk is quadratic.
+        self.pending.drain(..consumed);
     }
 }
 
@@ -172,6 +214,47 @@ mod tests {
     fn fr_1_1_resample_noop_when_already_16k() {
         let input = vec![0.0, 0.25, -0.25, 1.0, -1.0];
         assert_eq!(resample_to_16k_hz(&input, 16_000), input);
+    }
+
+    #[test]
+    fn fr_1_1_streaming_resampler_flush_delivers_the_end_of_the_input() {
+        for rate in [8_000, 44_100, 48_000, 96_000] {
+            let mut resampler = StreamingResampler::new(rate);
+            // One second of silence ending in 20 ms of signal.
+            let mut input = vec![0.0_f32; rate as usize];
+            input[rate as usize - rate as usize / 50..].fill(0.5);
+            let mut output = Vec::new();
+            for callback in input.chunks(rate as usize / 100) {
+                resampler.resample_into(callback, &mut output);
+            }
+            resampler.finish(&mut output);
+
+            assert_eq!(output.len(), TARGET_RATE_HZ, "{rate} Hz");
+            // 10 ms before the end is inside the signal, clear of both edges.
+            let late = output[TARGET_RATE_HZ - 160];
+            assert!((late - 0.5).abs() < 0.01, "{rate} Hz: {late}");
+
+            // A flushed converter starts the next stream from a clean filter.
+            let mut again = Vec::new();
+            resampler.resample_into(&input, &mut again);
+            resampler.finish(&mut again);
+            assert_eq!(again, output, "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn fr_1_1_streaming_resampler_output_does_not_depend_on_how_input_is_split() {
+        let input = sine_440(48_000, 48_000);
+        let mut whole = Vec::new();
+        StreamingResampler::new(48_000).resample_into(&input, &mut whole);
+
+        let mut resampler = StreamingResampler::new(48_000);
+        let mut pieces = Vec::new();
+        for callback in input.chunks(441) {
+            resampler.resample_into(callback, &mut pieces);
+        }
+
+        assert_eq!(whole, pieces);
     }
 
     #[test]

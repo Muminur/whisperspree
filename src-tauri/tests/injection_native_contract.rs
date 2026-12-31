@@ -118,3 +118,30 @@ fn macos_restore_clears_empty_snapshots_via_clear_contents() {
         "an empty pre-injection clipboard is restored with a true clearContents, never set_text(\"\")"
     );
 }
+
+#[test]
+fn macos_clipboard_round_trips_rtf_as_raw_bytes() {
+    let macos = source("src/inject/macos.rs");
+    assert!(
+        macos.contains("setData_forType(") && !macos.contains("from_utf8_lossy"),
+        "RTF must be captured and restored as bytes, never through a string"
+    );
+}
+
+#[test]
+fn macos_paste_shortcut_needs_no_keyboard_layout_lookup() {
+    let macos = source("src/inject/macos.rs");
+    assert!(
+        !macos.contains("enigo.key(Key::Unicode"),
+        "Key::Unicode resolves the layout through main-thread-only system calls"
+    );
+}
+
+#[test]
+fn macos_secure_field_probe_reads_the_subrole() {
+    let macos = source("src/context/macos.rs");
+    assert!(
+        macos.contains("\"AXSubrole\"") && macos.contains("is_secure_text_field("),
+        "AXSecureTextField is a subrole; reading only AXRole never matches it"
+    );
+}

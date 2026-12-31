@@ -6,7 +6,7 @@
 
 import { listen, type Event } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
   AppErrorPayload,
@@ -30,7 +30,8 @@ const NOTICE_HIDE_MS = 4_000;
 // metadata, so the FR-5.2 cursor toggle degrades to a no-op.
 function syncHudClickThrough(ignore: boolean) {
   try {
-    void getCurrentWindow().setIgnoreCursorEvents(ignore);
+    // The ACL can reject the call; that must not become an unhandled rejection.
+    void getCurrentWindow().setIgnoreCursorEvents(ignore).catch(() => undefined);
   } catch {
     // No Tauri runtime (tests / plain browser).
   }
@@ -71,17 +72,22 @@ function EngineBadge({ engine }: { engine?: string }) {
 
 export function Hud({ view, quickMenuAvailable = false }: { view: HudView; quickMenuAvailable?: boolean }) {
   const [quickMenu, setQuickMenu] = useState(false);
-  const canOpenQuickMenu = view.kind === "injecting" || quickMenuAvailable;
+  // Actions for the last injection; never offered over a new dictation.
+  const actionsOffered = quickMenuAvailable && (view.kind === "injecting" || view.kind === "idle");
+  const canOpenQuickMenu = view.kind === "injecting" || actionsOffered;
 
   useEffect(() => {
     if (!canOpenQuickMenu) setQuickMenu(false);
   }, [canOpenQuickMenu]);
 
-  // FR-5.2 click-through: swallow all cursor events except while the pointer
-  // is over the quick menu, using Tauri's window API directly (no §9.1 command).
+  // FR-5.2 click-through: swallow all cursor events except while there is a
+  // quick menu to reach, using Tauri's window API directly (no §9.1 command).
+  // A window ignoring cursor events never receives mouseenter, so it has to be
+  // interactive before the pointer arrives, not only once the menu is open.
+  const interactive = actionsOffered || quickMenu;
   useEffect(() => {
-    syncHudClickThrough(!quickMenu);
-  }, [quickMenu]);
+    syncHudClickThrough(!interactive);
+  }, [interactive]);
 
   return (
     <div
@@ -127,35 +133,31 @@ export function Hud({ view, quickMenuAvailable = false }: { view: HudView; quick
 /** Applies the FR-5.2 idle/notice timeout policy around the visual HUD. */
 export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView; quickMenuAvailable?: boolean }) {
   const [visible, setVisible] = useState(view.kind !== "idle");
-  const isInitialView = useRef(true);
+  // An idle HUD stays hidden until there has been something to show. Only a
+  // shown view sets this, so StrictMode's effect replay cannot consume it.
+  const hasShown = useRef(false);
+  // Level and partial ticks replace `view` 20 times a second and must not
+  // re-run the timeout policy; a new notice must, to restart its timeout.
+  const notice = view.kind === "notice" ? view : undefined;
 
   useEffect(() => {
-    if (view.kind === "idle" && isInitialView.current) {
-      syncNativeHudVisibility(false);
-      isInitialView.current = false;
-      return;
-    }
-    isInitialView.current = false;
-
-    if (view.kind !== "idle" && view.kind !== "notice") {
-      setVisible(true);
-      // The HUD is intentionally created hidden in tauri.conf.json. Sync that
-      // native visibility with React without ever focusing the window.
-      syncNativeHudVisibility(true);
-      return;
-    }
-
+    if (view.kind === "idle" && !hasShown.current) return;
+    hasShown.current = true;
     setVisible(true);
-    syncNativeHudVisibility(true);
+    if (view.kind !== "idle" && view.kind !== "notice") return;
+
     const timeout = window.setTimeout(
-      () => {
-        setVisible(false);
-        syncNativeHudVisibility(false);
-      },
-      view.kind === "idle" && quickMenuAvailable ? NOTICE_HIDE_MS : view.kind === "idle" ? IDLE_HIDE_MS : NOTICE_HIDE_MS,
+      () => setVisible(false),
+      view.kind === "notice" || quickMenuAvailable ? NOTICE_HIDE_MS : IDLE_HIDE_MS,
     );
     return () => window.clearTimeout(timeout);
-  }, [view, quickMenuAvailable]);
+  }, [view.kind, notice, quickMenuAvailable]);
+
+  // The HUD is intentionally created hidden in tauri.conf.json. Sync native
+  // visibility with React only when it changes, without ever focusing it.
+  useEffect(() => {
+    syncNativeHudVisibility(visible);
+  }, [visible]);
 
   return (
     <div data-testid="hud-window" className="hud-window" hidden={!visible} aria-hidden={!visible}>
@@ -164,6 +166,15 @@ export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView;
   );
 }
 
+/** What a listening view shows, as last reported by settings and §9.2 events. */
+type LiveValues = {
+  level: number;
+  partial: string;
+  engine?: string;
+  language?: string;
+  translation?: string;
+};
+
 /**
  * Subscribe the Tauri HUD window to §9.2 events.  The optional listener keeps
  * the pure `HudWindow` usable in browser tests and the forthcoming mock-IPC
@@ -171,31 +182,39 @@ export function HudWindow({ view, quickMenuAvailable = false }: { view: HudView;
  */
 export function HudEventWindow({ eventListener = listen }: { eventListener?: typeof listen }) {
   const [view, setView] = useState<HudView>({ kind: "idle" });
-  const [level, setLevel] = useState(0);
-  const [partial, setPartial] = useState("");
-  const [engine, setEngine] = useState<string>();
-  const [language, setLanguage] = useState<string>();
-  const [translation, setTranslation] = useState<string>();
   const [quickMenuAvailable, setQuickMenuAvailable] = useState(false);
+  // Handlers are subscribed once, so they read these at event time; render
+  // state captured by their closures would stay at its mount value.
+  const live = useRef<LiveValues>({ level: 0, partial: "" });
+  const liveSessionId = useRef<string>();
+  // True while an `app:error` code is on screen with its timer running.
   const errorActive = useRef(false);
-  const recoverableErrorActive = useRef(false);
+  // True while the latest `session:state` says the mic is being listened to.
+  const sessionListening = useRef(false);
   const noticeActive = useRef(false);
   const noticeSessionId = useRef<string>();
-  const currentSessionId = useRef<string>();
-  const errorSessionId = useRef<string>();
   const errorTimer = useRef<number>();
   const noticeTimer = useRef<number>();
+  const quickMenuTimer = useRef<number>();
+
+  // Record a live value and, while listening, reflect it in the view.
+  const updateLive = useCallback((patch: Partial<LiveValues>) => {
+    Object.assign(live.current, patch);
+    setView((current) => current.kind === "listening" ? { ...current, ...patch } : current);
+  }, []);
 
   useEffect(() => {
     let active = true;
     void getSettings()
       .then((settings) => {
-        if (active && settings.translation.enabled) setTranslation(settings.translation.targetLanguage);
+        if (active && settings.translation.enabled) {
+          updateLive({ translation: settings.translation.targetLanguage });
+        }
       })
       // A mock/browser HUD can render without a Tauri command bridge.
       .catch(() => undefined);
     return () => { active = false; };
-  }, []);
+  }, [updateLive]);
 
   useEffect(() => {
     let active = true;
@@ -211,19 +230,20 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
         .catch(() => undefined);
     };
 
+    // Call before showing anything that supersedes an error, so the error's
+    // timer cannot overwrite that newer view later.
+    const dismissError = () => {
+      errorActive.current = false;
+      window.clearTimeout(errorTimer.current);
+    };
+    const listeningView = (): HudView => ({ kind: "listening", ...live.current });
+
     subscribe<SessionStatePayload>("session:state", ({ state, engine: nextEngine, notice, sessionId }) => {
-      currentSessionId.current = sessionId;
-      if (
-        recoverableErrorActive.current
-        && errorSessionId.current === sessionId
-        && state !== "listening"
-      ) {
-        recoverableErrorActive.current = false;
-        errorActive.current = false;
-        if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
-      }
-      if (nextEngine) setEngine(nextEngine);
+      sessionListening.current = state === "listening" && !notice;
+      // States other than listening report "unknown", which is no recognizer.
+      if (nextEngine && nextEngine !== "unknown") live.current.engine = nextEngine;
       if (notice) {
+        dismissError();
         noticeActive.current = true;
         noticeSessionId.current = sessionId;
         setView({ kind: "notice", message: notice });
@@ -231,70 +251,76 @@ export function HudEventWindow({ eventListener = listen }: { eventListener?: typ
         noticeTimer.current = window.setTimeout(() => { noticeActive.current = false; }, NOTICE_HIDE_MS);
       }
       else if (state === "listening") {
+        dismissError();
         noticeActive.current = false;
-        errorActive.current = false;
-        recoverableErrorActive.current = false;
         noticeSessionId.current = undefined;
-        errorSessionId.current = undefined;
         if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current);
-        if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
-        setView({ kind: "listening", level, partial, engine: nextEngine ?? engine, language, translation });
+        if (liveSessionId.current !== sessionId) {
+          liveSessionId.current = sessionId;
+          Object.assign(live.current, { level: 0, partial: "", language: undefined });
+        }
+        setView(listeningView());
       }
       else if (noticeActive.current && noticeSessionId.current === sessionId) return;
-      else if (state === "injecting") setView({ kind: "injecting" });
-      else if (state === "error") setView({ kind: "error", code: "SESSION" });
+      // A dead session's trailing idle must not wipe its own failure code.
       else if (state === "idle" || state === "cancelled") {
         if (!errorActive.current) setView({ kind: "idle" });
       }
-      else setView({ kind: "processing" });
+      // The specific app:error code beats the generic session one.
+      else if (state === "error") {
+        if (!errorActive.current) setView({ kind: "error", code: "SESSION" });
+      }
+      else {
+        dismissError();
+        setView({ kind: state === "injecting" ? "injecting" : "processing" });
+      }
     });
     subscribe<AudioLevelPayload>("audio:level", ({ rms, peak }) => {
-      const nextLevel = Math.max(0, Math.min(1, Math.max(rms, peak)));
-      setLevel(nextLevel);
-      setView((current) => current.kind === "listening" ? { ...current, level: nextLevel } : current);
+      updateLive({ level: Math.max(0, Math.min(1, Math.max(rms, peak))) });
     });
     subscribe<TranscriptPartialPayload>("transcript:partial", ({ text }) => {
-      setPartial(text);
-      setView((current) => current.kind === "listening" ? { ...current, partial: text } : current);
+      updateLive({ partial: text });
     });
     subscribe<LanguageDetectedPayload>("language:detected", ({ code }) => {
-      setLanguage(code);
-      setView((current) => current.kind === "listening" ? { ...current, language: code } : current);
+      updateLive({ language: code });
     });
     subscribe<PostprocessDonePayload>("postprocess:done", ({ fallbackUsed }) => {
-      if (fallbackUsed) setView({ kind: "notice", message: "Offline cleanup applied", fallback: true });
+      if (!fallbackUsed) return;
+      dismissError();
+      setView({ kind: "notice", message: "Offline cleanup applied", fallback: true });
     });
     subscribe<InjectDonePayload>("inject:done", () => {
+      dismissError();
       setView({ kind: "injecting" });
       setQuickMenuAvailable(true);
-      window.setTimeout(() => setQuickMenuAvailable(false), NOTICE_HIDE_MS);
+      // Each injection gets the full window, not the rest of the previous one.
+      window.clearTimeout(quickMenuTimer.current);
+      quickMenuTimer.current = window.setTimeout(() => setQuickMenuAvailable(false), NOTICE_HIDE_MS);
     });
-    subscribe<AppErrorPayload>("app:error", ({ code, recoverable }) => {
+    subscribe<AppErrorPayload>("app:error", ({ code }) => {
+      dismissError();
       errorActive.current = true;
-      recoverableErrorActive.current = recoverable;
-      errorSessionId.current = currentSessionId.current;
-      if (errorTimer.current !== undefined) window.clearTimeout(errorTimer.current);
       setView({ kind: "error", code });
       errorTimer.current = window.setTimeout(() => {
-        if (recoverable && currentSessionId.current !== errorSessionId.current) return;
         errorActive.current = false;
-        recoverableErrorActive.current = false;
-        if (recoverable) {
-          setView({ kind: "listening", level, partial, engine, language, translation });
-        } else {
-          setView({ kind: "idle" });
-        }
+        // Only a session that is still listening goes back to listening.
+        setView(sessionListening.current ? listeningView() : { kind: "idle" });
       }, NOTICE_HIDE_MS);
     });
 
     return () => {
       active = false;
       unlisten.forEach((dispose) => dispose());
+      // Nothing this subscription scheduled may outlive it, nor may the state
+      // those timers would have cleared.
+      dismissError();
+      noticeActive.current = false;
+      window.clearTimeout(noticeTimer.current);
+      window.clearTimeout(quickMenuTimer.current);
+      setQuickMenuAvailable(false);
     };
   // Listener identity is deliberately a dependency: test adapters may change.
-  // The state values are read from setter callbacks where live updates matter.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eventListener]);
+  }, [eventListener, updateLive]);
 
   return <HudWindow view={view} quickMenuAvailable={quickMenuAvailable} />;
 }

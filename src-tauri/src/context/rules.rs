@@ -156,9 +156,7 @@ fn default_style(app: &AppContext) -> StyleId {
         ],
     ) {
         StyleId::Chat
-    } else if matches_bundle(bundle_id, &["com.apple.mail", "com.microsoft.Outlook"])
-        || title_is_email(&app.title)
-    {
+    } else if matches_bundle(bundle_id, &["com.apple.mail", "com.microsoft.Outlook"]) {
         StyleId::Email
     } else if matches_bundle(
         bundle_id,
@@ -182,6 +180,9 @@ fn default_style(app: &AppContext) -> StyleId {
         ],
     ) {
         StyleId::Notes
+    } else if title_is_email(&app.title) {
+        // Last, so a file or host called "mail…" cannot override a known app.
+        StyleId::Email
     } else {
         StyleId::Default
     }
@@ -191,9 +192,8 @@ fn matches_bundle(bundle_id: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|pattern| bundle_id.contains(pattern))
 }
 
+/// FR-2.3 defaults table: `(?i)gmail|outlook|mail` ("mail" covers "gmail").
 fn title_is_email(title: &str) -> bool {
-    // Static, audited expression from the FR-2.3 defaults table.
-    regex::Regex::new("(?i)gmail|outlook|mail")
-        .expect("FR-2.3 email title regex is valid")
-        .is_match(title)
+    let title = title.to_lowercase();
+    title.contains("mail") || title.contains("outlook")
 }

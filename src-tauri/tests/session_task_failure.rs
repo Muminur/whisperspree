@@ -62,7 +62,7 @@ impl SpeechRecognizer for FailingTail {
 
 #[tokio::test]
 async fn ec_1_1_finalize_failure_marks_task_stopped_and_emits_failed() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut task = SessionTask::new(Failing, Gate, tx);
     task.start(AsrConfig::local("small")).await.unwrap();
     assert!(task.stop(&[]).await.is_err());
@@ -75,7 +75,7 @@ async fn ec_1_1_finalize_failure_marks_task_stopped_and_emits_failed() {
 
 #[tokio::test]
 async fn ec_1_1_tail_feed_failure_aborts_and_stops_task() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let aborted = Arc::new(AtomicBool::new(false));
     let mut task = SessionTask::new(
         FailingTail {
@@ -96,7 +96,7 @@ async fn ec_1_1_tail_feed_failure_aborts_and_stops_task() {
 
 #[tokio::test]
 async fn ec_1_1_live_poll_failure_aborts_capture_and_emits_failed() {
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mut task = SessionTask::new(
         FailingTail {
             aborted: Arc::new(AtomicBool::new(false)),

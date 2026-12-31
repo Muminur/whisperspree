@@ -45,6 +45,15 @@ pub(crate) fn db_io<E: std::fmt::Display>(context: &str, err: E) -> crate::error
     crate::error::Error::DbIo(format!("{context}: {err}"))
 }
 
+/// An `UPDATE … WHERE id = ?` that matched no row is a lost edit, not a
+/// success.
+pub(crate) fn require_updated(context: &str, changed: usize) -> Result<(), crate::error::Error> {
+    if changed == 0 {
+        return Err(db_io(context, "no row matched the id"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

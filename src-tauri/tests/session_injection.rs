@@ -53,10 +53,14 @@ impl Injector for RecordingInjector {
 struct RecordingSink {
     states: Mutex<Vec<SessionState>>,
     outcomes: Mutex<Vec<(String, bool)>>,
+    failures: Mutex<Vec<&'static str>>,
 }
 
 impl SessionEventSink for RecordingSink {
-    fn emit_task(&self, _session_id: &str, _event: SessionTaskEvent) -> Result<(), Error> {
+    fn emit_task(&self, _session_id: &str, event: SessionTaskEvent) -> Result<(), Error> {
+        if let SessionTaskEvent::Failed(error) = event {
+            self.failures.lock().unwrap().push(error.code());
+        }
         Ok(())
     }
     fn emit_state(
@@ -164,7 +168,7 @@ fn sm_5_secure_target_reports_clipboard_only_and_suppresses_history_flag() {
 }
 
 #[test]
-fn ec_1_4_injector_failure_returns_to_idle_without_an_outcome_event() {
+fn ec_1_4_injector_failure_is_reported_and_returns_to_idle_without_an_outcome_event() {
     let runtime = post_processing_runtime(
         app_context("com.example.mail", false),
         app_context("com.example.editor", false),
@@ -173,15 +177,25 @@ fn ec_1_4_injector_failure_returns_to_idle_without_an_outcome_event() {
     *injector.result.lock().unwrap() = Some(Err(Error::InjFail("all strategies failed".into())));
     let sink = Arc::new(RecordingSink::default());
 
-    run_injection_phase(
+    let error = run_injection_phase(
         &runtime,
         injector.as_ref(),
         Some(&(sink.clone() as Arc<dyn SessionEventSink>)),
         "session-1",
         Some("text".into()),
     )
-    .expect("phase must not wedge the machine");
+    .expect_err("the caller must learn that nothing was placed");
 
+    assert_eq!(error.code(), "INJ-FAIL");
+    assert_eq!(*sink.failures.lock().unwrap(), ["INJ-FAIL"]);
+    assert_eq!(
+        *sink.states.lock().unwrap(),
+        [
+            SessionState::Injecting,
+            SessionState::Error,
+            SessionState::Idle
+        ]
+    );
     assert!(sink.outcomes.lock().unwrap().is_empty());
     assert_eq!(runtime.state().unwrap(), SessionState::Idle);
 }
@@ -204,4 +218,31 @@ fn fr_1_4_missing_transcript_still_completes_the_session_machine() {
     .expect("missing transcript must not wedge the machine");
 
     assert_eq!(runtime.state().unwrap(), SessionState::Idle);
+}
+
+#[test]
+fn fr_1_4_a_blank_transcript_never_reaches_the_injector() {
+    for text in ["", " \n "] {
+        let runtime = post_processing_runtime(
+            app_context("com.example.mail", false),
+            app_context("com.example.passwords", true),
+        );
+        // The scripted result stays queued unless the injector is called.
+        let injector = RecordingInjector::default();
+        *injector.result.lock().unwrap() = Some(Ok(InjectMethod::ClipboardOnly));
+        let sink = Arc::new(RecordingSink::default());
+
+        run_injection_phase(
+            &runtime,
+            &injector,
+            Some(&(sink.clone() as Arc<dyn SessionEventSink>)),
+            "session-1",
+            Some(text.into()),
+        )
+        .expect("nothing to inject is not an error");
+
+        assert!(injector.result.lock().unwrap().is_some());
+        assert!(sink.outcomes.lock().unwrap().is_empty());
+        assert_eq!(runtime.state().unwrap(), SessionState::Idle);
+    }
 }

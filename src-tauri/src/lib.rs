@@ -24,10 +24,13 @@ use crate::{
     ipc::events::{self},
     pipeline::{SessionEventSink, SessionState},
 };
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Instant;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem},
     tray::TrayIconBuilder,
     Manager,
 };
@@ -56,6 +59,11 @@ impl<R: tauri::Runtime> SessionEventSink for TauriSessionEventSink<R> {
                 let _ = controller.send(crate::hotkey::HotkeyControl::SessionBecameIdle(
                     Instant::now(),
                 ));
+            }
+        }
+        if state == SessionState::Listening {
+            if let Some(controller) = &self.hotkey_controller {
+                let _ = controller.send(crate::hotkey::HotkeyControl::SessionBecameActive);
             }
         }
         let state = match state {
@@ -171,6 +179,44 @@ fn init_tracing() -> WorkerGuard {
     guard
 }
 
+/// Flip the user's hotkey pause and return the new state. Kept apart from the
+/// Input Monitoring permission, which only the rdev listener reports.
+fn toggle_hotkey_pause(
+    controller: Option<&crate::hotkey::HotkeyController>,
+    paused: &AtomicBool,
+) -> Result<bool, Error> {
+    let next = !paused.load(Ordering::SeqCst);
+    controller
+        .ok_or_else(|| Error::HkPerm("hotkey manager unavailable".into()))?
+        .send(crate::hotkey::HotkeyControl::SetPaused(next))
+        .map_err(|error| Error::HkPerm(error.to_string()))?;
+    paused.store(next, Ordering::SeqCst);
+    Ok(next)
+}
+
+/// Register the persisted toggle shortcut, falling back to the default one. A
+/// combo the OS or the accelerator parser rejects must never abort startup:
+/// the app is still usable by push-to-talk and tray, and the user needs it
+/// running to fix the setting. Returns the combo that is now registered.
+fn register_startup_toggle<E: std::fmt::Display>(
+    combo: &str,
+    register: impl Fn(&str) -> Result<(), E>,
+) -> Option<String> {
+    let default = crate::hotkey::HotkeyConfig::default().toggle_combo;
+    for candidate in [combo, default.as_str()] {
+        match register(candidate) {
+            Ok(()) => return Some(candidate.to_string()),
+            Err(error) => tracing::warn!(
+                code = "HK-PERM",
+                %error,
+                combo = candidate,
+                "toggle shortcut registration failed"
+            ),
+        }
+    }
+    None
+}
+
 /// Build and run the WhisperSpree desktop application.
 pub fn run() {
     // Install the rolling-file tracing subscriber (P-3 redaction) before anything
@@ -207,29 +253,34 @@ pub fn run() {
                 .and_then(|store| store.get().ok())
                 .map(|settings| settings.hotkey.toggle_combo)
                 .unwrap_or_else(|| "Ctrl+Alt+Space".to_string());
-            app.global_shortcut().on_shortcut(
-                toggle_combo.as_str(),
-                move |_app, _shortcut, event| {
-                    if event.state == ShortcutState::Pressed {
-                        if let Some(controller) = &hotkey_controller {
-                            if let Err(error) = controller
-                                .send(crate::hotkey::HotkeyControl::Toggle(Instant::now()))
-                            {
+            let registered = register_startup_toggle(&toggle_combo, |combo| {
+                let hotkey_controller = hotkey_controller.clone();
+                app.global_shortcut()
+                    .on_shortcut(combo, move |_app, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            if let Some(controller) = &hotkey_controller {
+                                if let Err(error) = controller
+                                    .send(crate::hotkey::HotkeyControl::Toggle(Instant::now()))
+                                {
+                                    tracing::warn!(
+                                        code = "HK-PERM",
+                                        ?error,
+                                        "global shortcut toggle policy unavailable"
+                                    );
+                                }
+                            } else {
                                 tracing::warn!(
                                     code = "HK-PERM",
-                                    ?error,
                                     "global shortcut toggle policy unavailable"
                                 );
                             }
-                        } else {
-                            tracing::warn!(
-                                code = "HK-PERM",
-                                "global shortcut toggle policy unavailable"
-                            );
                         }
-                    }
-                },
-            )?;
+                    })
+            });
+            // Uncontended: no command can run before setup returns.
+            if let Ok(mut current) = state.registered_toggle.try_lock() {
+                *current = registered;
+            }
             // Menu-bar controls (FR-5.2). Every action uses the same managed
             // runtime/settings boundaries as IPC, so tray clicks cannot create
             // a second session owner or bypass persisted mode selection.
@@ -247,8 +298,14 @@ pub fn run() {
                 MenuItem::with_id(app, "mode_local", "Mode: Local", true, None::<&str>)?;
             let mode_cloud =
                 MenuItem::with_id(app, "mode_cloud", "Mode: Cloud", true, None::<&str>)?;
-            let pause =
-                MenuItem::with_id(app, "pause_hotkeys", "Pause hotkeys", true, None::<&str>)?;
+            let pause = CheckMenuItem::with_id(
+                app,
+                "pause_hotkeys",
+                "Pause hotkeys",
+                true,
+                false,
+                None::<&str>,
+            )?;
             let settings =
                 MenuItem::with_id(app, "open_settings", "Open Settings", true, None::<&str>)?;
             let history =
@@ -283,6 +340,7 @@ pub fn run() {
             ];
             let menu = Menu::with_items(app, &items)?;
             let state_for_tray = state.clone();
+            let hotkeys_paused = AtomicBool::new(false);
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -303,17 +361,18 @@ pub fn run() {
                                     store.update(serde_json::json!({"mode": mode})).map(|_| ())
                                 })
                         }
-                        "pause_hotkeys" => state_for_tray
-                            .hotkey_controller
-                            .as_ref()
-                            .map(|controller| {
-                                controller
-                                    .send(crate::hotkey::HotkeyControl::SetPermission(
-                                        crate::hotkey::PermissionState::Denied,
-                                    ))
-                                    .map_err(|e| Error::HkPerm(e.to_string()))
-                            })
-                            .unwrap_or(Ok(())),
+                        "pause_hotkeys" => {
+                            let toggled = toggle_hotkey_pause(
+                                state_for_tray.hotkey_controller.as_ref(),
+                                &hotkeys_paused,
+                            );
+                            // The OS flips the check mark before this event,
+                            // also when the manager then refuses the change.
+                            let shown = pause
+                                .set_checked(hotkeys_paused.load(Ordering::SeqCst))
+                                .map_err(|e| Error::DbIo(format!("tray check mark: {e}")));
+                            toggled.and(shown)
+                        }
                         "launch_at_login" => {
                             // Drive the REAL autostart registration (R2 gate:
                             // a persisted flag alone is a user-facing lie),
@@ -346,10 +405,10 @@ pub fn run() {
                             })
                         }
                         "open_settings" | "open_history" | "open_onboarding" => {
-                            let _ = app
-                                .get_webview_window(id.strip_prefix("open_").unwrap_or("settings"))
-                                .map(|window| window.show());
-                            Ok(())
+                            ipc::windows::open_window(
+                                app,
+                                id.strip_prefix("open_").unwrap_or("settings"),
+                            )
                         }
                         "quit" => {
                             app.exit(0);
@@ -365,6 +424,107 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running WhisperSpree");
+        .build(tauri::generate_context!())
+        .expect("error while running WhisperSpree")
+        .run(|app, event| ipc::windows::handle_run_event(app, &event));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::{HotkeyAction, HotkeyConfig, HotkeyControl, HotkeyController, HotkeyMode};
+    use std::{
+        cell::RefCell,
+        sync::mpsc::{self, RecvTimeoutError},
+        time::Duration,
+    };
+
+    fn toggle_mode() -> HotkeyConfig {
+        HotkeyConfig {
+            mode: HotkeyMode::Toggle,
+            ..HotkeyConfig::default()
+        }
+    }
+
+    #[test]
+    fn fr_5_2_pausing_hotkeys_twice_resumes_them() {
+        let (actions, received) = mpsc::channel();
+        let controller = HotkeyController::without_listener(toggle_mode(), actions);
+        let paused = AtomicBool::new(false);
+        let press = || {
+            controller
+                .send(HotkeyControl::Toggle(Instant::now()))
+                .expect("live manager")
+        };
+
+        assert!(toggle_hotkey_pause(Some(&controller), &paused).expect("pause"));
+        press();
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout),
+            "paused hotkeys must not start a session"
+        );
+
+        assert!(!toggle_hotkey_pause(Some(&controller), &paused).expect("resume"));
+        press();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(HotkeyAction::Start)
+        );
+    }
+
+    #[test]
+    fn fr_5_2_pausing_stops_the_dictation_in_progress_without_discarding_it() {
+        let (actions, received) = mpsc::channel();
+        let controller = HotkeyController::without_listener(toggle_mode(), actions);
+        let press = || {
+            controller
+                .send(HotkeyControl::Toggle(Instant::now()))
+                .expect("live manager")
+        };
+        press();
+        toggle_hotkey_pause(Some(&controller), &AtomicBool::new(false)).expect("pause");
+        press();
+        let next = || received.recv_timeout(Duration::from_secs(5));
+        assert_eq!(next(), Ok(HotkeyAction::Start));
+        assert_eq!(next(), Ok(HotkeyAction::Stop), "never a silent Cancel");
+    }
+
+    #[test]
+    fn fr_5_2_pause_state_is_unchanged_when_the_manager_is_unavailable() {
+        let paused = AtomicBool::new(false);
+        assert!(toggle_hotkey_pause(None, &paused).is_err());
+        assert!(toggle_hotkey_pause(Some(&HotkeyController::stopped()), &paused).is_err());
+        assert!(!paused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ec_1_3_unregistrable_persisted_toggle_falls_back_to_the_default() {
+        let attempts = RefCell::new(Vec::new());
+        // The plugin's own accelerator parser, without touching the OS.
+        let register = |combo: &str| {
+            attempts.borrow_mut().push(combo.to_string());
+            combo
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .map(|_| ())
+        };
+        assert_eq!(
+            register_startup_toggle("not+a+shortcut+", register).as_deref(),
+            Some("Ctrl+Alt+Space")
+        );
+        assert_eq!(
+            *attempts.borrow(),
+            ["not+a+shortcut+", "Ctrl+Alt+Space"],
+            "the persisted combo must be tried first"
+        );
+        assert_eq!(
+            register_startup_toggle("Ctrl+Alt+K", |_| Ok::<_, String>(())).as_deref(),
+            Some("Ctrl+Alt+K")
+        );
+        assert_eq!(
+            register_startup_toggle("Ctrl+Alt+K", |_| Err("refused by the OS")),
+            None,
+            "a total refusal must not abort startup"
+        );
+    }
 }

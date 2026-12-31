@@ -1,0 +1,9 @@
+# Outbound HTTP has one audited construction point, `network::guard::NetworkGuard`,
+# which holds the only allowance for these.
+disallowed-methods = [
+    { path = "reqwest::get", reason = "go through network::guard::NetworkGuard" },
+    { path = "reqwest::Client::new", reason = "go through network::guard::NetworkGuard" },
+    { path = "reqwest::Client::builder", reason = "go through network::guard::NetworkGuard" },
+    { path = "reqwest::ClientBuilder::new", reason = "go through network::guard::NetworkGuard" },
+    { path = "reqwest::ClientBuilder::build", reason = "go through network::guard::NetworkGuard" },
+]

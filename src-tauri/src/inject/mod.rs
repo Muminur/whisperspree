@@ -26,7 +26,8 @@ pub enum ClipboardContents {
     Empty,
     Text {
         plain: String,
-        rtf: Option<String>,
+        /// Raw bytes: RTF is not guaranteed to be valid UTF-8.
+        rtf: Option<Vec<u8>>,
     },
     /// Images, files, and any other representation we must not overwrite.
     NonText,
@@ -54,6 +55,16 @@ pub const PASTEBOARD_TYPE_RTF: &str = "public.rtf";
 /// plain UTF-8 text for our purposes (FR-1.4 "save public.utf8-plain-text").
 const LEGACY_PLAIN_TEXT_TYPE: &str = "NSStringPboardType";
 
+/// Aliases the pasteboard server declares next to the flavors above. They carry
+/// the same text and are declared again when that flavor is restored.
+const LEGACY_RTF_TYPE: &str = "NeXT Rich Text Format v1.0 pasteboard type";
+const UTF16_PLAIN_TEXT_TYPE: &str = "public.utf16-external-plain-text";
+
+/// Shortest time the dictated text stays on the clipboard after a paste. The
+/// target reads the clipboard on its own run loop after the shortcut is posted,
+/// so an earlier restore would make it paste the previous contents.
+pub const MIN_RESTORE_DELAY: Duration = Duration::from_millis(150);
+
 /// True when the pasteboard payload is entirely plain-UTF-8 text (optionally
 /// with its RTF companion) and can be snapshotted and restored verbatim
 /// (FR-1.4). Any other declared flavor — image, file URL, HTML — makes the
@@ -68,7 +79,11 @@ pub fn pasteboard_carries_restorable_text(types: &[&str]) -> bool {
     let has_plain = types
         .iter()
         .any(|t| *t == PASTEBOARD_TYPE_UTF8_PLAIN_TEXT || *t == LEGACY_PLAIN_TEXT_TYPE);
-    let all_flavors_known = types.iter().all(|t| KNOWN_TEXT.contains(t));
+    // Only public.rtf is captured, so its legacy alias alone is not restorable.
+    let has_rtf = types.contains(&PASTEBOARD_TYPE_RTF);
+    let all_flavors_known = types.iter().all(|t| {
+        KNOWN_TEXT.contains(t) || *t == UTF16_PLAIN_TEXT_TYPE || (*t == LEGACY_RTF_TYPE && has_rtf)
+    });
     has_plain && all_flavors_known
 }
 
@@ -80,7 +95,7 @@ pub enum RestoreAction {
     /// `clearContents`, never by writing an empty string.
     Clear,
     /// Replay both captured flavors when present (FR-1.4 preservation rule).
-    SetText { plain: String, rtf: Option<String> },
+    SetText { plain: String, rtf: Option<Vec<u8>> },
 }
 
 /// Decides how a captured snapshot is restored. Opaque non-text data must
@@ -196,13 +211,15 @@ impl<C: Clipboard, T: Typist, V: PasteVerifier> InjectionService<C, T, V> {
     pub fn inject(&self, text: &str, ctx: &InjectContext) -> Result<InjectMethod, Error> {
         let pending = self.begin_inject(text, ctx)?;
         if let PendingInjection::Restore { .. } = pending {
+            let delay = Duration::from_millis(self.settings.restore_clipboard_delay_ms)
+                .max(MIN_RESTORE_DELAY);
             if self.settings.restore_clipboard_delay_ms == 0 {
+                thread::sleep(delay);
                 return self.finish_inject(pending);
             }
             let clipboard = self.clipboard.clone();
-            let delay = self.settings.restore_clipboard_delay_ms;
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(delay));
+                thread::sleep(delay);
                 if let PendingInjection::Restore {
                     snapshot,
                     injection_revision,

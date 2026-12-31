@@ -12,10 +12,17 @@ use super::{
 };
 use crate::error::Error;
 use objc2_app_kit::NSPasteboard;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSData, NSString};
 
 // Slice C (T2.2) re-enables these on the typing adapter below.
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+/// `kVK_ANSI_V`. A raw key code avoids enigo's `Key::Unicode` layout lookup,
+/// which calls Text Input Source APIs that can abort the process off the main
+/// thread, and which falls back to key code 0 (⌘A) when the layout has no "v",
+/// e.g. Cyrillic. Trade-off: on layouts that move V (Dvorak without
+/// "QWERTY ⌘") this is a different shortcut.
+const KEY_CODE_V: u32 = 9;
 
 /// All types currently declared on the general pasteboard.
 fn pasteboard_types(pb: &NSPasteboard) -> Vec<String> {
@@ -44,7 +51,7 @@ impl Clipboard for MacClipboard {
                     plain: plain.to_string(),
                     rtf: pb
                         .dataForType(&NSString::from_str(PASTEBOARD_TYPE_RTF))
-                        .map(|data| String::from_utf8_lossy(&data.to_vec()).into_owned()),
+                        .map(|data| data.to_vec()),
                 },
                 // The flavor was declared but cannot be read back; treat the
                 // payload as opaque rather than risking an overwrite.
@@ -86,8 +93,8 @@ impl Clipboard for MacClipboard {
                     return Err(Error::InjFail("clipboard restore failed".into()));
                 }
                 if let Some(rtf) = rtf {
-                    if !pb.setString_forType(
-                        &NSString::from_str(&rtf),
+                    if !pb.setData_forType(
+                        Some(&NSData::with_bytes(&rtf)),
                         &NSString::from_str(PASTEBOARD_TYPE_RTF),
                     ) {
                         tracing::warn!(code = "INJ-FAIL", type_ = %PASTEBOARD_TYPE_RTF, "rtf flavor restore failed; plain text restored");
@@ -122,7 +129,7 @@ impl Typist for MacTypist {
             .map_err(|error| Error::InjFail(format!("paste shortcut failed: {error}")))?;
         // The modifier release is attempted even when the V click fails — a
         // stuck ⌘ would corrupt every subsequent keystroke in the target app.
-        let click = enigo.key(Key::Unicode('v'), Direction::Click);
+        let click = enigo.key(Key::Other(KEY_CODE_V), Direction::Click);
         let released = enigo.key(Key::Meta, Direction::Release);
         click
             .and(released)

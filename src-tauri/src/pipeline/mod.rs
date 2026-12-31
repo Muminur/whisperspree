@@ -10,6 +10,7 @@ pub use session::*;
 pub mod command_layer;
 pub mod microphone;
 pub mod session_pump;
+pub mod session_runtime;
 pub mod session_task;
 
 pub use session_task::SessionTaskEvent;

@@ -168,21 +168,21 @@ pub fn migrate(conn: &Connection) -> Result<(), Error> {
 /// `foreign_keys`) from an embedded migration's SQL text — both are already
 /// applied per-connection by [`open`] and cannot execute inside the migration
 /// transaction. Any other `PRAGMA` is rejected as `DB-IO` (§14) rather than
-/// silently dropped. Non-PRAGMA statements (the DDL) pass through untouched.
+/// silently dropped. Every other statement is passed through byte for byte.
 ///
-/// Statement-based (splits on `;`), not line-based (security review S5): a
-/// line-based check can be bypassed by a PRAGMA sharing a line with other SQL
-/// after a semicolon (`CREATE TABLE t(id TEXT); PRAGMA writable_schema=ON;`),
-/// which a `starts_with`-on-trimmed-line check never sees.
+/// Statement-based (see [`split_statements`]), not line-based (security review
+/// S5): a line-based check can be bypassed by a PRAGMA sharing a line with
+/// other SQL after a semicolon
+/// (`CREATE TABLE t(id TEXT); PRAGMA writable_schema=ON;`).
 fn strip_pragma_lines(sql: &str) -> Result<String, Error> {
-    let mut out = String::new();
-    for stmt in sql.split(';') {
-        let trimmed = stmt.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.to_ascii_uppercase().starts_with("PRAGMA") {
-            match pragma_name(trimmed).as_deref() {
+    let mut out = String::with_capacity(sql.len());
+    for statement in split_statements(sql) {
+        let code = skip_trivia(statement);
+        if code
+            .get(..6)
+            .is_some_and(|word| word.eq_ignore_ascii_case("PRAGMA"))
+        {
+            match pragma_name(code).as_deref() {
                 Some("journal_mode") | Some("foreign_keys") => continue,
                 other => {
                     return Err(super::db_io(
@@ -198,20 +198,75 @@ fn strip_pragma_lines(sql: &str) -> Result<String, Error> {
                 }
             }
         }
-        out.push_str(trimmed);
-        out.push_str(";\n");
+        out.push_str(statement);
     }
     Ok(out)
 }
 
-/// Extract the pragma name from a line already known to start with `PRAGMA`
+/// Split `sql` after every `;` that is outside comments and quoted text. The
+/// pieces concatenate back to `sql`; a trigger body spans several of them.
+fn split_statements(sql: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while let Some(next) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        match comment_len(rest).or_else(|| quoted_len(rest)) {
+            Some(len) => at += len,
+            None => {
+                at += next.len_utf8();
+                if next == ';' {
+                    statements.push(&sql[start..at]);
+                    start = at;
+                }
+            }
+        }
+    }
+    if start < sql.len() {
+        statements.push(&sql[start..]);
+    }
+    statements
+}
+
+/// Byte length of the comment `sql` starts with, if any. An unterminated one
+/// runs to the end, as SQLite reads it.
+fn comment_len(sql: &str) -> Option<usize> {
+    if sql.starts_with("--") {
+        Some(sql.find('\n').map_or(sql.len(), |end| end + 1))
+    } else {
+        let body = sql.strip_prefix("/*")?;
+        Some(body.find("*/").map_or(sql.len(), |end| end + 4))
+    }
+}
+
+/// Byte length of the string or quoted identifier `sql` starts with, if any. A
+/// doubled quote reads as two adjacent ones, which splits the same way.
+fn quoted_len(sql: &str) -> Option<usize> {
+    let close = match sql.chars().next()? {
+        quote @ ('\'' | '"' | '`') => quote,
+        '[' => ']',
+        _ => return None,
+    };
+    Some(sql[1..].find(close).map_or(sql.len(), |end| end + 2))
+}
+
+/// `sql` without its leading whitespace and comments.
+fn skip_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        match comment_len(sql) {
+            Some(len) => sql = &sql[len..],
+            None => return sql,
+        }
+    }
+}
+
+/// Extract the pragma name from text already known to start with `PRAGMA`
 /// (case-insensitive), e.g. `"pragma   Foreign_Keys = off"` -> `"foreign_keys"`.
 /// Matching is case- and whitespace-insensitive; the name is lowercased for
 /// comparison.
-fn pragma_name(trimmed_line: &str) -> Option<String> {
-    let after_keyword = trimmed_line.get(6..)?; // len("PRAGMA") == 6 bytes (ASCII)
+fn pragma_name(code: &str) -> Option<String> {
+    let after_keyword = skip_trivia(code.get(6..)?); // len("PRAGMA") == 6 bytes
     let name: String = after_keyword
-        .trim_start()
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
@@ -424,6 +479,58 @@ mod tests {
             "an unrecognized PRAGMA hidden mid-line must map to DB-IO (§14), same as one on its \
              own line"
         );
+    }
+
+    /// AC: OPEN_QUESTIONS Q12 — a PRAGMA behind (or around) a comment is still
+    /// a PRAGMA: unsupported ones are rejected, sanctioned ones are not left to
+    /// run inside the migration transaction.
+    #[test]
+    fn migration_with_pragma_behind_a_comment_is_filtered() {
+        for unsupported in [
+            "-- note\nPRAGMA writable_schema=ON;\nCREATE TABLE t(id);",
+            "/* rebuild; */ PRAGMA legacy_alter_table=ON; CREATE TABLE t(id);",
+            "PRAGMA /* name follows */ writable_schema=ON;",
+        ] {
+            let err = strip_pragma_lines(unsupported).expect_err(unsupported);
+            assert_eq!(err.code(), "DB-IO");
+        }
+
+        let ddl = strip_pragma_lines("/* x */ PRAGMA foreign_keys=OFF;\nCREATE TABLE t(id);")
+            .expect("a sanctioned PRAGMA is accepted");
+        assert!(!ddl.contains("PRAGMA"), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE t(id);"), "{ddl}");
+    }
+
+    /// AC: §8.1 — the filter only removes statements: a `;` inside a literal,
+    /// a quoted name or a comment does not end one, and nothing is rewritten.
+    #[test]
+    fn migration_text_is_passed_through_unchanged() {
+        for sql in [
+            "INSERT INTO t VALUES('a; b');",
+            "INSERT INTO t VALUES('it''s; PRAGMA fine');",
+            "CREATE TABLE \"a;b\" ([c; PRAGMA d] TEXT, `e;f` TEXT);",
+            "-- note; PRAGMA writable_schema=ON\nCREATE TABLE t(id);",
+            "/* ; PRAGMA writable_schema=ON; */\n  SELECT 1;\n-- end",
+        ] {
+            assert_eq!(strip_pragma_lines(sql).expect(sql), sql);
+        }
+    }
+
+    /// AC: §8.1 — what the filter emits still runs, and a seeded literal is
+    /// stored exactly as written.
+    #[test]
+    fn filtered_migration_runs_and_keeps_seeded_literals() {
+        let conn = Connection::open_in_memory().expect("in-memory DB");
+        let sql = "PRAGMA foreign_keys = ON;\n-- seed; with a note\nCREATE TABLE t(v TEXT);\n\
+                   INSERT INTO t VALUES('Be brief; be kind');\n-- end";
+
+        conn.execute_batch(&strip_pragma_lines(sql).expect("filter"))
+            .expect("filtered migration runs");
+
+        let seeded: String = conn
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .expect("read seed");
+        assert_eq!(seeded, "Be brief; be kind");
     }
 
     /// AC: security review S1 — `whisperspree.db` holds raw transcripts
