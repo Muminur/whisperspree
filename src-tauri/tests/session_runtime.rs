@@ -188,6 +188,17 @@ impl World {
             gate = self.tiny_finish.1.wait_timeout(gate, left).unwrap().0;
         }
     }
+    fn tiny_warms(&self) -> Vec<(TinyFiles, usize)> {
+        self.tiny.lock().unwrap().warms.clone()
+    }
+    /// Waits for the warm-up thread; it records the warm-up when it runs.
+    fn wait_for_tiny_warms(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.tiny_warms().len() < count {
+            assert!(Instant::now() < deadline, "no warm-up within 10 s");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     fn loaded_whisper_models(&self) -> Vec<String> {
         let mut log = self.log();
         log.retain(|line| line.starts_with("load "));
@@ -341,6 +352,8 @@ struct TinyState {
     opens: Vec<TinyOpen>,
     /// What each of those opens was given, checksums included.
     opened_files: Vec<TinyFiles>,
+    /// Every warm-up the provider asked for: the files and the thread count.
+    warms: Vec<(TinyFiles, usize)>,
     /// Per opened session.
     pushes: Vec<Vec<TinyPush>>,
     /// One per opened session, in order; none is the default script.
@@ -440,6 +453,17 @@ impl TinyBackend for Tiny {
     }
 
     fn close(&mut self) {}
+
+    /// Loads the models without a session; runs on a thread of its own.
+    fn warm(&mut self, files: &TinyFiles, threads: usize) -> Result<(), Error> {
+        let corrupt = std::fs::read(&files.asr).is_ok_and(|bytes| bytes == CORRUPT);
+        let mut state = self.world.tiny.lock().unwrap();
+        state.warms.push((files.clone(), threads));
+        if corrupt {
+            return Err(Error::AsrLoad("double: the model file is corrupt".into()));
+        }
+        Ok(())
+    }
 }
 
 /// `text` as words a quarter of a second apart.
@@ -2432,4 +2456,215 @@ fn ec_1_1_the_replay_onto_tinyasr_contains_the_pause_between_two_sentences() {
         before > 16_000 && after > 16_000,
         "a sentence on each side of the pause, got {before} and {after} samples"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T3.19 review: the first local dictation after launch lost its opening
+// words, because the pack was loaded at the key press, before the microphone
+// opened. The runtime now asks the provider to load it ahead of time, on a
+// thread of its own, when tinyasr is what a local session would run on.
+//
+// Absence is proved without waiting: the provider asks for a backend on the
+// calling thread before it starts the warm-up thread, so "no backend was
+// built" is final the moment `tick` returns.
+// ---------------------------------------------------------------------------
+
+/// Checks on every idle round, so no test waits for an interval.
+const EVERY_ROUND: Duration = Duration::ZERO;
+const NEVER_AGAIN: Duration = Duration::from_secs(3_600);
+
+fn pack_files(fixture: &Fixture) -> TinyFiles {
+    let manager = ModelManager::new(fixture.dir.path()).unwrap();
+    let unpacked = |id: &str| {
+        let models = &manager.manifest().models;
+        let entry = models.iter().find(|model| model.id == id).unwrap();
+        entry.unpacked_sha256.clone()
+    };
+    TinyFiles {
+        asr: fixture.dir.path().join(PACK_FILE),
+        vad: fixture.dir.path().join(VAD_FILE),
+        asr_sha256: unpacked(PACK),
+        vad_sha256: unpacked(VAD),
+    }
+}
+
+fn idle_rounds(session: &mut TestLoop, rounds: usize) {
+    for _ in 0..rounds {
+        session.tick();
+    }
+}
+
+#[test]
+fn t3_19_the_idle_runtime_warms_the_installed_pack_once_and_records_nothing() {
+    for (case, settings) in [
+        ("local mode", serde_json::json!({"mode": "local"})),
+        ("auto mode", serde_json::json!({"mode": "auto"})),
+        (
+            "whisper configured but not installed",
+            serde_json::json!({"mode": "local", "asr": {"localEngine": "whisper"}}),
+        ),
+    ] {
+        let fixture = Fixture::new(settings, &[PACK, VAD]);
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.enable_prewarm(EVERY_ROUND);
+        assert_eq!(world.tiny_backends(), 0, "{case}: nothing before a round");
+        idle_rounds(&mut session, 50);
+        world.wait_for_tiny_warms(1);
+
+        let warms = world.tiny_warms();
+        assert_eq!(warms.len(), 1, "{case}");
+        assert_eq!(warms[0].0, pack_files(&fixture), "{case}");
+        assert!(warms[0].1 >= 1, "{case}: {} threads", warms[0].1);
+        assert_eq!(world.tiny_backends(), 1, "{case}: one warm-up, once");
+        assert!(
+            world.tiny_opens().is_empty(),
+            "{case}: no session is opened"
+        );
+        assert_eq!(
+            world.log(),
+            Vec::<String>::new(),
+            "{case}: no microphone, no session state, no event"
+        );
+
+        // The session after it opens the same files with the same threads,
+        // which is what makes the warmed models the ones it finds.
+        session.start().unwrap();
+        let opens = world.tiny_opens();
+        assert_eq!(opens[0].threads, warms[0].1, "{case}");
+        assert_eq!(
+            world.tiny.lock().unwrap().opened_files[0],
+            warms[0].0,
+            "{case}"
+        );
+        session.cancel().unwrap();
+        idle_rounds(&mut session, 50);
+        assert_eq!(world.tiny_backends(), 2, "{case}: not warmed again");
+    }
+}
+
+#[test]
+fn t3_19_nothing_is_warmed_without_a_pack_or_when_whisper_serves_local_sessions() {
+    for (case, settings, installed) in [
+        (
+            "nothing installed",
+            serde_json::json!({"mode": "local"}),
+            &[][..],
+        ),
+        (
+            "only the pack, without its VAD file",
+            serde_json::json!({"mode": "local"}),
+            &[PACK][..],
+        ),
+        (
+            "whisper configured and installed",
+            serde_json::json!({"mode": "local", "asr": {"localEngine": "whisper"}}),
+            &[PACK, VAD, "small"][..],
+        ),
+        (
+            "a language outside the pack, served by whisper",
+            serde_json::json!({"mode": "local", "asr": {"language": "fr"}}),
+            &[PACK, VAD, "small"][..],
+        ),
+    ] {
+        let fixture = Fixture::new(settings, installed);
+        let world = &fixture.world;
+        let mut session = fixture.build();
+        session.enable_prewarm(EVERY_ROUND);
+        idle_rounds(&mut session, 50);
+        assert_eq!(world.tiny_backends(), 0, "{case}");
+        assert_eq!(world.log(), Vec::<String>::new(), "{case}");
+        assert!(world.loaded_whisper_models().is_empty(), "{case}");
+    }
+}
+
+/// Warming is opt-in for the production runtime: a loop that was not asked
+/// to never builds a backend outside a session.
+#[test]
+fn t3_19_a_runtime_that_was_not_asked_to_warm_loads_nothing_while_idle() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let mut session = fixture.build();
+    idle_rounds(&mut session, 50);
+    assert_eq!(fixture.world.tiny_backends(), 0);
+}
+
+#[test]
+fn t3_19_a_failed_warm_up_is_only_logged_and_the_next_session_reports_for_itself() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let pack = fixture.dir.path().join(PACK_FILE);
+    std::fs::write(&pack, CORRUPT).unwrap();
+    let mut session = fixture.build();
+    session.enable_prewarm(EVERY_ROUND);
+    idle_rounds(&mut session, 50);
+    world.wait_for_tiny_warms(1);
+    idle_rounds(&mut session, 50);
+    assert_eq!(world.tiny_backends(), 1, "a failed warm-up is not repeated");
+    assert_eq!(world.log(), Vec::<String>::new(), "no error is shown");
+
+    // Still corrupt: the session start is what reports it.
+    assert_eq!(session.start().unwrap_err().code(), "ASR-LOAD");
+    // Repaired: the failed warm-up left nothing behind that prevents it.
+    std::fs::write(&pack, b"model").unwrap();
+    session
+        .start()
+        .expect("the session starts once the pack loads");
+    world.speak(&speech("f1_short"));
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
+}
+
+/// The first dictation after onboarding: the pack arrives while the app runs.
+#[test]
+fn t3_19_a_pack_installed_while_the_app_runs_is_warmed_at_the_next_check() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[]);
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.enable_prewarm(EVERY_ROUND);
+    idle_rounds(&mut session, 50);
+    assert_eq!(world.tiny_backends(), 0);
+
+    for file in [PACK_FILE, VAD_FILE] {
+        std::fs::write(fixture.dir.path().join(file), b"model").unwrap();
+    }
+    idle_rounds(&mut session, 50);
+    world.wait_for_tiny_warms(1);
+    assert_eq!(world.tiny_backends(), 1);
+    assert_eq!(world.tiny_warms()[0].0, pack_files(&fixture));
+
+    // With a long interval the check after the first one is not due yet.
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[]);
+    let mut session = fixture.build();
+    session.enable_prewarm(NEVER_AGAIN);
+    idle_rounds(&mut session, 2);
+    for file in [PACK_FILE, VAD_FILE] {
+        std::fs::write(fixture.dir.path().join(file), b"model").unwrap();
+    }
+    idle_rounds(&mut session, 50);
+    assert_eq!(fixture.world.tiny_backends(), 0);
+}
+
+/// Through the thread production runs: nobody calls `tick` here.
+#[test]
+fn t3_19_the_runtime_thread_warms_the_pack_by_itself_without_a_request() {
+    let fixture = Arc::new(Fixture::new(
+        serde_json::json!({"mode": "local"}),
+        &[PACK, VAD],
+    ));
+    let builder = Arc::clone(&fixture);
+    let runtime = SessionRuntime::spawn(move || {
+        let mut session = builder.build();
+        session.enable_prewarm(NEVER_AGAIN);
+        Ok(session)
+    });
+    let world = &fixture.world;
+    world.wait_for_tiny_warms(1);
+    assert_eq!(world.tiny_warms()[0].0, pack_files(&fixture));
+    assert_eq!(world.log(), Vec::<String>::new());
+
+    runtime.start_dictation().unwrap();
+    world.speak(&speech("f1_short"));
+    runtime.stop_dictation().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
+    assert_eq!(world.tiny_warms().len(), 1);
 }
