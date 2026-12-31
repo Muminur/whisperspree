@@ -37,3 +37,7 @@ test-results/
 .githooks/
 .pnpm-store/
 .verify-t0-5-wire/
+
+# --- Python bytecode ---
+__pycache__/
+*.pyc
