@@ -122,3 +122,79 @@ Context: the control boundary now has a real macOS `MacSessionRuntime`, CPAL cap
 Options: A) invent a macOS context/model/capture factory now B) retain the testable runtime-injection seam and assign the missing adapters to their owning feature tasks.
 Chosen interim: retain `IpcState::with_runtime` as the deterministic injection seam while the macOS factory is exercised under real permissions. `IpcState::new` now selects `MacSessionRuntime` on macOS, installs the AppHandle event sink during Tauri setup, and keeps `UnavailableDictationRuntime` only for unsupported targets. Physical-device permission/bootstrap validation remains an R1/QA responsibility; no network or model download is introduced by startup.
 Note (T3.18): still open. The session loop no longer depends on macOS: `tests/session_runtime.rs` runs whole sessions (start, live decoding, release, fallback, cancel, failure) through the real VAD, settings store, model manager and engine selection, with doubles only for the microphone, the Whisper model, the websocket and the target app. The microphone now opens after the engine is ready, and every session that ends, fails or is cancelled publishes Idle. What remains needs macOS hardware: the CPAL device under granted permissions, the Metal decoder, the live Deepgram stream, native insertion, and the hotkey listener's recovery once Input Monitoring is granted.
+
+## Q19 — Default local engine is tinyasr, not Whisper (status: RESOLVED)
+Task: T3.19   PRD: §8.3 / FR-1.1
+Context: The §8.3 settings defaults table has no `asr.localEngine` key and its local path is Whisper (`asr.localModel: "small"`). T3.19 adds a second on-device engine, tinyasr, and a setting `asr.localEngine: "tinyasr" | "whisper"`.
+Options: A) keep Whisper as the local default and make tinyasr opt-in B) make tinyasr the default and keep Whisper selectable.
+Chosen: B, on the owner's instruction of 2026-12-31. This is a deliberate deviation from the §8.3 defaults table. The default is `"tinyasr"`; a settings file written before the key existed reads as `"tinyasr"` with no settings version bump; an unknown value is dropped and the previous valid one kept. `asr.localModel` is unchanged and is used only when the local engine is Whisper. The engine's wire value and HUD badge stay `"local"` for both local engines, because the history table's CHECK constraint and the contract tests pin that value. Marker: none (recorded here).
+Resolution: pinned by tests `the_default_local_engine_is_tinyasr`, `existing_settings_without_local_engine_read_as_tinyasr`, `local_engine_whisper_round_trips` and `an_unknown_local_engine_is_rejected_or_ignored` in `store/settings.rs`. Revisit if the PRD is revised to name the engine, or if the macOS run (Q24) shows tinyasr is not fit to be the default. Consequence to weigh when revisiting: an existing user who had only a Whisper model installed keeps dictating through the cross-engine fallback (Q20), with a warning in the log, until a tinyasr pack is downloaded.
+
+## Q20 — `mode` stays "auto"; fallback between the two local engines (status: RESOLVED)
+Task: T3.19   PRD: §8.3 / FR-1.1 / EC-1.1 / §14
+Context: With two local engines, three things needed a rule: what `mode: "auto"` means, what happens when the configured local engine has no model installed but the other one has, and which engine takes over when the cloud stream drops.
+Options: A) change the default `mode` to `"local"` now that a small local model exists B) keep `"auto"` (cloud when a Deepgram key is stored, otherwise local). For a missing model: C) fail with `ASR-NOMODEL` whenever the configured engine has nothing installed D) use the other local engine if it is installed.
+Chosen: B and D. `mode` keeps its §8.3 default `"auto"`. When the configured local engine has nothing installed that can serve the session and the other local engine has, the other one is used and a warning is logged; `ASR-NOMODEL` is raised only when neither can serve it. The EC-1.1 cloud-to-local fallback goes through the same selection, so it lands on tinyasr by default. The recognizer is loaded before the microphone opens. Marker: none (recorded here).
+Resolution: specified by the T3.19 section of `src-tauri/tests/session_runtime.rs`. Revisit D if a silent change of engine proves confusing: the HUD badge says `"local"` for both engines, so the only trace of the fallback is the log line.
+
+## Q21 — "auto" language means English for tinyasr (status: OPEN)
+Task: T3.19   PRD: §8.3 (`asr.language`) / FR-1.1
+Context: tinyasr takes exactly one language when a session starts and cannot switch inside a session. The §8.3 default for `asr.language` is `"auto"`, which Whisper and Deepgram resolve by detecting the language. The tinyasr library ships a separate language-identification model (`tinylid`), which is not integrated.
+Options: A) integrate `tinylid` and detect the language before each session (another model download, added start latency) B) map `"auto"` to the system language C) map `"auto"` to English D) refuse `"auto"` for tinyasr.
+Chosen (conservative interim): C — `asr/tiny_models.rs::normalize_lang` lower-cases the setting, drops a region tag (`en-US`, `en_US` → `en`) and reads `"auto"` as `"en"`. A language that no installed pack lists is never served by another language's pack: the session falls back to Whisper if a Whisper model is installed (Q20) and otherwise fails with `ASR-NOMODEL` before the microphone opens. The Settings window shows a note when the chosen language has no installed pack. Marker: none (recorded here).
+Note: a user who leaves the language on `"auto"` and speaks Spanish gets English recognition with no error. Options A and B remain open for the owner.
+
+## Q22 — No automatic model download and nothing bundled (status: RESOLVED)
+Task: T3.19   PRD: FR-1.2 / FR-5.4 / §12
+Context: tinyasr is the default local engine (Q19), but a fresh install has no model. The pack is small (about 34 MB with the voice-activity model), which makes bundling it or fetching it on first run practical.
+Options: A) bundle the pack in the app B) download it automatically on first run C) download only on an explicit user action.
+Chosen: C. Nothing is fetched at startup or during dictation, and no model is in the app bundle. The onboarding window has a "Download speech model" step that can be skipped, and the Settings window has a speech-models panel; each download starts from a button. Until a model is installed, local dictation fails with `ASR-NOMODEL`. Marker: none (recorded here).
+Resolution: revisit for the packaged release. Bundling would remove the first-run failure and the network dependency, at the cost of installer size and of shipping (not only linking to) the model files, which changes what THIRD_PARTY_NOTICES.md must cover. Onboarding still does not open by itself, so a new user is not led to the download step.
+
+## Q23 — Only one tinyasr pack is in the manifest (status: OPEN)
+Task: T3.19   PRD: FR-1.2
+Context: `src-tauri/resources/model_manifest.json` lists one tinyasr pack, `en-es-it-pt` (English, Spanish, Italian, Portuguese). The pinned Hugging Face revision lists 38 `.tzf.gz` pack files. Every manifest entry needs four values the app enforces: the size and SHA-256 of the download and of the unpacked file. Only this pack's values were collected and checked.
+Options: A) add all packs now with sums taken from the host's metadata B) add packs one at a time, each downloaded and hashed locally first.
+Chosen (conservative interim): B, with one pack done. Any other language needs the Whisper engine or the cloud engine. Marker: none (recorded here).
+Note: adding a pack is a manifest-only change (`engine`, `file`, `base_url`, `gzip`, sizes, sums, `languages`, `requires: ["silero-vad"]`), plus its acknowledgement in THIRD_PARTY_NOTICES.md where upstream names one. The Settings language selector is built from the languages of the listed packs, so it grows with the manifest.
+
+## Q24 — tinyasr has no slow-machine path, and has not run on macOS (status: OPEN)
+Task: T3.19   PRD: FR-1.1.b(7) / §14 `ASR-SLOW`
+Context: The Whisper engine counts slow decodes, reports `ASR-SLOW` after two in a row and selects a smaller installed tier for the next session. tinyasr has one model size per pack, so there is nothing smaller to select, and the tinyasr engine never raises `ASR-SLOW`. On the Windows x86_64 development machine a 30 ms push could block for 100–570 ms and the final step took 0.2–1.3 s, which is why the model runs on its own thread. No measurement exists for macOS or Apple silicon: the real model has been run only on Windows x86_64 so far.
+Options: A) no slow path B) report `ASR-SLOW` when the worker falls behind real time, without a downgrade C) on a slow machine, switch the next session to the cloud engine or a Whisper tier.
+Chosen (conservative interim): A. Marker: none (recorded here).
+Note: needs the macOS run before a decision. If the engine falls behind on older Intel Macs, B is the smallest honest change.
+
+## Q25 — tinyasr word timings are on the gated timeline, with injected silence (status: OPEN)
+Task: T3.19   PRD: §8.2 / §9.3
+Context: Same root as Q14. The voice gate drops silent frames and reports their length through `endpoint_silence(ms)`. tinyasr loses text when silence is simply removed, so the engine feeds it that many zero samples in place of the dropped frames. Word timings from tinyasr are therefore offsets into the audio the engine was given: speech frames plus the injected silence. Within an utterance this is close to wall-clock time, closer than a stream with the silence removed, but it is still not the original microphone timeline that §8.2 describes.
+Chosen (conservative interim): report the timings as the library gives them, converted to milliseconds, and claim no more than Q14 does. Marker: none (recorded here; Q14 owns the marker for the timeline adapter).
+Note: resolves together with Q14. Nothing reads word timings yet (history is not recorded).
+
+## Q26 — tinyasr output is not deterministic, and can lose a self-correction (status: OPEN)
+Task: T3.19   PRD: §17.1 / §17.3
+Context: With the real model, the same audio does not always give the same text. Punctuation and capitals vary with trailing silence, and on the long fixture (`fixtures/f2_long.wav`, "…the quarterly report, actually no wait, the monthly report…") some runs drop or garble the self-correction phrase. This was seen with the library called directly, so it is a limit of the model, not of the engine adapter. The short fixtures were stable: `f1_short` 0 word errors in 8, `f3_es` 2 in 11 (the brand name), on a Windows x86_64 development machine.
+Options: A) assert exact strings B) assert word-error-rate thresholds and leave the long fixture out of the tinyasr golden C) add the long fixture with a loose threshold.
+Chosen (conservative interim): B. `src-tauri/tests/tinyasr_golden.rs` (opt-in, never run in CI) checks `f1_short` at 0.15 and `f3_es` at 0.25 and has no `f2_long` case; the Whisper golden still covers `f2_long`. Marker: none (recorded here).
+Note: a garbled self-correction matters for the LLM cleanup step once it is connected, because that step is meant to resolve "actually no wait" phrases and cannot if the words are missing. Decide whether C is wanted, and what threshold is acceptable, after the macOS run.
+
+## Q27 — How to pin and update a young upstream (status: OPEN)
+Task: T3.19   PRD: §4
+Context: The tinyasr repository was created on 2026-11-09 and has no tags. Its only published release is `tinyasr 0.1.0` on crates.io (2026-12-16), which is GPL-3.0-or-later and an older API than the Apache-2.0 source on GitHub; the vendored `Cargo.toml` carries the same version number. The app vendors the GitHub source at commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` (2026-12-29) and pins the model files to Hugging Face revision `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`. The model file format follows the library version, so the two pins belong together.
+Options: A) stay on this commit until there is a reason to move B) follow upstream on a schedule C) switch to a crates.io release once one is published under Apache-2.0 with the current API.
+Chosen (conservative interim): A. Rules already recorded in `src-tauri/vendor/tinyasr/VENDORED.md` and `docs/DEPENDENCIES.md`: update only by vendoring a reviewed commit whose licence is still Apache-2.0, re-verify every file by SHA-256, and bump the model revision and its four checksums in the same change. Marker: none (recorded here).
+Note: nobody is watching upstream for fixes or for a licence change. Decide who does, and whether C is acceptable when it becomes possible.
+
+## Q28 — Vendored tinyasr files trip the repository secret scanner (status: OPEN)
+Task: T3.19   PRD: §12 / repository policy
+Context: The secret scanner in `scripts/repo_policy.py` has a rule for a credential-like word followed by a colon or equals sign and a value. Two lines of the unmodified vendored source match its `token` rule with nothing secret in them: a doc comment at `src-tauri/vendor/tinyasr/src/model.rs:1127` and a constant declaration at `src-tauri/vendor/tinyasr/src/text.rs:26`. The vendored files must stay byte-identical to upstream (Q27), so rewording them is not an option.
+Options: A) edit the vendored lines B) exclude the vendor directory from the scan C) add exact-blob entries for the two files to the exceptions manifest `.repo-policy-secret-exceptions.json`.
+Chosen (conservative interim): none taken; C is the fitting route, and it is the owner's to approve. The manifest accepts only reviewed entries (path, mode, blob id, rule); `scripts/approve_benign_staged_patterns.sh` refuses self-issued approvals by design. Marker: none (recorded here).
+Note: until the two entries are approved and merged, the scan of a push that contains these files is expected to report them. Any later re-vendoring changes the blob ids and needs new entries.
+
+## Q29 — The project's own licence is undecided; the GPL build must never be substituted (status: OPEN)
+Task: T3.19   PRD: §4
+Context: The repository has no licence file. T3.19 adds the first vendored third-party source (tinyasr, Apache-2.0) and model files under Apache-2.0 and MIT that the app downloads. `THIRD_PARTY_NOTICES.md` covers those components only. The crates.io release `tinyasr 0.1.0` is GPL-3.0-or-later; linking it would put the whole app under GPL terms.
+Options: A) decide the project licence now B) leave it open until the packaged release.
+Chosen (conservative interim): B, with one standing rule that does not wait for the decision: `tinyasr` is only ever the path dependency at `src-tauri/vendor/tinyasr`. A change that replaces it with a registry or git dependency of the same name must be rejected in review unless the licence of that exact release has been checked. Marker: comment at the `tinyasr` line in `src-tauri/Cargo.toml`.
+Note: before any release, the owner needs to choose the licence and a complete third-party inventory (every Rust crate and npm package, whisper.cpp, the Whisper model files) must replace the partial notices file.

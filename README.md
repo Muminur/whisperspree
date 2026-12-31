@@ -19,8 +19,10 @@ A macOS menu-bar app for system-wide push-to-talk dictation: hold a key, speak, 
 Where it stands today:
 
 - The app connects the hotkey, microphone capture, speech detection, a speech-to-text engine and text insertion.
+- Speech is recognized by Deepgram in the cloud or on the Mac. The default on-device engine is tinyasr; Whisper is the optional second one. See [Speech engines](#speech-engines).
 - The text it inserts is the raw transcript with spoken commands applied. The LLM cleanup step is written but not connected.
-- No dictation history is recorded, and there are no screens for API keys or model downloads.
+- Speech models are downloaded from the Settings window or the onboarding window, and only when you press a download button.
+- No dictation history is recorded, and there is no screen for API keys.
 - Validation on real hardware is still open (see Q15 in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md)).
 
 **Contents:** [How it works](#how-it-works) · [Features](#features) · [Tech stack](#tech-stack) · [Project structure](#project-structure) · [Getting started](#getting-started) · [Development](#development) · [Privacy and security](#privacy-and-security) · [Contributing](#contributing)
@@ -40,8 +42,10 @@ flowchart TD
     SM["Session pipeline (pipeline/)"] --> AUDIO["Capture and speech detection (audio/)"]
     AUDIO --> MODE["Engine choice (asr/)"]
     MODE -->|"cloud"| DG["Deepgram"]
-    MODE -->|"local"| WH["whisper.cpp"]
+    MODE -->|"local (default)"| TA["tinyasr"]
+    MODE -->|"local (optional)"| WH["whisper.cpp"]
     DG --> TEXT["Transcript"]
+    TA --> TEXT
     WH --> TEXT
     TEXT --> CMD["Voice commands (pipeline/)"]
     CMD --> INJ["Insert: type, paste or clipboard (inject/)"]
@@ -72,13 +76,15 @@ sequenceDiagram
 
     U->>S: Hold right Option
     S->>T: Note frontmost app
+    S->>A: Start (load the model or connect)
     S->>M: Open input
-    S->>A: Start
     S-->>H: listening
     loop While the key is held
         M->>S: Audio
         S->>A: Speech frames
         S-->>H: audio:level
+        A-->>S: Partial text (Deepgram and tinyasr)
+        S-->>H: transcript:partial
     end
     U->>S: Release the key
     S-->>H: finalizing
@@ -142,22 +148,43 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | Session state machine and events | Implemented | |
 | Settings file and Keychain key storage | Implemented | |
 | Onboarding: permission status and System Settings shortcuts | Implemented | Opened from the menu |
-| Local speech-to-text (whisper.cpp) | In progress | Needs a model file placed by hand |
+| Onboarding: speech-model download step | Implemented | Offers the tinyasr pack; downloads only when the button is pressed, and can be skipped |
+| Local speech-to-text (tinyasr) | In progress | The default local engine. Needs its language pack (English, Spanish, Italian, Portuguese). Run with the real model on Windows x86_64 only so far |
+| Local speech-to-text (whisper.cpp) | In progress | Optional local engine, chosen in Settings. Needs a Whisper model |
 | Cloud speech-to-text (Deepgram) | In progress | Needs a key in the Keychain |
-| Cloud-to-local fallback when the stream drops | In progress | |
-| Model download, checksum, cancel and delete | In progress | Backend commands only, no screen |
-| HUD overlay: state, level meter, engine badge | In progress | |
-| Settings window | In progress | Engine mode selector only |
+| Cloud-to-local fallback when the stream drops | In progress | Continues on the configured local engine, tinyasr by default |
+| Model download, checksum, cancel and delete | Implemented | From the Settings window and onboarding. Compressed downloads are verified before and after unpacking |
+| HUD overlay: state, level meter, engine badge | In progress | Shows live partial text from Deepgram and tinyasr; Whisper sends none |
+| Settings window | In progress | Engine mode, local engine, language, and the speech-models panel |
 | LLM cleanup, personas, 17 transform templates | In progress | Prompts, Anthropic client and output checks are written; dictation does not call them |
 | Voice commands ("new line", "scratch that", "cancel dictation") | Implemented | On by default; `commands.enabled` in `settings.json` turns them off |
 | Per-app writing styles | In progress | Rule matching written, not called |
 | Dictation history | Planned | SQLite store and retention code exist; nothing is recorded and the window is a placeholder |
 | Dictionary, snippets, custom prompts | Planned | Tables and store code; their commands return `TODO` |
-| Language selection | In progress | `asr.language` in `settings.json` is passed to both engines; no screen |
+| Language selection | In progress | Language selector in Settings (`asr.language`), passed to every engine. It lists only `auto` and the tinyasr pack's languages; tinyasr takes one language per session and treats `auto` as English |
 | Translation | Planned | Settings keys exist; dictation does not use them |
 | Packaged releases | Planned | None published |
 
 The UI and core share 42 typed commands and 10 events. 17 commands do real work; the other 25 are `TODO` stubs.
+
+### Speech engines
+
+| | Deepgram | tinyasr | Whisper (whisper.cpp) |
+|---|---|---|---|
+| Runs | In the cloud | On the Mac, on the CPU | On the Mac (Metal on Apple Silicon) |
+| Role | Used in `cloud` mode, and in `auto` mode when a key is stored | Default local engine | Optional local engine |
+| Needs | A Deepgram API key | One language pack, about 34 MB to download | One model, 78 MB (`tiny`) to 1.6 GB (`large-v3-turbo`) |
+| Languages | Set by `asr.language` | English, Spanish, Italian and Portuguese in the one pack available today | Multilingual |
+| Language per session | `asr.language` | One language; `auto` means English | `asr.language`, including `auto` |
+| Live partial text in the HUD | Yes | Yes | No |
+
+Limits of the tinyasr engine as it stands:
+
+- **One pack.** The model manifest lists a single tinyasr pack, `en-es-it-pt`. Any other language needs Whisper or the cloud engine.
+- **No language detection.** tinyasr is given one language when a session starts. With the language set to `auto` it uses English.
+- **Output varies between runs.** The same recording can come back with different punctuation and capitals, and on longer recordings with different words.
+- **Accuracy has been measured on two short clips only.** With the real model on this repository's fixtures, on a Windows development machine: the English clip (`fixtures/f1_short.wav`) had 0 word errors in 8 words, and the Spanish clip (`fixtures/f3_es.wav`) had 2 in 11, both in the brand name.
+- **Where it has run.** Dictation itself runs only on macOS. As of 2026-12-31 the tinyasr engine has been run with the real model only on Windows x86_64, through the opt-in test below; a run on macOS and Apple silicon has not been done yet.
 
 ## Tech stack
 
@@ -166,7 +193,7 @@ The UI and core share 42 typed commands and 10 events. 17 commands do real work;
 | App shell | Tauri 2, with the single-instance, autostart, global-shortcut and opener plugins |
 | Core | Rust (2021 edition), Tokio |
 | Audio | cpal (capture), rubato (resampling), webrtc-vad (speech detection) |
-| Speech-to-text | whisper.cpp through whisper-rs (Metal on Apple Silicon); Deepgram over tokio-tungstenite with rustls |
+| Speech-to-text | tinyasr (vendored source, no dependencies of its own); whisper.cpp through whisper-rs (Metal on Apple Silicon); Deepgram over tokio-tungstenite with rustls |
 | Text cleanup (not connected) | Anthropic Messages API over reqwest |
 | macOS integration | rdev, enigo, AppKit pasteboard through objc2, active-win-pos-rs |
 | Storage | SQLite through rusqlite (bundled), macOS Keychain through keyring, JSON settings through serde |
@@ -174,7 +201,7 @@ The UI and core share 42 typed commands and 10 events. 17 commands do real work;
 | UI | React 18, TypeScript, Vite, Tailwind CSS 4 |
 | Tests | cargo test, cargo-llvm-cov, Vitest, Testing Library, Playwright |
 
-[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) records why individual dependencies and CI actions were added.
+[docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) records why individual dependencies and CI actions were added, and which model files the app downloads at run time.
 
 ## Project structure
 
@@ -189,7 +216,7 @@ whisperspree/
 │   │   ├── hotkey/             global hotkey listener and rules
 │   │   ├── pipeline/           state machine, session runtime, voice commands
 │   │   ├── audio/              capture, resampling, buffers, speech detection
-│   │   ├── asr/                Deepgram, local Whisper, model manager, engine choice
+│   │   ├── asr/                Deepgram, tinyasr, local Whisper, model manager, engine choice
 │   │   ├── llm/                prompts, Anthropic client, output checks
 │   │   ├── context/            frontmost app and style rules
 │   │   ├── inject/             typing, pasting, clipboard handling
@@ -199,7 +226,8 @@ whisperspree/
 │   │   └── testutil/           test doubles and word-error-rate helpers
 │   ├── tests/                  integration and contract tests
 │   ├── migrations/             SQLite schema
-│   └── resources/              Whisper model manifest
+│   ├── resources/              model manifest (tinyasr pack, Whisper models)
+│   └── vendor/tinyasr/         vendored tinyasr source, unmodified
 ├── src/                        React and TypeScript windows
 │   ├── windows/                hud, settings, history, onboarding
 │   └── lib/                    typed IPC client and browser mock
@@ -222,7 +250,7 @@ WhisperSpree runs only on macOS, and for now you build it from source.
 | macOS | 13 or later | Whisper uses Metal on Apple Silicon and the CPU on Intel |
 | Xcode Command Line Tools | | `xcode-select --install` |
 | CMake | | Needed to build whisper.cpp |
-| Rust | stable | Install with rustup |
+| Rust | stable, 1.85 or later | Install with rustup. The vendored tinyasr crate uses the 2024 edition |
 | Node.js | 20 | The version CI uses |
 | pnpm | 10.34.0 | Pinned in `package.json`; `corepack enable` provides it |
 
@@ -252,8 +280,44 @@ Choose **Open Onboarding** in the menu to see each permission's status and jump 
 
 The default mode is `auto`: cloud if a Deepgram key is stored, otherwise local. You can change it in the Settings window or the menu.
 
-- **Local:** copy a model file into `~/Library/Application Support/WhisperSpree/models/`. The default model is `small` (`ggml-small.bin`). File names, source and SHA-256 sums are in [`model_manifest.json`](src-tauri/resources/model_manifest.json). A file you copy by hand is not checked by the app, so verify it with `shasum -a 256`.
+- **Local:** download a speech model. Nothing is downloaded until you press a download button, and no model ships with the app.
+  - **Onboarding** (**Open Onboarding** in the menu) has a **Download speech model** step for the tinyasr pack. You can skip it.
+  - **Settings** has a **Speech models** panel that lists the tinyasr pack and the Whisper models, with download, cancel and delete for each.
 - **Cloud:** store your Deepgram API key in the macOS Keychain as a generic password with service `whisperspree` and account `deepgram_api_key`.
+
+#### The tinyasr pack
+
+| | |
+|---|---|
+| Name | `en-es-it-pt`, shown as "TinyASR · English, Spanish, Italian, Portuguese" |
+| Languages | English, Spanish, Italian, Portuguese |
+| Download | About 34 MB: the pack (32.2 MB) and the voice-activity model it needs (1.9 MB), both gzip-compressed |
+| On disk | About 39 MB: `en-es-it-pt.tzf` and `silero_vad.onnx` in `~/Library/Application Support/WhisperSpree/models/` |
+| Source | The Hugging Face repository `TelegramMessenger/TinyASR`, at the pinned revision `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239` |
+| Checks | The SHA-256 of each download and of each unpacked file must match [`model_manifest.json`](src-tauri/resources/model_manifest.json); the unpacked size is capped at the size the manifest records. A file that fails is deleted, not installed |
+
+Deleting the pack keeps the voice-activity model.
+
+#### Choosing the local engine and language
+
+The Settings window has three selectors. Each is saved to `settings.json` when you change it.
+
+| Selector | Setting | Values | Default |
+|---|---|---|---|
+| Engine mode | `mode` | `auto`, `local`, `cloud` | `auto` |
+| Local engine | `asr.localEngine` | `tinyasr`, `whisper` | `tinyasr` |
+| Language | `asr.language` | `auto`, and the languages of the listed tinyasr packs (today English, Spanish, Italian, Portuguese) | `auto` |
+
+The Language selector offers only those languages. To dictate in another language with Whisper or Deepgram, set `asr.language` in `settings.json`.
+
+How a local session picks its model:
+
+- **tinyasr** uses the installed pack that lists the session's language. Region tags are dropped (`en-US` is `en`) and `auto` is English. If the Language selector names a language whose pack is not installed, Settings shows a note with a download button, or says that no pack exists for it.
+- **Whisper** uses the model named by `asr.localModel` in `settings.json` (default `small`). There is no selector for it yet.
+- If the configured local engine has nothing installed that can serve the session and the other local engine has, the other one is used and a warning is written to the log. A tinyasr pack is never used for a language it does not list.
+- If neither local engine can serve the session, dictation fails with `ASR-NOMODEL`. The model is loaded before the microphone opens, so nothing is recorded in that case.
+
+A Whisper model file you copy into the models folder by hand is not checked by the app, so verify it against [`model_manifest.json`](src-tauri/resources/model_manifest.json) with `shasum -a 256`.
 
 ## Development
 
@@ -303,9 +367,14 @@ CI also does the following, which the commands above do not cover:
 These are ignored by default.
 
 ```bash
-# Accuracy on the fixtures with a real local model
+# Accuracy on the fixtures with a real Whisper model
 WHISPERSPREE_TEST_MODEL=/path/to/ggml-tiny.bin \
   cargo test --manifest-path src-tauri/Cargo.toml asr_golden -- --ignored
+
+# Accuracy and live partials on the fixtures with the real tinyasr pack
+WHISPERSPREE_TEST_TINYASR=/path/to/en-es-it-pt.tzf \
+WHISPERSPREE_TEST_SILERO=/path/to/silero_vad.onnx \
+  cargo test --manifest-path src-tauri/Cargo.toml --test tinyasr_golden -- --ignored
 
 # Live Deepgram smoke test
 WHISPERSPREE_LIVE_DG=1 WHISPERSPREE_DG_KEY=your-deepgram-key \
@@ -322,7 +391,7 @@ Set `WHISPERSPREE_LOG=debug` for more detailed logs.
 flowchart TD
     subgraph MAC["Your Mac"]
         MIC["Microphone"] --> VAD["Speech detection"]
-        VAD -->|"local mode"| WH["whisper.cpp"]
+        VAD -->|"local mode"| WH["tinyasr or whisper.cpp"]
         MODELS[("Model files")] --> WH
         WH --> TEXT["Transcript"]
         KEYS[("Keychain")]
@@ -342,7 +411,11 @@ flowchart TD
 | Audio sent off the Mac | None | Detected speech plus the 300 ms tail, over TLS |
 | Network connections | None | `api.deepgram.com` |
 
-To keep audio on your Mac, set the mode to `local`; `auto` uses the cloud whenever a Deepgram key is stored.
+To keep audio on your Mac, set the mode to `local`; `auto` uses the cloud whenever a Deepgram key is stored. Both local engines, tinyasr and Whisper, run entirely on the Mac.
+
+If the cloud stream drops during a dictation, the session continues on the configured local engine (tinyasr by default) when a model for it is installed; from that point the audio stays on the Mac.
+
+Model files are fetched only when you press a download button in Settings or onboarding. No model ships with the app, and starting the app or dictating never starts a download.
 
 ### Data on disk
 
@@ -352,6 +425,7 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 - **Settings** (`settings.json`) are written atomically with owner-only permissions.
 - **Logs** (`logs/`) rotate daily, keep seven files, and redact saved API keys and common key, token and authorization header patterns.
 - **Audio** is held in memory during a session. The current code does not write it to disk.
+- **Speech models** (`models/`) are the files you downloaded. Deleting one in Settings removes its file.
 - **History** is not recorded: the app never opens the history database yet.
 
 ### Clipboard and secure fields
@@ -363,7 +437,8 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 ### Guard rails
 
 - The web UI's content security policy limits it to app content and the Tauri IPC channel.
-- Model downloads use HTTPS, follow redirects only to the model host and its storage domains, and must match a pinned SHA-256 before they are installed.
+- Model downloads use HTTPS, follow redirects only to the model host and its storage domains, and must match a pinned SHA-256 before they are installed. A compressed download is checked again after unpacking, against a second pinned SHA-256 and a size cap.
+- The tinyasr pack is fetched from a pinned revision of its repository, not from a moving branch.
 - CI fails if `danger_accept_invalid_certs` appears in the source, if the Rust core uses `std::process::Command` or print macros, or if the UI uses `eval` or `dangerouslySetInnerHTML`.
 - There is no analytics or crash-reporting code.
 
@@ -379,3 +454,5 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 ## License
 
 To be decided. The repository has no license file yet.
+
+Third-party components added with the tinyasr engine, and the model files it downloads, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The vendored tinyasr source keeps its own Apache-2.0 licence in [`src-tauri/vendor/tinyasr/LICENSE`](src-tauri/vendor/tinyasr/LICENSE).
