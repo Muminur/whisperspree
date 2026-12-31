@@ -23,6 +23,7 @@ Context: The `app:error` event carries `recoverable: bool`, but the §14 matrix 
 Options: A) all errors recoverable B) per-row derivation.
 Chosen (conservative): B — recoverable:true = MIC-DEV, ASR-SLOW, NET-STREAM, LLM-AUTH, LLM-TIMEOUT, LLM-VERIFY, INJ-FAIL, DB-IO, SEC-FIELD, AX-PERM (continues via clipboard_only); recoverable:false = MIC-PERM, HK-PERM, ASR-NOMODEL, ASR-LOAD. Marker: // PRD-QUESTION(Q6) at the mapping in error.rs.
 Resolution: pinned by tests error::recoverable_flag_matches_matrix; revisit only if a later PRD version adds the column.
+Note (T3.19): `ASR-SLOW` from the tinyasr engine ends the session (state `error`, then `idle`; nothing is typed) although the code is flagged recoverable. For Whisper the flag fits: the session continues and the next one uses a smaller tier. The flag is per code, not per engine, so for tinyasr it reads as "the next dictation can be tried", not "this one continues". See Q24.
 
 ## Q7 — Tracing bootstrap placement vs the 85% coverage gate (status: RESOLVED)
 Task: T0.2   PRD: §11 / §12 P-3 / §15.2
@@ -158,12 +159,12 @@ Options: A) add all packs now with sums taken from the host's metadata B) add pa
 Chosen (conservative interim): B, with one pack done. Any other language needs the Whisper engine or the cloud engine. Marker: none (recorded here).
 Note: adding a pack is a manifest-only change (`engine`, `file`, `base_url`, `gzip`, sizes, sums, `languages`, `requires: ["silero-vad"]`), plus its acknowledgement in THIRD_PARTY_NOTICES.md where upstream names one. The Settings language selector is built from the languages of the listed packs, so it grows with the manifest.
 
-## Q24 — tinyasr has no slow-machine path, and has not run on macOS (status: OPEN)
+## Q24 — tinyasr gives a slow session up but has no automatic downgrade, and has not run on macOS (status: OPEN)
 Task: T3.19   PRD: FR-1.1.b(7) / §14 `ASR-SLOW`
-Context: The Whisper engine counts slow decodes, reports `ASR-SLOW` after two in a row and selects a smaller installed tier for the next session. tinyasr has one model size per pack, so there is nothing smaller to select, and the tinyasr engine never raises `ASR-SLOW`. On the Windows x86_64 development machine a 30 ms push could block for 100–570 ms and the final step took 0.2–1.3 s, which is why the model runs on its own thread. No measurement exists for macOS or Apple silicon: the real model has been run only on Windows x86_64 so far.
-Options: A) no slow path B) report `ASR-SLOW` when the worker falls behind real time, without a downgrade C) on a slow machine, switch the next session to the cloud engine or a Whisper tier.
-Chosen (conservative interim): A. Marker: none (recorded here).
-Note: needs the macOS run before a decision. If the engine falls behind on older Intel Macs, B is the smallest honest change.
+Context: The Whisper engine counts slow decodes, reports `ASR-SLOW` after two in a row and selects a smaller installed tier for the next session. tinyasr has one model size per pack, so there is nothing smaller to select. The tinyasr engine ends the session with `ASR-SLOW` in two cases: more than 60 s of audio is waiting for the model, or the final step takes longer than 5 s plus twice the audio still queued (at most 125 s). The session then ends in `error` and `idle` and nothing is typed; the next dictation starts as usual. There is no automatic downgrade and no switch to another engine. On the Windows x86_64 development machine a 30 ms push could block for 100–570 ms and the final step took 0.2–1.3 s, which is why the model runs on its own thread. No measurement exists for macOS or Apple silicon: the real model has been run only on Windows x86_64 so far.
+Options: A) no slow path B) end the session with `ASR-SLOW` when the model falls too far behind or does not finish, without a downgrade C) on a slow machine, switch the next session to the cloud engine or a Whisper tier.
+Chosen (conservative interim): B, with the two bounds above (`TinyLimits::default` in `src-tauri/src/asr/tinyasr.rs`). Marker: none (recorded here).
+Note: the bounds come from the Windows measurements; they need the macOS run. Still to decide: whether a machine that hits `ASR-SLOW` repeatedly should get C, and whether the lost dictation should be offered again instead of being dropped.
 
 ## Q25 — tinyasr word timings are on the gated timeline, with injected silence (status: OPEN)
 Task: T3.19   PRD: §8.2 / §9.3
@@ -175,7 +176,7 @@ Note: resolves together with Q14. Nothing reads word timings yet (history is not
 Task: T3.19   PRD: §17.1 / §17.3
 Context: With the real model, the same audio does not always give the same text. Punctuation and capitals vary with trailing silence, and on the long fixture (`fixtures/f2_long.wav`, "…the quarterly report, actually no wait, the monthly report…") some runs drop or garble the self-correction phrase. This was seen with the library called directly, so it is a limit of the model, not of the engine adapter. The short fixtures were stable: `f1_short` 0 word errors in 8, `f3_es` 2 in 11 (the brand name), on a Windows x86_64 development machine.
 Options: A) assert exact strings B) assert word-error-rate thresholds and leave the long fixture out of the tinyasr golden C) add the long fixture with a loose threshold.
-Chosen (conservative interim): B. `src-tauri/tests/tinyasr_golden.rs` (opt-in, never run in CI) checks `f1_short` at 0.15 and `f3_es` at 0.25 and has no `f2_long` case; the Whisper golden still covers `f2_long`. Marker: none (recorded here).
+Chosen (conservative interim): B. `src-tauri/tests/tinyasr_golden.rs` (opt-in, never run in CI) checks `f1_short` at 0.15 and `f3_es` at 0.25. It has no case that pins the text of `f2_long` alone, but `tinyasr_golden_a_replayed_utterance_keeps_the_words_of_the_live_run` feeds `f2_long` between two `f1_short` clips and requires a word error rate of at most 0.30 for the replayed run, and within 0.10 of the run without the voice gate. The Whisper golden still covers `f2_long` by itself. Marker: none (recorded here).
 Note: a garbled self-correction matters for the LLM cleanup step once it is connected, because that step is meant to resolve "actually no wait" phrases and cannot if the words are missing. Decide whether C is wanted, and what threshold is acceptable, after the macOS run.
 
 ## Q27 — How to pin and update a young upstream (status: OPEN)
@@ -184,6 +185,7 @@ Context: The tinyasr repository was created on 2026-11-09 and has no tags. Its o
 Options: A) stay on this commit until there is a reason to move B) follow upstream on a schedule C) switch to a crates.io release once one is published under Apache-2.0 with the current API.
 Chosen (conservative interim): A. Rules already recorded in `src-tauri/vendor/tinyasr/VENDORED.md` and `docs/DEPENDENCIES.md`: update only by vendoring a reviewed commit whose licence is still Apache-2.0, re-verify every file by SHA-256, and bump the model revision and its four checksums in the same change. Marker: none (recorded here).
 Note: nobody is watching upstream for fixes or for a licence change. Decide who does, and whether C is acceptable when it becomes possible.
+Note (memory): the app keeps a loaded pack in a cache that is never emptied while it runs. An installed pack is loaded a few seconds after launch (about 60 MB) whenever tinyasr is the engine a local session would use, in every mode, because it is also the fallback for a lost cloud stream. It stays loaded after the pack is deleted in Settings and after the local engine is switched to Whisper, until the app quits. Decide whether the cache should be released in those two cases, and whether `cloud` mode should load the pack only when the fallback is needed.
 
 ## Q28 — Vendored tinyasr files trip the repository secret scanner (status: OPEN)
 Task: T3.19   PRD: §12 / repository policy

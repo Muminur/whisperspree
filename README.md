@@ -123,6 +123,7 @@ stateDiagram-v2
     Listening --> Listening: HotkeyDown (no second session)
     Listening --> Finalizing: Release
     Listening --> Cancelled: Escape
+    Finalizing --> Cancelled: Escape
     Listening --> Idle: Reset (no speech)
     Finalizing --> PostProcessing: Finalized
     PostProcessing --> Injecting: Processed
@@ -148,7 +149,7 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | Feature | State | Notes |
 |---|---|---|
 | Menu-bar app: single instance, tray menu, launch at login | Implemented | |
-| Global hotkey: push-to-talk or toggle | Implemented | Hold right Option by default. Toggle mode (Ctrl+Option+Space) is chosen in `settings.json`. Esc cancels while listening. |
+| Global hotkey: push-to-talk or toggle | Implemented | Hold right Option by default. Toggle mode (Ctrl+Option+Space) is chosen in `settings.json`. Esc cancels while listening, and also after the key is released while the dictation is still being finalized: nothing is typed then. |
 | Microphone capture, 16 kHz resampling, speech detection | Implemented | WebRTC VAD |
 | Text insertion | Implemented | By default types up to 200 characters and pastes longer text; in secure fields it only copies to the clipboard |
 | Session state machine and events | Implemented | |
@@ -302,9 +303,11 @@ The default mode is `auto`: cloud if a Deepgram key is stored, otherwise local. 
 | Download | About 34 MB: the pack (32.2 MB) and the voice-activity model it needs (1.9 MB), both gzip-compressed |
 | On disk | About 39 MB: `en-es-it-pt.tzf` and `silero_vad.onnx` in `~/Library/Application Support/WhisperSpree/models/` |
 | Source | The Hugging Face repository `TelegramMessenger/TinyASR`, at the pinned revision `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239` |
-| Checks | The SHA-256 of each download and of each unpacked file must match [`model_manifest.json`](src-tauri/resources/model_manifest.json); the unpacked size is capped at the size the manifest records. A file that fails is deleted, not installed |
+| Checks | The SHA-256 of each download and of each unpacked file must match [`model_manifest.json`](src-tauri/resources/model_manifest.json); the unpacked size is capped at the size the manifest records. A file that fails is deleted, not installed. Both installed files are hashed again every time the pack is loaded into memory: a file that was replaced or copied in by hand and does not match the manifest is refused, and dictation fails with `ASR-LOAD` |
 
 Deleting the pack keeps the voice-activity model.
+
+An installed pack is loaded into memory a few seconds after launch (about 60 MB), so that the first dictation does not wait for it. This happens whenever tinyasr is the engine a local session would use, also in `auto` and `cloud` mode, because the local engine takes over when the cloud stream is lost. The pack stays in memory until the app quits, also after it is deleted in Settings or the local engine is switched to Whisper.
 
 #### Choosing the local engine and language
 
@@ -325,7 +328,7 @@ How a local session picks its model:
 - If the configured local engine has nothing installed that can serve the session and the other local engine has, the other one is used and a warning is written to the log. A tinyasr pack is never used for a language it does not list.
 - If neither local engine can serve the session, dictation fails with `ASR-NOMODEL`. The model is loaded before the microphone opens, so nothing is recorded in that case.
 
-A Whisper model file you copy into the models folder by hand is not checked by the app, so verify it against [`model_manifest.json`](src-tauri/resources/model_manifest.json) with `shasum -a 256`.
+A Whisper model file you copy into the models folder by hand is not checked by the app, so verify it against [`model_manifest.json`](src-tauri/resources/model_manifest.json) with `shasum -a 256`. The tinyasr files are checked: they are verified against the manifest SHA-256 each time they are loaded, and a hand-copied or replaced file that does not match fails with `ASR-LOAD`.
 
 ## Development
 
@@ -434,7 +437,7 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 - **Settings** (`settings.json`) are written atomically with owner-only permissions.
 - **Logs** (`logs/`) rotate daily, keep seven files, and redact saved API keys and common key, token and authorization header patterns.
 - **Audio** is held in memory during a session. The current code does not write it to disk.
-- **Speech models** (`models/`) are the files you downloaded. Deleting one in Settings removes its file.
+- **Speech models** (`models/`) are the files you downloaded. Deleting one in Settings removes its file; a tinyasr pack that was already loaded stays in memory until the app quits.
 - **History** is not recorded: the app never opens the history database yet.
 
 ### Clipboard and secure fields
