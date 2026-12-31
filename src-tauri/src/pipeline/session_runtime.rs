@@ -25,6 +25,7 @@ use crate::{
 };
 use std::{
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -104,6 +105,11 @@ pub struct SessionLoop<M, C, P: EngineProvider, G> {
     executor: tokio::runtime::Runtime,
     sink: Option<Arc<dyn SessionEventSink>>,
     active: Option<ActiveSession<P::Recognizer, G>>,
+    /// Raised by a cancel request before it is queued, so that a `stop` which
+    /// is waiting for the recognizer can serve it.
+    cancel_requested: Option<Arc<AtomicBool>>,
+    /// The session a queued cancel request was meant for has already ended.
+    cancel_served: bool,
 }
 
 impl<M, C, P, G> SessionLoop<M, C, P, G>
@@ -139,6 +145,8 @@ where
             executor,
             sink: None,
             active: None,
+            cancel_requested: None,
+            cancel_served: false,
         })
     }
 
@@ -173,21 +181,32 @@ where
         self.emit_state(&current.id, SessionState::Finalizing, current.engine());
         let released = self.release(&mut current);
         self.close_microphone();
-        let mut finished = released.and_then(|()| self.finalize(&mut current));
+        let mut finished = match released {
+            Ok(()) => self.finalize(&mut current),
+            Err(error) => Some(Err(error)),
+        };
         let mut drained = self.drain(&mut current);
-        if let Err(lost) = &finished {
+        if let Some(Err(lost)) = &finished {
             if current.can_continue_locally(lost) {
                 let lost = lost.clone();
-                finished = self
-                    .continue_locally(&mut current, &lost)
-                    .and_then(|()| self.finalize(&mut current))
-                    .map_err(|error| {
+                let continued = match self.continue_locally(&mut current, &lost) {
+                    Ok(()) => self.finalize(&mut current),
+                    Err(error) => Some(Err(error)),
+                };
+                finished = continued.map(|finalized| {
+                    finalized.map_err(|error| {
                         tracing::warn!(code = %error.code(), %error, "local fallback failed");
                         lost
-                    });
+                    })
+                });
                 drained = self.drain(&mut current);
             }
         }
+        let Some(finished) = finished else {
+            // Cancelled while finalizing; the request itself is still queued.
+            self.cancel_served = true;
+            return self.end_cancelled(&current);
+        };
         match finished {
             Ok(()) => self.deliver(&current, drained),
             Err(error) => {
@@ -199,6 +218,12 @@ where
     }
 
     pub fn cancel(&mut self) -> Result<(), Error> {
+        if let Some(requested) = &self.cancel_requested {
+            requested.store(false, Ordering::SeqCst);
+        }
+        if std::mem::take(&mut self.cancel_served) {
+            return Ok(());
+        }
         let Some(mut current) = self.active.take() else {
             self.coordinator.cancel_control()?;
             return self.coordinator.reset_control();
@@ -340,8 +365,38 @@ where
         }
     }
 
-    fn finalize(&mut self, current: &mut ActiveSession<P::Recognizer, G>) -> Result<(), Error> {
-        self.executor.block_on(current.session.stop()).map(|_| ())
+    /// Waits for the recognizer's final result. `None` when a cancel was
+    /// requested meanwhile: the session is then cancelled, not finished. This
+    /// thread cannot read the request itself while it waits here, hence the
+    /// flag.
+    fn finalize(
+        &mut self,
+        current: &mut ActiveSession<P::Recognizer, G>,
+    ) -> Option<Result<(), Error>> {
+        let requested = self.cancel_requested.clone();
+        let cancel_requested = || {
+            let requested = requested.as_ref();
+            requested.is_some_and(|requested| requested.swap(false, Ordering::SeqCst))
+        };
+        let finished = self.executor.block_on(async {
+            let stop = current.session.stop();
+            tokio::pin!(stop);
+            loop {
+                tokio::select! {
+                    finished = &mut stop => break Some(finished.map(|_| ())),
+                    () = tokio::time::sleep(POLL_INTERVAL) => {
+                        if cancel_requested() {
+                            break None;
+                        }
+                    }
+                }
+            }
+        });
+        if finished.is_none() {
+            let cancelled = self.executor.block_on(current.session.cancel());
+            warn_emit(cancelled, "cancelling a finalizing session failed");
+        }
+        finished
     }
 
     /// EC-1.1: replaces the lost cloud recognizer by the local one. Text the
@@ -536,6 +591,9 @@ enum Command {
 /// Handle to the session thread, shared by hotkeys, tray actions and IPC.
 pub struct SessionRuntime {
     commands: Sender<Command>,
+    /// Tells a session thread that is waiting for a recognizer to finish
+    /// that a cancel request is queued behind that wait.
+    cancel_requested: Arc<AtomicBool>,
 }
 
 impl SessionRuntime {
@@ -552,12 +610,17 @@ impl SessionRuntime {
         G: FrameGate + 'static,
     {
         let (commands, receiver) = mpsc::channel();
+        let cancel_requested = Arc::new(AtomicBool::new(false));
+        let requested = Arc::clone(&cancel_requested);
         let spawned = thread::Builder::new()
             .name("whisperspree-session".into())
             .spawn(move || {
                 let mut session = build();
-                if let Err(error) = &session {
-                    tracing::error!(code = %error.code(), %error, "dictation is unavailable");
+                match &mut session {
+                    Ok(session) => session.cancel_requested = Some(requested),
+                    Err(error) => {
+                        tracing::error!(code = %error.code(), %error, "dictation is unavailable");
+                    }
                 }
                 loop {
                     match receiver.recv_timeout(POLL_INTERVAL) {
@@ -574,7 +637,10 @@ impl SessionRuntime {
         if let Err(error) = spawned {
             tracing::error!(%error, "the session thread could not start");
         }
-        Self { commands }
+        Self {
+            commands,
+            cancel_requested,
+        }
     }
 
     fn call(&self, command: fn(Sender<Result<(), Error>>) -> Command) -> Result<(), Error> {
@@ -625,6 +691,9 @@ impl DictationRuntime for SessionRuntime {
         self.call(Command::Stop)
     }
     fn cancel_dictation(&self) -> Result<(), Error> {
+        // The session thread may be waiting for a recognizer to finish and
+        // would read the request only afterwards.
+        self.cancel_requested.store(true, Ordering::SeqCst);
         self.call(Command::Cancel)
     }
     fn cancel_silent_dictation(&self) -> Result<(), Error> {
