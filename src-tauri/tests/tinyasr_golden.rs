@@ -18,6 +18,7 @@ use std::{collections::VecDeque, env, fs, path::PathBuf, time::Duration};
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{
+        model_manager::ModelManager,
         tinyasr::{RealBackend, TinyAsrEngine, TinyFiles},
         AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer,
     },
@@ -32,8 +33,21 @@ const MODEL_WAIT: Duration = Duration::from_secs(120);
 /// Frames quieter than this count as silence for the simulated voice gate.
 const SILENCE_RMS: f32 = 0.005;
 
+/// The checksum the embedded manifest pins for the installed file of `id`.
+fn manifest_sha256(id: &str) -> Option<String> {
+    let dir = tempfile::tempdir().expect("a model directory");
+    let manager = ModelManager::new(dir.path()).expect("the embedded manifest loads");
+    let models = &manager.manifest().models;
+    let entry = models.iter().find(|model| model.id == id);
+    entry.and_then(|model| model.unpacked_sha256.clone())
+}
+
+/// The files named by the environment, verified like an installed pack: with
+/// the checksums of the embedded manifest, not ones written down here.
 fn model_files() -> TinyFiles {
     TinyFiles {
+        asr_sha256: manifest_sha256("en-es-it-pt"),
+        vad_sha256: manifest_sha256("silero-vad"),
         asr: PathBuf::from(
             env::var("WHISPERSPREE_TEST_TINYASR")
                 .expect("set WHISPERSPREE_TEST_TINYASR to a local en-es-it-pt.tzf path"),

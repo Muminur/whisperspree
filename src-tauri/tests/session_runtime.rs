@@ -65,7 +65,7 @@ use whisperspree_lib::{
         local_whisper::{DecodedWindow, LocalDecoder},
         mode::EngineMode,
         model_manager::ModelManager,
-        tinyasr::{TinyBackend, TinyEvent, TinyWord},
+        tinyasr::{TinyBackend, TinyEvent, TinyFiles, TinyWord},
         AsrConfig, AsrEvent,
     },
     audio::{
@@ -312,6 +312,8 @@ struct TinyState {
     /// How often the provider asked for a backend.
     backends: usize,
     opens: Vec<TinyOpen>,
+    /// What each of those opens was given, checksums included.
+    opened_files: Vec<TinyFiles>,
     /// Per opened session.
     pushes: Vec<Vec<TinyPush>>,
     /// One per opened session, in order; none is the default script.
@@ -340,13 +342,8 @@ impl Tiny {
 }
 
 impl TinyBackend for Tiny {
-    fn open(
-        &mut self,
-        asr: &Path,
-        vad: &Path,
-        lang: &str,
-        threads: usize,
-    ) -> Result<String, Error> {
+    fn open(&mut self, files: &TinyFiles, lang: &str, threads: usize) -> Result<String, Error> {
+        let (asr, vad) = (files.asr.as_path(), files.vad.as_path());
         let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
         self.world
             .note(format!("tiny open {} {} {lang}", name(asr), name(vad)));
@@ -366,6 +363,7 @@ impl TinyBackend for Tiny {
             lang: lang.to_owned(),
             threads,
         });
+        state.opened_files.push(files.clone());
         state.pushes.push(Vec::new());
         self.session = state.opens.len() - 1;
         self.script = state.scripts.pop_front().unwrap_or_default();
@@ -2193,4 +2191,34 @@ fn t3_19_a_tinyasr_model_that_dies_at_the_release_fails_the_stop_and_types_nothi
         assert!(world.injected().is_empty(), "{case}: text was typed");
         assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
     }
+}
+
+/// The download checksum does not protect a file that is replaced later, so
+/// the engine is handed what the manifest says the installed files must be.
+#[test]
+fn t3_19_a_tinyasr_session_is_opened_with_the_manifest_checksums_of_its_files() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let manager = ModelManager::new(fixture.dir.path()).unwrap();
+    let unpacked = |id: &str| {
+        let models = &manager.manifest().models;
+        let entry = models.iter().find(|model| model.id == id).unwrap();
+        entry.unpacked_sha256.clone()
+    };
+    let (pack, vad) = (unpacked(PACK), unpacked(VAD));
+    assert!(pack.is_some() && vad.is_some() && pack != vad);
+
+    let mut session = fixture.build();
+    session.start().unwrap();
+    session.cancel().unwrap();
+
+    let opened = fixture.world.tiny.lock().unwrap().opened_files.clone();
+    assert_eq!(
+        opened,
+        [TinyFiles {
+            asr: fixture.dir.path().join(PACK_FILE),
+            vad: fixture.dir.path().join(VAD_FILE),
+            asr_sha256: pack,
+            vad_sha256: vad,
+        }]
+    );
 }

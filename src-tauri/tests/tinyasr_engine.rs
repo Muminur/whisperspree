@@ -5,9 +5,9 @@
 //! ```ignore
 //! pub trait TinyBackend: Send + 'static {
 //!     /// Loads the model files and opens one session; returns the language code in use.
-//!     fn open(&mut self, asr: &Path, vad: &Path, lang: &str, threads: usize) -> Result<String, Error>;
-//!     fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent>;
-//!     fn finish(&mut self) -> Vec<TinyEvent>;
+//!     fn open(&mut self, files: &TinyFiles, lang: &str, threads: usize) -> Result<String, Error>;
+//!     fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error>;
+//!     fn finish(&mut self) -> Result<Vec<TinyEvent>, Error>;
 //!     fn close(&mut self);
 //! }
 //! pub enum TinyEvent {
@@ -16,7 +16,14 @@
 //!     Partial { open: Vec<TinyWord>, tail: Vec<TinyWord> },
 //! }
 //! pub struct TinyWord { pub text: String, pub start_s: f32, pub end_s: f32, pub join: bool }
-//! pub struct TinyFiles { pub asr: PathBuf, pub vad: PathBuf }
+//! pub struct TinyFiles {
+//!     pub asr: PathBuf,
+//!     pub vad: PathBuf,
+//!     /// SHA-256 the installed files must have; the real backend refuses to
+//!     /// load a file without one.
+//!     pub asr_sha256: Option<String>,
+//!     pub vad_sha256: Option<String>,
+//! }
 //! pub struct TinyAsrEngine { .. } // not generic over the backend
 //! impl TinyAsrEngine {
 //!     pub fn new(backend: impl TinyBackend, files: TinyFiles, threads: usize) -> Self;
@@ -36,7 +43,7 @@
 use std::{
     future::Future,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -44,7 +51,7 @@ use std::{
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{
-        tinyasr::{TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyWord},
+        tinyasr::{RealBackend, TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyWord},
         AsrConfig, AsrEvent, SpeechRecognizer,
     },
     error::Error,
@@ -94,6 +101,8 @@ struct Script {
 #[derive(Default)]
 struct Shared {
     calls: Mutex<Vec<Call>>,
+    /// What every `open` was given, checksums included.
+    opened_files: Mutex<Vec<TinyFiles>>,
     pushed: Mutex<Vec<f32>>,
     script: Mutex<Script>,
     /// The code `open` reports; `None` echoes the requested language.
@@ -270,13 +279,9 @@ impl Drop for Hold {
 }
 
 impl TinyBackend for Fake {
-    fn open(
-        &mut self,
-        asr: &Path,
-        vad: &Path,
-        lang: &str,
-        threads: usize,
-    ) -> Result<String, Error> {
+    fn open(&mut self, files: &TinyFiles, lang: &str, threads: usize) -> Result<String, Error> {
+        let (asr, vad) = (files.asr.as_path(), files.vad.as_path());
+        self.0.opened_files.lock().unwrap().push(files.clone());
         self.0.calls.lock().unwrap().push(Call::Open {
             asr: asr.to_path_buf(),
             vad: vad.to_path_buf(),
@@ -429,6 +434,8 @@ impl Installed {
         TinyFiles {
             asr: self.dir.path().join("en-es-it-pt.tzf"),
             vad: self.dir.path().join("silero_vad.onnx"),
+            asr_sha256: Some("the pack's checksum".into()),
+            vad_sha256: Some("the VAD's checksum".into()),
         }
     }
 }
@@ -813,7 +820,7 @@ async fn start_reports_load_failures_before_any_audio() {
     std::fs::write(&corrupt.asr, CORRUPT).unwrap();
     let missing = TinyFiles {
         asr: installed.dir.path().join("absent.tzf"),
-        vad: installed.files().vad,
+        ..installed.files()
     };
     let intact = Installed::new();
     let cases = [
@@ -1686,4 +1693,237 @@ async fn a_backend_error_in_finish_fails_the_session_instead_of_finalizing_it() 
     fake.stop_failing();
     let mut rx = run_one_more_session(&mut engine).await;
     assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------
+// The installed files are verified again when they are loaded: the download
+// checksum does not protect a file that is replaced afterwards.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_expected_checksums_reach_the_backend_with_the_files() {
+    let (_engine, fake, _rx, installed) = started().await;
+    let opened = fake.0.opened_files.lock().unwrap().clone();
+    assert_eq!(opened, [installed.files()]);
+    assert_eq!(opened[0].asr_sha256.as_deref(), Some("the pack's checksum"));
+    assert_eq!(opened[0].vad_sha256.as_deref(), Some("the VAD's checksum"));
+}
+
+// ---------------------------------------------------------------------------
+// The production backend, without model files: everything up to the point
+// where the model library would start to recognize speech.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Model files with the given content, and the checksums that content has.
+fn real_files(dir: &tempfile::TempDir, asr: Option<&[u8]>, vad: Option<&[u8]>) -> TinyFiles {
+    let files = TinyFiles {
+        asr: dir.path().join("en-es-it-pt.tzf"),
+        vad: dir.path().join("silero_vad.onnx"),
+        asr_sha256: Some(sha256_hex(asr.unwrap_or_default())),
+        vad_sha256: Some(sha256_hex(vad.unwrap_or_default())),
+    };
+    if let Some(bytes) = asr {
+        std::fs::write(&files.asr, bytes).unwrap();
+    }
+    if let Some(bytes) = vad {
+        std::fs::write(&files.vad, bytes).unwrap();
+    }
+    files
+}
+
+/// Runs `open` on a thread of its own, as the engine's worker does, so that a
+/// model library that hangs or panics fails the test instead of the run.
+fn open_real(backend: RealBackend, files: &TinyFiles) -> (RealBackend, Result<String, Error>) {
+    let files = files.clone();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut backend = backend;
+        let opened = backend.open(&files, "en", 1);
+        let _ = done.send((backend, opened));
+    });
+    result
+        .recv_timeout(WAIT)
+        .expect("open returns within 10 s and does not panic")
+}
+
+/// Never a path: the message is shown to the user and logged.
+fn assert_names_no_path(error: &Error, files: &TinyFiles) {
+    let message = error.to_string();
+    for path in [&files.asr, &files.vad] {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let dir = path.parent().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !message.contains(&name) && !message.contains(&dir),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_real_backend_reports_a_missing_file_as_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (case, asr, vad) in [
+        ("no pack file", None, Some(&b"vad"[..])),
+        ("no VAD file", Some(&b"pack"[..]), None),
+        ("neither", None, None),
+    ] {
+        let files = real_files(&dir, asr, vad);
+        let (_, opened) = open_real(RealBackend::default(), &files);
+        let error = opened.expect_err(case);
+        assert_eq!(error.code(), "ASR-NOMODEL", "{case}: {error:?}");
+        assert_names_no_path(&error, &files);
+        let _ = std::fs::remove_file(&files.asr);
+        let _ = std::fs::remove_file(&files.vad);
+    }
+}
+
+/// 4 KiB that no two bytes of which look alike, without a random source.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_u32;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+/// Files whose checksums are right but which are no models: the library must
+/// refuse them with an error. A panic or a wild allocation here would take
+/// the model thread down on a damaged download.
+#[test]
+fn the_real_backend_reports_garbage_with_the_right_checksum_as_a_load_failure() {
+    let length_prefixed = {
+        // Plausible little-endian counts and lengths that point far past the end.
+        let mut bytes = Vec::new();
+        for value in [1_u32, 0xffff_fff0, 0x7fff_ffff, 64, 0x4000_0000, 3] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&noise(256));
+        bytes
+    };
+    let shapes: [(&str, Vec<u8>); 6] = [
+        ("empty", Vec::new()),
+        ("one byte", vec![0]),
+        ("16 bytes", noise(16)),
+        ("4 KiB of noise", noise(4_096)),
+        ("4 KiB of zeros", vec![0; 4_096]),
+        ("huge length fields", length_prefixed),
+    ];
+    for (shape, bytes) in &shapes {
+        let dir = tempfile::tempdir().unwrap();
+        let files = real_files(&dir, Some(bytes), Some(bytes));
+        let (_, opened) = open_real(RealBackend::default(), &files);
+        let error = opened.expect_err(shape);
+        assert_eq!(error.code(), "ASR-LOAD", "{shape}: {error:?}");
+        assert_names_no_path(&error, &files);
+    }
+}
+
+#[test]
+fn the_real_backend_refuses_a_file_that_does_not_match_its_checksum() {
+    let wrong = sha256_hex(b"what was downloaded");
+    for (case, kind) in [("pack", "language pack"), ("VAD", "voice-activity model")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = real_files(&dir, Some(b"replaced"), Some(b"replaced too"));
+        match case {
+            "pack" => files.asr_sha256 = Some(wrong.clone()),
+            _ => files.vad_sha256 = Some(wrong.clone()),
+        }
+        let (_, opened) = open_real(RealBackend::default(), &files);
+        let error = opened.expect_err(case);
+        assert_eq!(error.code(), "ASR-LOAD", "{case}: {error:?}");
+        let message = error.to_string();
+        // Refused by the check, before the library saw a byte.
+        assert!(message.contains("checksum"), "{case}: {message}");
+        assert!(message.contains(kind), "{case}: {message}");
+        assert_names_no_path(&error, &files);
+    }
+}
+
+/// Upper and lower case name the same checksum.
+#[test]
+fn the_real_backend_compares_checksums_without_regard_to_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = real_files(&dir, Some(b"garbage"), Some(b"garbage"));
+    files.asr_sha256 = files.asr_sha256.map(|sha| sha.to_uppercase());
+    let (_, opened) = open_real(RealBackend::default(), &files);
+    let message = opened.unwrap_err().to_string();
+    assert!(
+        !message.contains("checksum"),
+        "the check passed and the library refused the bytes: {message}"
+    );
+}
+
+/// The production path always supplies the manifest checksums. A file nobody
+/// vouches for is not parsed.
+#[test]
+fn the_real_backend_never_loads_a_file_without_an_expected_checksum() {
+    for missing in ["pack", "VAD"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = real_files(&dir, Some(b"pack"), Some(b"vad"));
+        match missing {
+            "pack" => files.asr_sha256 = None,
+            _ => files.vad_sha256 = None,
+        }
+        let (_, opened) = open_real(RealBackend::default(), &files);
+        let error = opened.expect_err(missing);
+        assert_eq!(error.code(), "ASR-LOAD", "{missing}: {error:?}");
+        assert!(error.to_string().contains("checksum"), "{error}");
+    }
+}
+
+#[test]
+fn the_real_backend_without_an_open_session_reports_errors_and_can_be_dropped() {
+    // Dropped without a single call: there is no thread to end.
+    drop(RealBackend::default());
+
+    let mut backend = RealBackend::default();
+    for _ in 0..2 {
+        let error = backend.push(&[0.0; FRAME]).expect_err("no session");
+        assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+        let error = backend.finish().expect_err("no session");
+        assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+        backend.close();
+    }
+
+    // A failed open leaves the backend usable: the next open is answered too.
+    let dir = tempfile::tempdir().unwrap();
+    let files = real_files(&dir, None, None);
+    let (backend, first) = open_real(backend, &files);
+    assert_eq!(first.unwrap_err().code(), "ASR-NOMODEL");
+    let (mut backend, second) = open_real(backend, &files);
+    assert_eq!(second.unwrap_err().code(), "ASR-NOMODEL");
+    assert_eq!(backend.push(&[0.0; FRAME]).unwrap_err().code(), "ASR-LOAD");
+
+    // A backend that shares the model cache behaves the same.
+    let (shared, opened) = open_real(backend.sharing_models(), &files);
+    assert_eq!(opened.unwrap_err().code(), "ASR-NOMODEL");
+    drop(backend);
+    drop(shared);
+}
+
+/// The whole path a session takes in production, up to the load failure.
+#[tokio::test]
+async fn an_engine_on_the_real_backend_reports_a_bad_pack_at_start_and_starts_no_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = real_files(&dir, Some(&noise(4_096)), Some(&noise(64)));
+    let mut engine = TinyAsrEngine::new(RealBackend::default(), files, THREADS);
+    for _ in 0..2 {
+        let (tx, mut rx) = mpsc::channel(256);
+        let error = within("start", engine.start(config(Some("en")), tx))
+            .await
+            .expect_err("garbage is not a model");
+        assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+        assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+        let error = within("finalize", engine.finalize()).await.unwrap_err();
+        assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    }
 }
