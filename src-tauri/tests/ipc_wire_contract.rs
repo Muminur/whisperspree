@@ -228,6 +228,7 @@ fn fr_0_5_model_info_round_trips_prd_shape_and_omits_absent_path() {
         "path": "/Library/Application Support/WhisperSpree/models/small.bin",
         "engine": "whisper",
         "languages": [],
+        "downloading": false,
     });
     let not_installed = json!({
         "id": "large-v3",
@@ -236,6 +237,7 @@ fn fr_0_5_model_info_round_trips_prd_shape_and_omits_absent_path() {
         "installed": false,
         "engine": "whisper",
         "languages": [],
+        "downloading": false,
     });
     // T3.19: a tinyasr pack names its engine and the languages it serves.
     let pack = json!({
@@ -245,17 +247,20 @@ fn fr_0_5_model_info_round_trips_prd_shape_and_omits_absent_path() {
         "installed": false,
         "engine": "tinyasr",
         "languages": ["en", "es", "it", "pt"],
+        // A download of it is running: what a window opened now adopts.
+        "downloading": true,
     });
 
     for wire in [installed, not_installed, pack] {
         let model: commands::ModelInfo = serde_json::from_value(wire.clone()).expect(
-            "§9.1 list_models must accept {id,label,sizeBytes,installed,path?,engine,languages}",
+            "§9.1 list_models must accept \
+             {id,label,sizeBytes,installed,path?,engine,languages,downloading}",
         );
         assert_eq!(
             serde_json::to_value(model).unwrap(),
             wire,
             "§9.1 ModelInfo must preserve camelCase fields, omit a missing path and always \
-             carry engine and languages"
+             carry engine, languages and downloading"
         );
     }
 }
@@ -271,12 +276,40 @@ fn fr_1_2_model_info_always_serializes_engine_and_languages() {
         "installed": false,
         "engine": "whisper",
         "languages": [],
+        "downloading": false,
     }))
     .expect("a whisper ModelInfo");
     let wire = serde_json::to_value(whisper).unwrap();
     assert_eq!(wire["engine"], "whisper");
     assert_eq!(wire["languages"], json!([]));
     assert!(wire.get("path").is_none());
+}
+
+/// The frontend adopts a running download from `downloading`, so the field is
+/// on the wire under that name for every model, also when it is false, and a
+/// payload without it is not a `ModelInfo`.
+#[test]
+fn fr_1_3_model_info_always_serializes_downloading() {
+    let model = |downloading: Option<bool>| {
+        let mut wire = json!({
+            "id": "small",
+            "label": "Small",
+            "sizeBytes": 487_601_967_u64,
+            "installed": false,
+            "engine": "whisper",
+            "languages": [],
+        });
+        if let Some(downloading) = downloading {
+            wire["downloading"] = json!(downloading);
+        }
+        serde_json::from_value::<commands::ModelInfo>(wire)
+    };
+    for downloading in [false, true] {
+        let wire = serde_json::to_value(model(Some(downloading)).expect("a ModelInfo")).unwrap();
+        assert_eq!(wire["downloading"], json!(downloading));
+        assert_eq!(wire.as_object().unwrap().len(), 7, "{wire}");
+    }
+    assert!(model(None).is_err(), "downloading is not optional");
 }
 
 #[test]

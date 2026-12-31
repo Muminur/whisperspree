@@ -98,6 +98,12 @@ pub(crate) trait ModelDownloadService: Send + Sync {
     fn model_details(&self, _id: &str) -> Result<ModelDetails, ModelManagerError> {
         Ok(ModelDetails::default())
     }
+    /// Every entry a download of `id` writes: the requirements that are not
+    /// installed yet, then `id`. A service without requirements keeps this
+    /// default.
+    fn download_plan(&self, id: &str) -> Result<Vec<String>, ModelManagerError> {
+        Ok(vec![id.to_owned()])
+    }
     fn download(&self, id: String, on_progress: ModelProgressCallback) -> ModelDownloadFuture;
     fn delete(&self, id: &str) -> Result<(), ModelManagerError>;
     fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError>;

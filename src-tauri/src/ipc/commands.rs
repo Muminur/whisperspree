@@ -1670,6 +1670,23 @@ mod tests {
         fail_download: Mutex<bool>,
         /// Report this many equal chunks and then complete the download.
         chunks: Mutex<Option<u64>>,
+        /// What a download of an id fetches, when that is more than the id.
+        plans: Mutex<HashMap<String, Vec<String>>>,
+        /// Ids of support files: entries that are not models a user manages.
+        support_files: Mutex<Vec<String>>,
+    }
+
+    impl ControlledModelDownloads {
+        /// Packs `first` and `second`, both still missing the VAD `vad`.
+        fn with_two_packs_sharing_a_vad() -> Arc<Self> {
+            let models = Self::default();
+            for pack in ["first", "second"] {
+                let plan = ["vad", pack].map(String::from).to_vec();
+                models.plans.lock().unwrap().insert(pack.into(), plan);
+            }
+            models.support_files.lock().unwrap().push("vad".into());
+            Arc::new(models)
+        }
     }
 
     impl ModelDownloadService for ControlledModelDownloads {
@@ -1686,6 +1703,23 @@ mod tests {
                 installed: false,
                 path: None,
             }])
+        }
+
+        fn model_details(&self, id: &str) -> Result<ModelDetails, ModelManagerError> {
+            let support = self.support_files.lock().unwrap().iter().any(|file| file == id);
+            Ok(ModelDetails {
+                engine: if support {
+                    ModelEngine::Vad
+                } else {
+                    ModelEngine::Whisper
+                },
+                languages: Vec::new(),
+            })
+        }
+
+        fn download_plan(&self, id: &str) -> Result<Vec<String>, ModelManagerError> {
+            let planned = self.plans.lock().unwrap().get(id).cloned();
+            Ok(planned.unwrap_or_else(|| vec![id.to_owned()]))
         }
 
         fn download(
@@ -2111,6 +2145,262 @@ mod tests {
         state
             .start_download("tiny".into(), |_| {})
             .unwrap_or_else(|_| panic!("restart is allowed after the owning cancel"));
+    }
+
+    fn downloading(state: &IpcState, id: &str) -> Value {
+        let listed = state
+            .list_models()
+            .unwrap_or_else(|_| panic!("list_models must use managed model state"));
+        let model = listed.into_iter().find(|model| model.id == id);
+        serde_json::to_value(model.expect("the model is listed")).unwrap()["downloading"].clone()
+    }
+
+    #[test]
+    fn fr_1_3_list_models_reports_a_model_as_downloading_while_its_download_runs() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        assert_eq!(
+            downloading(&state, "tiny"),
+            json!(false),
+            "the field is always sent"
+        );
+
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("download must start"));
+        assert_eq!(
+            downloading(&state, "tiny"),
+            json!(true),
+            "a window opened now must be able to see the running download"
+        );
+
+        tauri::async_runtime::block_on(state.cancel_download("tiny"))
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+        assert_eq!(downloading(&state, "tiny"), json!(false));
+    }
+
+    #[test]
+    fn fr_1_3_a_model_whose_download_is_being_cancelled_is_not_downloading() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        *models.cleanup_started.lock().unwrap() = Some(Arc::clone(&started));
+        *models.cleanup_release.lock().unwrap() = Some(Arc::clone(&release));
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("download must start"));
+        let cancel_state = state.clone();
+        let cancel =
+            tauri::async_runtime::spawn(async move { cancel_state.cancel_download("tiny").await });
+        started.wait();
+
+        // Still reserved, but no longer something a window should wait for.
+        assert_eq!(downloading(&state, "tiny"), json!(false));
+
+        release.wait();
+        tauri::async_runtime::block_on(cancel)
+            .expect("cancel task must join")
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+    }
+
+    #[test]
+    fn fr_1_3_a_pack_is_downloading_while_its_download_fetches_the_vad() {
+        let state = state_with_service(Arc::new(PackAndWhisperModels::default()));
+        state
+            .start_download("en-es-it-pt".into(), |_| {})
+            .unwrap_or_else(|_| panic!("the pack download must start"));
+        assert_eq!(downloading(&state, "en-es-it-pt"), json!(true));
+        assert_eq!(
+            downloading(&state, "tiny"),
+            json!(false),
+            "only the model that was asked for"
+        );
+        tauri::async_runtime::block_on(state.cancel_download("en-es-it-pt"))
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+    }
+
+    #[test]
+    fn fr_1_3_a_second_download_of_a_model_that_is_downloading_is_refused() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("first download must start"));
+
+        let second = state
+            .start_download("tiny".into(), |_| {})
+            .expect_err("one download of a model at a time");
+        assert_eq!(second.code, "ASR-LOAD");
+        assert_eq!(downloading(&state, "tiny"), json!(true), "the first runs on");
+
+        tauri::async_runtime::block_on(state.cancel_download("tiny"))
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+    }
+
+    #[test]
+    fn ec_1_3_downloads_that_would_fetch_the_same_entry_never_run_together() {
+        let models = ControlledModelDownloads::with_two_packs_sharing_a_vad();
+        let state = state_with_models(Arc::clone(&models));
+        state
+            .start_download("first".into(), |_| {})
+            .unwrap_or_else(|_| panic!("first pack must start"));
+
+        // Both would write the VAD's temp files and unlink each other's.
+        let second = state
+            .start_download("second".into(), |_| {})
+            .expect_err("a download that shares an entry with a running one is refused");
+        assert_eq!(second.code, "ASR-LOAD");
+        // A download that shares nothing still runs next to it.
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("an unrelated model may download"));
+
+        // Cancelling or deleting the refused pack must not touch those files.
+        tauri::async_runtime::block_on(state.cancel_download("second"))
+            .unwrap_or_else(|_| panic!("cancelling a download that never ran is a no-op"));
+        assert!(
+            models.partial_cleanups.lock().unwrap().is_empty(),
+            "the temp files belong to the running download"
+        );
+        state
+            .delete_model("second")
+            .expect_err("a delete that would unlink a running download's files is refused");
+        assert!(models.deleted.lock().unwrap().is_empty());
+
+        // Once the first is gone the second may run.
+        tauri::async_runtime::block_on(state.cancel_download("first"))
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+        state
+            .start_download("second".into(), |_| {})
+            .unwrap_or_else(|_| panic!("the entry is free again"));
+        for id in ["second", "tiny"] {
+            tauri::async_runtime::block_on(state.cancel_download(id))
+                .unwrap_or_else(|_| panic!("cancel must complete"));
+        }
+    }
+
+    #[test]
+    fn ec_1_3_a_model_cannot_be_deleted_while_it_is_downloading() {
+        let models = Arc::new(ControlledModelDownloads::default());
+        let state = state_with_models(Arc::clone(&models));
+        state
+            .start_download("tiny".into(), |_| {})
+            .unwrap_or_else(|_| panic!("download must start"));
+
+        let refused = state
+            .delete_model("tiny")
+            .expect_err("deleting would unlink the running download's file");
+        assert_eq!(refused.code, "ASR-LOAD");
+        assert!(models.deleted.lock().unwrap().is_empty());
+
+        tauri::async_runtime::block_on(state.cancel_download("tiny"))
+            .unwrap_or_else(|_| panic!("cancel must complete"));
+        state
+            .delete_model("tiny")
+            .unwrap_or_else(|_| panic!("delete works once nothing downloads"));
+        assert_eq!(*models.deleted.lock().unwrap(), vec!["tiny"]);
+    }
+
+    #[test]
+    fn ec_1_3_a_support_file_is_not_a_model_the_commands_act_on() {
+        let models = ControlledModelDownloads::with_two_packs_sharing_a_vad();
+        let state = state_with_models(Arc::clone(&models));
+        // What an id the manifest does not have is answered with.
+        let unknown = map_model_error(ModelManagerError::UnknownModel("vad".into()));
+
+        let download = state
+            .start_download("vad".into(), |_| {})
+            .expect_err("the VAD is fetched with a pack, never on its own");
+        let delete = state
+            .delete_model("vad")
+            .expect_err("the VAD is shared by every pack");
+        let cancel = tauri::async_runtime::block_on(state.cancel_download("vad"))
+            .expect_err("there is no VAD download to cancel");
+        for refused in [download, delete, cancel] {
+            assert_eq!(refused.code, unknown.code);
+            assert_eq!(refused.message, unknown.message);
+        }
+        assert!(models.deleted.lock().unwrap().is_empty());
+        assert!(models.partial_cleanups.lock().unwrap().is_empty());
+        assert!(state.download_reservations.lock().unwrap().is_empty());
+    }
+
+    /// A service whose failures carry a path and a URL in their details.
+    struct LeakyModels {
+        directory: std::path::PathBuf,
+    }
+
+    const LEAKY_URL: &str = "https://127.0.0.1:1/private-repository/ggml-tiny.bin";
+
+    impl ModelDownloadService for LeakyModels {
+        fn list_models(&self) -> Result<Vec<InstalledModel>, ModelManagerError> {
+            Ok(Vec::new())
+        }
+
+        fn download(&self, _id: String, _on_progress: ModelProgressCallback) -> ModelDownloadFuture {
+            Box::pin(async {
+                // Nothing listens on port 1; reqwest names the URL in its text.
+                let request = crate::network::guard::NetworkGuard::for_api()?.request(LEAKY_URL)?;
+                let failed = request.send().await.expect_err("nothing listens there");
+                assert!(failed.to_string().contains("private-repository"));
+                Err(failed.into())
+            })
+        }
+
+        fn delete(&self, _id: &str) -> Result<(), ModelManagerError> {
+            Err(ModelManagerError::UnsafePartPath(
+                self.directory.join("ggml-tiny.bin.part"),
+            ))
+        }
+
+        fn remove_partial(&self, _id: &str) -> Result<(), ModelManagerError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn p3_model_failures_reach_ipc_and_the_log_without_a_path_or_a_url() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = state_with_service(Arc::new(LeakyModels {
+            directory: directory.path().to_path_buf(),
+        }));
+        let models_dir = directory.path().to_string_lossy().into_owned();
+        let forbidden = [
+            models_dir.as_str(),
+            "ggml-tiny.bin.part",
+            "127.0.0.1",
+            "private-repository",
+            "https://",
+        ];
+
+        let (refused, logs) = capture_ipc_warnings(|| state.delete_model("tiny"));
+        let refused = refused.expect_err("the delete fails");
+        assert_eq!(refused.code, "ASR-LOAD");
+        assert_eq!(logs.matches(" WARN ").count(), 1);
+        assert!(logs.contains("ASR-LOAD"));
+
+        let (error_tx, error_rx) = std::sync::mpsc::sync_channel(1);
+        state
+            .start_download_with_error(
+                "tiny".into(),
+                |_| {},
+                move |error| error_tx.send(error).unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("the download starts and fails in the background"));
+        let failed = error_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the background failure is reported");
+        // What `download_model` logs and sends as `app:error`.
+        let event = ApiError::from(&failed);
+        assert_eq!(event.code, "ASR-LOAD");
+
+        for text in [refused.message, logs, failed.to_string(), event.message] {
+            assert!(!text.is_empty());
+            for forbidden in forbidden {
+                assert!(!text.contains(forbidden), "{forbidden:?} in {text:?}");
+            }
+        }
     }
 
     #[derive(Default)]
