@@ -22,7 +22,11 @@ use crate::{
 use async_trait::async_trait;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::SystemTime,
 };
 use tokio::sync::mpsc;
 
@@ -185,15 +189,30 @@ pub fn resolve_local_model(
     settings: &Settings,
     models: &ModelManager,
 ) -> Result<(String, PathBuf), Error> {
+    let (ignored, found) = locate_local_model(settings, models);
+    if let Some(error) = ignored {
+        tracing::warn!(%error, "ignoring the automatic model downgrade");
+    }
+    found
+}
+
+/// [`resolve_local_model`] without its log line: why the automatic downgrade
+/// was passed over, if it was, and the model that serves instead. The idle
+/// recheck asks this every few seconds and must stay silent.
+fn locate_local_model(
+    settings: &Settings,
+    models: &ModelManager,
+) -> (Option<Error>, Result<(String, PathBuf), Error>) {
+    let mut ignored = None;
     if let Some(model) = &settings.asr.effective_local_model {
         match installed_whisper_model(models, model) {
-            Ok(path) => return Ok((model.clone(), path)),
-            Err(error) => tracing::warn!(%error, "ignoring the automatic model downgrade"),
+            Ok(path) => return (None, Ok((model.clone(), path))),
+            Err(error) => ignored = Some(error),
         }
     }
     let model = settings.asr.local_model.clone();
-    let path = installed_whisper_model(models, &model)?;
-    Ok((model, path))
+    let found = installed_whisper_model(models, &model).map(|path| (model, path));
+    (ignored, found)
 }
 
 /// `asr.localModel` is a free string: a tinyasr pack or the VAD file named
@@ -339,6 +358,26 @@ enum LocalFiles {
     Tiny(TinyPack),
 }
 
+/// A warm-up that was started: for which pack, in which state its files were
+/// on disk, and whether it failed. A pack that is downloaded again has the
+/// paths and checksums of the one before, so only the state on disk tells
+/// that a failed load is worth one more attempt.
+struct WarmUp {
+    files: TinyFiles,
+    on_disk: [Option<FileState>; 2],
+    failed: Arc<AtomicBool>,
+}
+
+/// Size and modification time: what changes when a file is written again.
+type FileState = (u64, Option<SystemTime>);
+
+fn files_on_disk(files: &TinyFiles) -> [Option<FileState>; 2] {
+    [&files.asr, &files.vad].map(|path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.len(), metadata.modified().ok()))
+    })
+}
+
 /// Production provider: installed Whisper models and tinyasr packs plus
 /// Deepgram. The loaded Whisper model is kept between sessions; tinyasr
 /// models are kept by the backends `tiny_backend` hands out.
@@ -351,8 +390,8 @@ pub struct InstalledEngines<D, S, B> {
     load: LoadDecoder<D>,
     tiny_backend: NewTinyBackend<B>,
     tiny_limits: TinyLimits,
-    /// The pack files a warm-up was last started for, whatever came of it.
-    warmed: Option<TinyFiles>,
+    /// The last warm-up that was started.
+    warmed: Option<WarmUp>,
 }
 
 impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngines<D, S, B> {
@@ -422,6 +461,20 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
             Ok(files) => Ok((files, Some(missing))),
             Err(_) => Err(missing),
         }
+    }
+
+    /// The pack a warm-up is for: the one [`Self::find_local_files`] would
+    /// select, found without a log line. Nothing when Whisper would serve the
+    /// session, or when no local engine can.
+    fn tiny_pack_to_warm(&self, settings: &Settings) -> Option<TinyPack> {
+        if LocalKind::configured(settings) == LocalKind::Whisper {
+            match locate_local_model(settings, &self.models).1 {
+                // Only a Whisper engine with nothing installed is stood in for.
+                Err(Error::AsrNoModel(_)) => {}
+                _ => return None,
+            }
+        }
+        resolve_tiny_pack(settings, &self.models).ok()
     }
 
     fn cloud_key(&self) -> Result<Option<String>, Error> {
@@ -497,15 +550,27 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
     /// Loads the tinyasr pack a local session would run on into the cache
     /// its backends share, on a thread of its own: the first load reads,
     /// verifies and parses about 39 MB, and nothing is recorded while a
-    /// session start waits for that. Each set of files is tried once.
+    /// session start waits for that. Each set of files is tried once, and a
+    /// set that failed once more when its files on disk have changed. A
+    /// recheck that starts nothing logs nothing: it runs every few seconds.
     fn prewarm(&mut self, settings: &Settings) {
-        let Ok((LocalFiles::Tiny(pack), _)) = self.find_local_files(settings) else {
+        let Some(pack) = self.tiny_pack_to_warm(settings) else {
             return;
         };
-        if self.warmed.as_ref() == Some(&pack.files) {
-            return;
+        let on_disk = files_on_disk(&pack.files);
+        let last = self.warmed.as_ref();
+        if let Some(last) = last.filter(|last| last.files == pack.files) {
+            // Loaded, still loading, or failed on exactly these files.
+            if !last.failed.load(Ordering::SeqCst) || last.on_disk == on_disk {
+                return;
+            }
         }
-        self.warmed = Some(pack.files.clone());
+        let failed = Arc::new(AtomicBool::new(false));
+        self.warmed = Some(WarmUp {
+            files: pack.files.clone(),
+            on_disk,
+            failed: Arc::clone(&failed),
+        });
         let mut backend = (self.tiny_backend)();
         let threads = tiny_thread_count();
         let warming = std::thread::Builder::new()
@@ -518,6 +583,7 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
                     Ok(()) => tracing::debug!(warm_ms, "tinyasr pack loaded ahead of a session"),
                     // The session that needs the pack reports the failure.
                     Err(error) => {
+                        failed.store(true, Ordering::SeqCst);
                         tracing::warn!(code = error.code(), warm_ms, "tinyasr warm-up failed");
                     }
                 }
