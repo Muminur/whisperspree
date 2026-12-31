@@ -59,6 +59,14 @@ export interface Settings {
   launchAtLogin: boolean;
 }
 
+/**
+ * What `update_settings` accepts: the backend deep-merges, so a section may be
+ * given in part (`{ asr: { localEngine: "whisper" } }`).
+ */
+export type SettingsPatch = {
+  [Key in keyof Settings]?: Settings[Key] extends object ? Partial<Settings[Key]> : Settings[Key];
+};
+
 export interface DictationRow {
   id: string;
   [key: string]: unknown;
@@ -265,7 +273,7 @@ export function getSettings(): Promise<Settings> {
   return invoke("get_settings");
 }
 
-export function updateSettings(patch: Partial<Settings>): Promise<Settings> {
+export function updateSettings(patch: SettingsPatch): Promise<Settings> {
   return invoke("update_settings", { patch });
 }
 
