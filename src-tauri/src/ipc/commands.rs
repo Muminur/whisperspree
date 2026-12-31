@@ -1759,7 +1759,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("download_model must start a managed background download"));
         assert_eq!(
             progress_rx
-                .recv_timeout(std::time::Duration::from_millis(250))
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("download must emit §9.2 model progress"),
             crate::asr::model_manager::DownloadProgress {
                 id: "tiny".into(),
@@ -1824,7 +1824,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("failing download must still start asynchronously"));
         assert_eq!(
             error_rx
-                .recv_timeout(std::time::Duration::from_millis(250))
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("background failure must reach the error callback"),
             "ASR-LOAD"
         );

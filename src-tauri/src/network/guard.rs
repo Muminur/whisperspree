@@ -228,8 +228,10 @@ mod tests {
             b"d",
             b"e",
         ];
-        let address = server(chunks, Duration::from_millis(250)).await;
-        let guard = guard(HUNG, Some(Duration::from_secs(1)));
+        // Six writes 400 ms apart take longer than the 2 s read timeout, and
+        // each gap can stall for 1.6 s before it is mistaken for silence.
+        let address = server(chunks, Duration::from_millis(400)).await;
+        let guard = guard(HUNG, Some(Duration::from_secs(2)));
         assert_eq!(download(&guard, address).await.unwrap(), b"abcde");
     }
 

@@ -337,7 +337,7 @@ async fn fr_1_1_a_burst_of_recognizer_events_never_blocks_the_stop() {
     let mut task = SessionTask::new(recognizer, AlwaysSpeech, tx);
     task.start(AsrConfig::local("small")).await.unwrap();
     // The session thread reads events only after `stop` returned.
-    tokio::time::timeout(std::time::Duration::from_secs(2), task.stop(&[]))
+    tokio::time::timeout(std::time::Duration::from_secs(10), task.stop(&[]))
         .await
         .expect("stop must not wait for its own event reader")
         .unwrap();

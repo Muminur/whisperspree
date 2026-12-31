@@ -37,10 +37,19 @@ struct RecordingDecoder {
 
 struct FailingDecoder(Error);
 
-struct BlockingDecoder;
+/// How long a gated decode holds on if the test never releases it: long enough
+/// that no stalled runner reaches it, short enough that a regression fails
+/// instead of hanging the suite.
+const UNRELEASED_DECODE: Duration = Duration::from_secs(30);
+
+/// Holds every decode until the test drops the sending half of the gate.
+struct BlockingDecoder {
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 impl LocalDecoder for BlockingDecoder {
     fn decode(&mut self, _: &[f32], _: &str) -> Result<DecodedWindow, Error> {
-        std::thread::sleep(Duration::from_millis(75));
+        let _ = self.release.recv_timeout(UNRELEASED_DECODE);
         Ok(DecodedWindow {
             text: "live".into(),
             tokens: vec![],
@@ -152,17 +161,20 @@ async fn fr_1_1_window_closes_at_4s() {
 #[tokio::test]
 async fn fr_1_1_feed_returns_while_serial_worker_decodes_and_emits_segment() {
     let (tx, mut events) = mpsc::channel(4);
-    let mut engine = LocalWhisperEngine::new(BlockingDecoder);
+    let (release, gate) = std::sync::mpsc::channel();
+    let mut engine = LocalWhisperEngine::new(BlockingDecoder { release: gate });
     engine.start(AsrConfig::local("base"), tx).await.unwrap();
 
-    let started = Instant::now();
+    // The decode cannot finish until the gate opens, so `feed` returning with
+    // no segment published is `feed` returning without waiting for it.
     engine.feed(&samples(4_000)).unwrap();
     assert!(
-        started.elapsed() < Duration::from_millis(30),
+        matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
         "feed must not block on local decode"
     );
 
-    let event = tokio::time::timeout(Duration::from_millis(250), events.recv()).await;
+    drop(release);
+    let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
     assert!(matches!(event, Ok(Some(AsrEvent::Segment { text, .. })) if text == "live"));
 }
 
@@ -433,10 +445,11 @@ async fn fr_1_1_corrupt_model_decoder_returns_asr_load_without_network() {
     assert!(matches!(engine.finalize().await, Err(Error::AsrLoad(_))));
 }
 
-/// Shares its configured language so tests can see which session is active.
+/// Shares its configured language so tests can see which session is active,
+/// and holds every decode until the test drops the sending half of the gate.
 struct SlowConfigurableDecoder {
     language: Option<String>,
-    delay: Duration,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl LocalDecoder for SlowConfigurableDecoder {
@@ -445,7 +458,7 @@ impl LocalDecoder for SlowConfigurableDecoder {
         Ok(())
     }
     fn decode(&mut self, _: &[f32], _: &str) -> Result<DecodedWindow, Error> {
-        std::thread::sleep(self.delay);
+        let _ = self.release.recv_timeout(UNRELEASED_DECODE);
         Ok(DecodedWindow {
             text: self.language.clone().unwrap_or_default(),
             tokens: vec![],
@@ -457,9 +470,10 @@ impl LocalDecoder for SlowConfigurableDecoder {
 
 #[tokio::test]
 async fn a_new_session_does_not_wait_for_the_cancelled_sessions_decode() {
+    let (release, gate) = std::sync::mpsc::channel();
     let decoder = Arc::new(Mutex::new(SlowConfigurableDecoder {
         language: None,
-        delay: Duration::from_millis(400),
+        release: gate,
     }));
     let session = |language: &str| AsrConfig {
         language: Some(language.into()),
@@ -482,6 +496,7 @@ async fn a_new_session_does_not_wait_for_the_cancelled_sessions_decode() {
         decoder.try_lock().is_err(),
         "start returned while the old decode was still running"
     );
+    drop(release);
     second.feed(&samples(1_000)).unwrap();
     assert_eq!(second.finalize().await.unwrap().text, "de");
 }
