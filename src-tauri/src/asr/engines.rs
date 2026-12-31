@@ -1,10 +1,15 @@
-//! Recognizer selection for one dictation session (T3.1/T3.2, EC-1.1).
+//! Recognizer selection for one dictation session (T3.1/T3.2, T3.19, EC-1.1).
 
 use super::{
     deepgram::{DeepgramEngine, DeepgramOptions, SocketConnector},
-    local_whisper::{DecoderCache, EffectiveModelPersistence, LocalDecoder, LocalWhisperEngine},
+    local_whisper::{
+        default_thread_count, DecoderCache, EffectiveModelPersistence, LocalDecoder,
+        LocalWhisperEngine,
+    },
     mode::{resolve_mode, EngineMode, ModeAvailability},
-    model_manager::ModelManager,
+    model_manager::{ModelEngine, ModelManager},
+    tiny_models::{normalize_lang, pack_for},
+    tinyasr::{TinyAsrEngine, TinyBackend, TinyFiles},
     AsrConfig, AsrEvent, FinalTranscript, FinalizedSpeech, SpeechRecognizer,
 };
 use crate::{
@@ -80,6 +85,65 @@ impl<L: SpeechRecognizer, C: SpeechRecognizer> SpeechRecognizer for ActiveEngine
     }
 }
 
+/// The local recognizer of a session: Whisper or tinyasr. Every trait method
+/// is forwarded, for the reason given at [`ActiveEngine`].
+pub enum LocalEngine<W, T> {
+    Whisper(W),
+    Tiny(T),
+}
+
+#[async_trait]
+impl<W: SpeechRecognizer, T: SpeechRecognizer> SpeechRecognizer for LocalEngine<W, T> {
+    async fn start(&mut self, cfg: AsrConfig, tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        match self {
+            Self::Whisper(engine) => engine.start(cfg, tx).await,
+            Self::Tiny(engine) => engine.start(cfg, tx).await,
+        }
+    }
+
+    fn feed(&mut self, pcm_16k_mono: &[f32]) -> Result<(), Error> {
+        match self {
+            Self::Whisper(engine) => engine.feed(pcm_16k_mono),
+            Self::Tiny(engine) => engine.feed(pcm_16k_mono),
+        }
+    }
+
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        match self {
+            Self::Whisper(engine) => engine.endpoint_silence(silence_ms),
+            Self::Tiny(engine) => engine.endpoint_silence(silence_ms),
+        }
+    }
+
+    async fn service(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Whisper(engine) => engine.service().await,
+            Self::Tiny(engine) => engine.service().await,
+        }
+    }
+
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        match self {
+            Self::Whisper(engine) => engine.finalize().await,
+            Self::Tiny(engine) => engine.finalize().await,
+        }
+    }
+
+    fn finalized(&self) -> FinalizedSpeech {
+        match self {
+            Self::Whisper(engine) => engine.finalized(),
+            Self::Tiny(engine) => engine.finalized(),
+        }
+    }
+
+    async fn abort(&mut self) {
+        match self {
+            Self::Whisper(engine) => engine.abort().await,
+            Self::Tiny(engine) => engine.abort().await,
+        }
+    }
+}
+
 /// A recognizer that is ready to start, with the options to start it with.
 pub struct SelectedEngine<R> {
     pub recognizer: R,
@@ -117,16 +181,84 @@ pub fn resolve_local_model(
     models: &ModelManager,
 ) -> Result<(String, PathBuf), Error> {
     if let Some(model) = &settings.asr.effective_local_model {
-        match models.resolve_installed(model) {
+        match installed_whisper_model(models, model) {
             Ok(path) => return Ok((model.clone(), path)),
             Err(error) => tracing::warn!(%error, "ignoring the automatic model downgrade"),
         }
     }
     let model = settings.asr.local_model.clone();
-    let path = models
-        .resolve_installed(&model)
-        .map_err(|error| Error::AsrNoModel(error.to_string()))?;
+    let path = installed_whisper_model(models, &model)?;
     Ok((model, path))
+}
+
+/// `asr.localModel` is a free string: a tinyasr pack or the VAD file named
+/// there is not a model the Whisper decoder may be handed.
+fn installed_whisper_model(models: &ModelManager, id: &str) -> Result<PathBuf, Error> {
+    let no_model = |error: &dyn std::fmt::Display| Error::AsrNoModel(error.to_string());
+    let details = models.details(id).map_err(|error| no_model(&error))?;
+    if details.engine != ModelEngine::Whisper {
+        return Err(Error::AsrNoModel(format!("{id} is not a Whisper model")));
+    }
+    models
+        .resolve_installed(id)
+        .map_err(|error| no_model(&error))
+}
+
+/// An installed tinyasr pack with the one language its session will use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TinyPack {
+    pub id: String,
+    pub files: TinyFiles,
+    pub language: String,
+}
+
+/// The installed pack that serves `asr.language` ("auto" is English). A
+/// language outside every installed pack is an error that names it: tinyasr
+/// is never opened in another language.
+pub fn resolve_tiny_pack(settings: &Settings, models: &ModelManager) -> Result<TinyPack, Error> {
+    let configured = settings.asr.language.trim();
+    let language = normalize_lang(if configured.is_empty() {
+        "auto"
+    } else {
+        configured
+    });
+    let pack = pack_for(models.manifest(), &language).ok_or_else(|| {
+        Error::AsrNoModel(format!(
+            "no tinyasr language pack serves the language \"{language}\""
+        ))
+    })?;
+    let missing = |error: &dyn std::fmt::Display| {
+        Error::AsrNoModel(format!(
+            "the tinyasr language pack {} for \"{language}\" is not installed: {error}",
+            pack.id
+        ))
+    };
+    let asr = models
+        .resolve_installed(&pack.id)
+        .map_err(|error| missing(&error))?;
+    let vad = pack.requires.iter().find(|id| {
+        models
+            .details(id)
+            .is_ok_and(|details| details.engine == ModelEngine::Vad)
+    });
+    let vad = vad.ok_or_else(|| missing(&"the pack names no voice-activity model"))?;
+    let vad = models
+        .resolve_installed(vad)
+        .map_err(|error| missing(&error))?;
+    Ok(TinyPack {
+        id: pack.id.clone(),
+        files: TinyFiles { asr, vad },
+        language,
+    })
+}
+
+/// More threads than this do not shorten a tinyasr decode further.
+const TINY_MAX_THREADS: usize = 4;
+
+fn tiny_thread_count() -> usize {
+    usize::try_from(default_thread_count())
+        .unwrap_or(1)
+        .clamp(1, TINY_MAX_THREADS)
 }
 
 /// Stores the slow-decode downgrade for the next session (FR-1.1.b).
@@ -150,25 +282,69 @@ impl EffectiveModelPersistence for SettingsModelPersistence {
 }
 
 type LoadDecoder<D> = Box<dyn FnMut(&Path) -> Result<D, Error> + Send>;
+type NewTinyBackend<B> = Box<dyn FnMut() -> B + Send>;
 
-/// Production provider: installed Whisper models plus Deepgram. The loaded
-/// model is kept between sessions.
-pub struct InstalledEngines<D, S> {
+/// The two local engines, as `asr.localEngine` names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalKind {
+    Tiny,
+    Whisper,
+}
+
+impl LocalKind {
+    /// Settings validation admits only the two names; anything else reads as
+    /// the default engine.
+    fn configured(settings: &Settings) -> Self {
+        match settings.asr.local_engine.as_str() {
+            "whisper" => Self::Whisper,
+            _ => Self::Tiny,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Tiny => Self::Whisper,
+            Self::Whisper => Self::Tiny,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tiny => "tinyasr",
+            Self::Whisper => "whisper",
+        }
+    }
+}
+
+/// The installed files a local session will run on. Finding them loads nothing.
+enum LocalFiles {
+    Whisper { model: String, path: PathBuf },
+    Tiny(TinyPack),
+}
+
+/// Production provider: installed Whisper models and tinyasr packs plus
+/// Deepgram. The loaded Whisper model is kept between sessions; tinyasr
+/// models are kept by the backends `tiny_backend` hands out.
+pub struct InstalledEngines<D, S, B> {
     settings: Arc<Mutex<SettingsStore>>,
     models: ModelManager,
     keys: Arc<dyn KeyStore>,
     connector: S,
     decoders: DecoderCache<D>,
     load: LoadDecoder<D>,
+    tiny_backend: NewTinyBackend<B>,
 }
 
-impl<D: LocalDecoder, S: SocketConnector + Clone> InstalledEngines<D, S> {
+impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngines<D, S, B> {
+    /// `tiny_backend` is called once for every tinyasr engine that is built,
+    /// never for a Whisper or cloud session.
     pub fn new(
         settings: Arc<Mutex<SettingsStore>>,
         models: ModelManager,
         keys: Arc<dyn KeyStore>,
         connector: S,
         load: impl FnMut(&Path) -> Result<D, Error> + Send + 'static,
+        tiny_backend: impl FnMut() -> B + Send + 'static,
     ) -> Self {
         Self {
             settings,
@@ -177,7 +353,38 @@ impl<D: LocalDecoder, S: SocketConnector + Clone> InstalledEngines<D, S> {
             connector,
             decoders: DecoderCache::default(),
             load: Box::new(load),
+            tiny_backend: Box::new(tiny_backend),
         }
+    }
+
+    fn local_files(&self, kind: LocalKind, settings: &Settings) -> Result<LocalFiles, Error> {
+        match kind {
+            LocalKind::Whisper => resolve_local_model(settings, &self.models)
+                .map(|(model, path)| LocalFiles::Whisper { model, path }),
+            LocalKind::Tiny => resolve_tiny_pack(settings, &self.models).map(LocalFiles::Tiny),
+        }
+    }
+
+    /// `asr.localEngine` decides. When it has nothing installed for this
+    /// session and the other local engine has, that one serves it; a model
+    /// that is installed but cannot be loaded is never papered over this way.
+    fn installed_local_files(&self, settings: &Settings) -> Result<LocalFiles, Error> {
+        let configured = LocalKind::configured(settings);
+        let missing = match self.local_files(configured, settings) {
+            Err(missing @ Error::AsrNoModel(_)) => missing,
+            found => return found,
+        };
+        let other = configured.other();
+        let Ok(files) = self.local_files(other, settings) else {
+            return Err(missing);
+        };
+        tracing::warn!(
+            configured = configured.name(),
+            using = other.name(),
+            reason = %missing,
+            "the configured local engine has no installed model for this session; using the other local engine"
+        );
+        Ok(files)
     }
 
     fn cloud_key(&self) -> Result<Option<String>, Error> {
@@ -186,8 +393,11 @@ impl<D: LocalDecoder, S: SocketConnector + Clone> InstalledEngines<D, S> {
     }
 }
 
-impl<D: LocalDecoder, S: SocketConnector + Clone> EngineProvider for InstalledEngines<D, S> {
-    type Recognizer = ActiveEngine<LocalWhisperEngine<D>, DeepgramEngine<S>>;
+impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
+    for InstalledEngines<D, S, B>
+{
+    type Recognizer =
+        ActiveEngine<LocalEngine<LocalWhisperEngine<D>, TinyAsrEngine>, DeepgramEngine<S>>;
 
     fn select(&mut self, settings: &Settings) -> Result<SelectedEngine<Self::Recognizer>, Error> {
         // Local dictation must not depend on the keychain.
@@ -218,16 +428,30 @@ impl<D: LocalDecoder, S: SocketConnector + Clone> EngineProvider for InstalledEn
         &mut self,
         settings: &Settings,
     ) -> Result<SelectedEngine<Self::Recognizer>, Error> {
-        let (model, path) = resolve_local_model(settings, &self.models)?;
-        let decoder = self.decoders.get_or_load(&path, &mut self.load)?;
-        let mut engine = LocalWhisperEngine::with_shared_decoder(decoder);
-        engine.set_effective_model_persistence(Arc::new(SettingsModelPersistence {
-            settings: Arc::clone(&self.settings),
-            models: self.models.clone(),
-        }));
+        let (engine, config) = match self.installed_local_files(settings)? {
+            LocalFiles::Whisper { model, path } => {
+                let decoder = self.decoders.get_or_load(&path, &mut self.load)?;
+                let mut engine = LocalWhisperEngine::with_shared_decoder(decoder);
+                engine.set_effective_model_persistence(Arc::new(SettingsModelPersistence {
+                    settings: Arc::clone(&self.settings),
+                    models: self.models.clone(),
+                }));
+                (LocalEngine::Whisper(engine), asr_config(settings, model))
+            }
+            // The pack is loaded by the engine's `start`, off this thread.
+            LocalFiles::Tiny(pack) => {
+                let backend = (self.tiny_backend)();
+                let engine = TinyAsrEngine::new(backend, pack.files, tiny_thread_count());
+                let config = AsrConfig {
+                    language: Some(pack.language),
+                    ..AsrConfig::local(pack.id)
+                };
+                (LocalEngine::Tiny(engine), config)
+            }
+        };
         Ok(SelectedEngine {
             recognizer: ActiveEngine::Local(engine),
-            config: asr_config(settings, model),
+            config,
             mode: EngineMode::Local,
         })
     }

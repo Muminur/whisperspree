@@ -26,6 +26,14 @@ pub fn select_thread_count(physical_cores: Option<usize>, logical_cores: usize) 
         .clamp(1, 8) as i32
 }
 
+/// The worker count for this machine.
+pub(crate) fn default_thread_count() -> i32 {
+    select_thread_count(
+        physical_core_count(),
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn physical_core_count() -> Option<usize> {
     crate::asr::macos::physical_core_count()
@@ -117,10 +125,7 @@ impl WhisperRsDecoder {
             state,
             language: None,
             translate_to_english: false,
-            n_threads: select_thread_count(
-                physical_core_count(),
-                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-            ),
+            n_threads: default_thread_count(),
         })
     }
 }
@@ -570,7 +575,7 @@ impl<D: LocalDecoder> LocalWhisperEngine<D> {
             let persistence = self.effective_model_persistence.as_deref();
             self.effective_model_next_session =
                 std::iter::successors(lower_model_tier(model), |tier| lower_model_tier(tier))
-                    .find(|tier| persistence.map_or(true, |models| models.is_installed(tier)))
+                    .find(|tier| persistence.is_none_or(|models| models.is_installed(tier)))
                     .map(str::to_owned);
             if let (Some(persistence), Some(effective_model)) = (
                 &self.effective_model_persistence,

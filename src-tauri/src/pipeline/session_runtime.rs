@@ -269,6 +269,21 @@ where
             config,
             mode,
         } = self.engines.select(&settings)?;
+        let (sender, events) = async_mpsc::unbounded_channel();
+        let mut task = SessionTask::new(recognizer, (self.new_gate)(), sender);
+        if let Some(sink) = self.sink.clone() {
+            task.set_speech_observer(Arc::new(move || sink.speech_observed()));
+        }
+        // A local engine may load its model only when it starts, and a model
+        // that cannot be loaded must fail before anything is recorded. The
+        // cloud engine starts after the microphone, as before: what is said
+        // while it connects waits in the capture queue.
+        let mut config = Some(config);
+        if mode == EngineMode::Local {
+            if let Some(config) = config.take() {
+                self.executor.block_on(task.start(config))?;
+            }
+        }
         self.microphone
             .select_device(settings.audio.input_device_id.clone());
         self.microphone.open()?;
@@ -276,14 +291,11 @@ where
             .microphone
             .take_processor()
             .ok_or_else(|| Error::MicDev("capture processor unavailable".into()))?;
-        let (sender, events) = async_mpsc::unbounded_channel();
-        let mut task = SessionTask::new(recognizer, (self.new_gate)(), sender);
-        if let Some(sink) = self.sink.clone() {
-            task.set_speech_observer(Arc::new(move || sink.speech_observed()));
-        }
         let mut session =
             LiveCaptureSession::new(CapturePoller::new(processor, CAPTURE_RING_SAMPLES), task);
-        self.executor.block_on(session.start(config))?;
+        if let Some(config) = config {
+            self.executor.block_on(session.start(config))?;
+        }
         Ok(ActiveSession {
             session,
             events,
@@ -628,8 +640,9 @@ impl DictationRuntime for SessionRuntime {
     }
 }
 
-/// The production runtime: CPAL capture, WebRTC VAD, installed Whisper models
-/// and Deepgram. Only the frontmost-window probe differs per platform.
+/// The production runtime: CPAL capture, WebRTC VAD, installed tinyasr packs
+/// and Whisper models, and Deepgram. Only the frontmost-window probe differs
+/// per platform.
 pub fn spawn_installed_runtime<C: ContextDetector + Send + 'static>(
     context: C,
     settings: Arc<Mutex<SettingsStore>>,
@@ -638,17 +651,20 @@ pub fn spawn_installed_runtime<C: ContextDetector + Send + 'static>(
 ) -> SessionRuntime {
     use crate::asr::{
         deepgram::TlsSocketConnector, engines::InstalledEngines, local_whisper::WhisperRsDecoder,
-        model_manager::ModelManager,
+        model_manager::ModelManager, tinyasr::RealBackend,
     };
     SessionRuntime::spawn(move || {
         let models = ModelManager::new(crate::store::app_data_dir().join("models"))
             .map_err(|error| Error::AsrNoModel(error.to_string()))?;
+        // Every tinyasr session shares the models the first one loaded.
+        let tiny_models = RealBackend::default();
         let engines = InstalledEngines::new(
             Arc::clone(&settings),
             models,
             keys,
             TlsSocketConnector::new(),
             |path| WhisperRsDecoder::load(path),
+            move || tiny_models.sharing_models(),
         );
         SessionLoop::new(
             super::microphone::CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM),
