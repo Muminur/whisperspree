@@ -295,6 +295,7 @@ pnpm e2e
 CI also does the following, which the commands above do not cover:
 
 - The hygiene step checks tracked file names.
+- The repository policy step adds `--tracked-only`, which reports the tests that read the local-only governance files as `SKIP`. Without the flag the suite runs in full and needs those files.
 - On pushes, it scans commit metadata and checks for secrets. Pull requests get similar checks from [`pr-policy.yml`](.github/workflows/pr-policy.yml).
 - On `v*` tags, a separate job runs `pnpm tauri build`.
 

@@ -14,9 +14,44 @@ use tauri::{
     WebviewWindowBuilder,
 };
 use whisperspree_lib::{
+    error::Error,
     ipc::commands,
+    pipeline::DictationRuntime,
     store::{keychain::KeyStore, settings::SettingsStore},
 };
+
+/// Runtime double for tests that never dictate. The production constructor
+/// builds the platform runtime and, on macOS, starts the process-global key
+/// listener, which must not run (let alone run concurrently) inside a test
+/// binary.
+#[allow(dead_code)]
+pub struct NoopRuntime;
+
+impl DictationRuntime for NoopRuntime {
+    fn start_dictation(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn stop_dictation(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn cancel_dictation(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Managed IPC state over a real settings store with [`NoopRuntime`]: no
+/// hotkey listener, microphone, or session thread is started.
+#[allow(dead_code)]
+pub fn listener_free_state(
+    settings_dir: std::path::PathBuf,
+    key_store: Arc<dyn KeyStore>,
+) -> commands::IpcState {
+    commands::IpcState::with_runtime(
+        SettingsStore::new(settings_dir),
+        key_store,
+        Arc::new(NoopRuntime),
+    )
+}
 
 pub struct IpcHarness {
     _app: tauri::App<tauri::test::MockRuntime>,
@@ -24,12 +59,10 @@ pub struct IpcHarness {
 }
 
 impl IpcHarness {
+    /// Full registry over real settings in `settings_dir` and a no-op runtime.
     #[allow(dead_code)]
     pub fn new_at(settings_dir: std::path::PathBuf, key_store: Arc<dyn KeyStore>) -> Self {
-        Self::with_state(commands::IpcState::new(
-            SettingsStore::new(settings_dir),
-            key_store,
-        ))
+        Self::with_state(listener_free_state(settings_dir, key_store))
     }
 
     /// Full registry over a caller-built state so feature tasks can install

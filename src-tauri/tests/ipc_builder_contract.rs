@@ -461,3 +461,158 @@ fn t3_2_session_state_carries_the_selected_engine_to_the_hud_badge() {
         "the Tauri sink must forward the runtime-provided engine label"
     );
 }
+
+/// Rust source with comments and string/char-quote literals removed, so a
+/// needle quoted by another source-scan test is not mistaken for a call.
+fn executable_code(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut code = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let rest = &chars[i..];
+        if rest.starts_with(&['/', '/']) {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if rest.starts_with(&['/', '*']) {
+            let mut depth = 1;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i..].starts_with(&['/', '*']) {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i..].starts_with(&['*', '/']) {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if rest.starts_with(&['\'', '"', '\'']) {
+            i += 3;
+        } else if rest.starts_with(&['\'', '\\', '"', '\'']) {
+            i += 4;
+        } else if chars[i] == 'r'
+            && rest[1..].iter().find(|character| **character != '#') == Some(&'"')
+        {
+            let hashes = rest[1..]
+                .iter()
+                .take_while(|character| **character == '#')
+                .count();
+            i += hashes + 2;
+            while i < chars.len() {
+                if chars[i] == '"'
+                    && chars[i + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|character| **character == '#')
+                        .count()
+                        == hashes
+                {
+                    i += hashes + 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                i += if chars[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else {
+            if !chars[i].is_whitespace() {
+                code.push(chars[i]);
+            }
+            i += 1;
+        }
+    }
+    code
+}
+
+fn rust_files_under(directory: &std::path::Path, files: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(directory).expect("source directory must be readable");
+    for entry in entries {
+        let path = entry
+            .expect("source directory entry must be readable")
+            .path();
+        if path.is_dir() {
+            rust_files_under(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// FR-1.3 / §5.4: the global key listener is process-global OS state. On macOS
+/// `IpcState::new` starts `rdev::listen`, whose callback slot is an
+/// unsynchronised `static mut`; two tests constructing the production state in
+/// one binary race on it (SIGBUS under coverage). Tests must therefore build
+/// their state through `common::IpcHarness::new_at` / `IpcState::with_runtime`
+/// with an injected runtime. There is no exception: the production wiring is
+/// asserted by source text above, never by starting the listener.
+#[test]
+fn fr_1_3_no_test_starts_the_real_global_key_listener() {
+    const LISTENER_STARTS: [&str; 3] = ["IpcState::new(", "spawn_rdev_listener", "rdev::listen("];
+
+    // The scanner must see real calls and must not see quoted needles,
+    // otherwise this guard could never fail (or never pass).
+    let sample = "let a = commands::IpcState::new (\n s, k); // IpcState::new(\n";
+    assert!(executable_code(sample).matches("IpcState::new(").count() == 1);
+    let quoted = "x.find(\"IpcState::new(\"); y.find(r#\"rdev::listen(\"#); /* rdev::listen( */";
+    assert!(LISTENER_STARTS
+        .iter()
+        .all(|needle| !executable_code(quoted).contains(needle)));
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+
+    let mut integration = Vec::new();
+    rust_files_under(&manifest.join("tests"), &mut integration);
+    assert!(
+        integration
+            .iter()
+            .any(|path| path.ends_with("common/mod.rs")),
+        "the scan must cover the shared IPC harness"
+    );
+    for path in &integration {
+        let text = fs::read_to_string(path).expect("integration test source must be readable");
+        let code = executable_code(&text);
+        for needle in LISTENER_STARTS {
+            if code.contains(needle) {
+                offenders.push(format!("{} calls {needle}", path.display()));
+            }
+        }
+    }
+
+    let mut production = Vec::new();
+    rust_files_under(&manifest.join("src"), &mut production);
+    let mut unit_test_modules = 0;
+    for path in &production {
+        let text = fs::read_to_string(path)
+            .expect("crate source must be readable")
+            .replace("\r\n", "\n");
+        let Some(start) = text.find("\n#[cfg(test)]\nmod ") else {
+            continue;
+        };
+        unit_test_modules += 1;
+        let code = executable_code(&text[start..]);
+        for needle in LISTENER_STARTS {
+            if code.contains(needle) {
+                offenders.push(format!("{} unit tests call {needle}", path.display()));
+            }
+        }
+    }
+    assert!(
+        unit_test_modules > 0
+            && source("src/ipc/commands.rs")
+                .replace("\r\n", "\n")
+                .contains("\n#[cfg(test)]\nmod tests {"),
+        "the scan must cover the IPC command unit-test module"
+    );
+
+    assert!(
+        offenders.is_empty(),
+        "tests must inject a runtime (IpcState::with_runtime) instead of starting the real global key listener: {offenders:#?}"
+    );
+}

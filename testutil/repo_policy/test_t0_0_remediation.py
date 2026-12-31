@@ -1909,6 +1909,148 @@ def every_remote_workflow_action_is_full_sha_pinned_and_provenanced(tmp: Path) -
     require_all(checks)
 
 
+# Self-tests for --tracked-only.  Each drives the suite as a child process and
+# always names the tests to run: with no names the child would run them all,
+# these included.  They need only tracked files, so they are not local-only.
+SUITE_PATH = Path(__file__).resolve()
+SUITE_RELATIVE = SUITE_PATH.relative_to(ROOT).as_posix()
+# Executes ROOT/.githooks/pre-push, so it fails wherever that file is absent.
+SAMPLE_LOCAL_ONLY_TEST = "pre_push_rejects_governance_in_every_outgoing_ref_and_intermediate_commit"
+# Reads only .github/workflows/ and docs/DEPENDENCIES.md.
+SAMPLE_TRACKED_TEST = "every_remote_workflow_action_is_full_sha_pinned_and_provenanced"
+SAMPLE_SKIP_LINE = f"SKIP {SAMPLE_LOCAL_ONLY_TEST}: needs local-only governance files"
+
+
+def init_suite_checkout(root: Path, name: str) -> Path:
+    """Commit a copy of this suite into a repository that holds nothing local-only.
+
+    The suite derives ROOT from its own location, so the copy behaves the same
+    whether or not this machine has .githooks/ and .codex/.
+    """
+    checkout = init_repo(root, name)
+    commit_path(checkout, SUITE_RELATIVE, SUITE_PATH.read_bytes(), "test(policy): suite copy")
+    return checkout
+
+
+def run_suite_copy(checkout: Path, *arguments: str) -> tuple[int, list[str], str]:
+    """Run the copied suite and return its exit status, stdout lines and stderr."""
+    require(any(argument in dict(TESTS) for argument in arguments), "a self-test must name the tests it runs, or the suite would recurse")
+    result = run([sys.executable, checkout / SUITE_RELATIVE, *arguments], cwd=checkout)
+    return result.returncode, result.stdout.decode("utf-8", "replace").splitlines(), result.stderr.decode("utf-8", "replace").strip()
+
+
+def tracked_only_skips_local_only_tests_and_exits_by_the_tests_it_ran(tmp: Path) -> None:
+    checkout = init_suite_checkout(tmp, "skip-and-run")
+    pin = "0123456789abcdef0123456789abcdef01234567"
+    commit_path(checkout, "docs/DEPENDENCIES.md", f"example/action {pin} 2026-08-05\n".encode())
+    commit_path(checkout, ".github/workflows/pinned.yml", f"      - name: pinned\n        uses: example/action@{pin}\n".encode())
+    arguments = ("--tracked-only", SAMPLE_LOCAL_ONLY_TEST, SAMPLE_TRACKED_TEST)
+    passing = run_suite_copy(checkout, *arguments)
+    commit_path(checkout, ".github/workflows/unpinned.yml", b"      - name: unpinned\n        uses: example/action@v1\n")
+    code, lines, errors = run_suite_copy(checkout, *arguments)
+    require_all([
+        (f"one skip and one pass were not reported with exit 0: {passing}", passing[:2] == (0, [SAMPLE_SKIP_LINE, f"PASS {SAMPLE_TRACKED_TEST}", "SUMMARY total=2 passed=1 failed=0 skipped=1"])),
+        (f"a skip hid the failure of a test that ran: {(code, lines, errors)}", code == 1 and len(lines) == 3 and lines[0] == SAMPLE_SKIP_LINE and lines[1].startswith(f"FAIL {SAMPLE_TRACKED_TEST}: ") and lines[2] == "SUMMARY total=2 passed=0 failed=1 skipped=1"),
+    ])
+
+
+def default_mode_fails_on_a_missing_local_only_file_and_never_skips(tmp: Path) -> None:
+    checkout = init_suite_checkout(tmp, "default-mode")
+    outcome = run_suite_copy(checkout, SAMPLE_LOCAL_ONLY_TEST)
+    expected = [
+        f"FAIL {SAMPLE_LOCAL_ONLY_TEST}: required production contract is missing or not executable: .githooks/pre-push",
+        "SUMMARY total=1 passed=0 failed=1",
+    ]
+    require(outcome[:2] == (1, expected), f"default mode did not report the missing local-only file as a failure: {outcome}")
+
+
+def tracked_only_is_refused_while_a_local_only_file_is_tracked(tmp: Path) -> None:
+    checkout = init_suite_checkout(tmp, "tracked-local-only")
+    for relative in LOCAL_ONLY_PATHS:
+        (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / relative).write_bytes(b"neutral\n")
+    untracked = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+    checks = [
+        (f"files that are present but untracked changed the outcome: {untracked}", untracked[:2] == (0, [SAMPLE_SKIP_LINE, "SUMMARY total=1 passed=0 failed=0 skipped=1"])),
+    ]
+    for relative in LOCAL_ONLY_PATHS:
+        git_ok(checkout, "add", "--force", "--", relative)
+        code, lines, errors = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+        checks.append((f"tracked {relative} was not refused as obsolete: {(code, lines, errors)}", code == 1 and not lines and "obsolete" in errors and errors.endswith(f"now tracked: {relative}")))
+        git_ok(checkout, "rm", "--cached", "--quiet", "--", relative)
+    # A case-insensitive filesystem opens .GITHOOKS/PRE-PUSH as the hook, so a
+    # file tracked under another spelling is just as published.  The entry goes
+    # straight into the index: no filesystem can then fold or merge the name.
+    blob = git_ok(checkout, "hash-object", "-w", "--stdin", input_bytes=b"neutral\n").decode().strip()
+    for relative in LOCAL_ONLY_PATHS:
+        variant = relative.upper()
+        git_ok(checkout, "update-index", "--add", "--cacheinfo", f"100644,{blob},{variant}")
+        indexed = git_ok(checkout, "ls-files", "-z").split(b"\0")
+        code, lines, errors = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+        checks.append((f"fixture did not index {variant} under that spelling", variant != relative and variant.encode() in indexed and relative.encode() not in indexed))
+        checks.append((f"tracked {variant} was not refused as obsolete: {(code, lines, errors)}", code == 1 and not lines and "obsolete" in errors and errors.endswith(f"now tracked: {variant}")))
+        git_ok(checkout, "update-index", "--force-remove", "--", variant)
+    require_all(checks)
+
+
+def tracked_only_is_refused_when_the_skip_list_names_an_unregistered_test(tmp: Path) -> None:
+    checkout = init_suite_checkout(tmp, "unregistered-name")
+    suite = checkout / SUITE_RELATIVE
+    opening = "LOCAL_ONLY_TESTS = frozenset({\n"
+    source = suite.read_text(encoding="utf-8")
+    require(source.count(opening) == 1, "fixture setup cannot locate the skip list to edit")
+    suite.write_text(source.replace(opening, opening + '    "never_registered_test",\n'), encoding="utf-8")
+    outcome = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+    require(outcome == (1, [], "local-only set names unregistered tests: never_registered_test"), f"a stale skip-list entry was not refused: {outcome}")
+
+
+def tracked_only_is_rejected_anywhere_but_first(tmp: Path) -> None:
+    checkout = init_suite_checkout(tmp, "flag-position")
+    checks: list[tuple[str, bool]] = []
+    for arguments in (
+        (SAMPLE_LOCAL_ONLY_TEST, "--tracked-only"),
+        ("--tracked-only", SAMPLE_LOCAL_ONLY_TEST, "--tracked-only"),
+        ("--tracked-only", "--tracked-only", SAMPLE_LOCAL_ONLY_TEST),
+    ):
+        outcome = run_suite_copy(checkout, *arguments)
+        checks.append((f"misplaced flag in {arguments} was not an unknown selection: {outcome}", outcome == (2, [], "unknown test selection: --tracked-only")))
+    require_all(checks)
+
+
+def local_only_skip_list_is_exactly_the_eleven_reviewed_registered_tests(tmp: Path) -> None:
+    del tmp
+    reviewed = {
+        "safe_push_accepts_only_current_task_or_verification_branch",
+        "safe_push_rejects_milestone_task_and_destination_mismatch",
+        "safe_push_rejects_wrong_repo_detached_head_and_upstream_mismatch",
+        "safe_push_rejects_remapped_multiple_or_credentialed_origin",
+        "safe_push_rejects_receivepack_mirror_and_git_environment_injection",
+        "policy_plumbing_uses_audited_git_and_rejects_path_loader_and_scoped_config_controls",
+        "config_agents_and_gitignore_are_policy_surfaces_locally_outgoing_and_in_ci",
+        "pre_push_rejects_governance_in_every_outgoing_ref_and_intermediate_commit",
+        "execpolicy_is_literal_three_force_push_denials_without_broad_allows",
+        "mutable_local_wrapper_is_advisory_and_never_the_pr_policy_authority",
+        "codex_fixed_config_and_ten_roles_are_byte_identical",
+    }
+    unregistered = LOCAL_ONLY_TESTS - set(dict(TESTS))
+    require_all([
+        (f"the reviewed list in this test is not eleven names: {len(reviewed)}", len(reviewed) == 11),
+        (f"skip list grew without review: {sorted(LOCAL_ONLY_TESTS - reviewed)}", LOCAL_ONLY_TESTS <= reviewed),
+        (f"skip list lost reviewed tests: {sorted(reviewed - LOCAL_ONLY_TESTS)}", reviewed <= LOCAL_ONLY_TESTS),
+        (f"skip list names unregistered tests: {sorted(unregistered)}", not unregistered),
+    ])
+
+
+def tracked_only_is_refused_when_git_cannot_list_tracked_files(tmp: Path) -> None:
+    checkout = tmp / "unreadable-repository"
+    (checkout / SUITE_RELATIVE).parent.mkdir(parents=True)
+    (checkout / SUITE_RELATIVE).write_bytes(SUITE_PATH.read_bytes())
+    # A dangling gitfile also stops Git from finding an enclosing repository.
+    (checkout / ".git").write_text("gitdir: does-not-exist\n", encoding="utf-8")
+    outcome = run_suite_copy(checkout, "--tracked-only", SAMPLE_LOCAL_ONLY_TEST)
+    require(outcome == (1, [], "cannot verify that the local-only governance files are untracked"), f"an unanswerable Git query did not fail closed: {outcome}")
+
+
 TESTS: list[tuple[str, Callable[[Path], None]]] = [
     ("staged_raw_blob_secret_detected_in_binary_nul_content", staged_raw_blob_secret_detected_in_binary_nul_content),
     ("staged_scan_ignores_external_diff_and_textconv", staged_scan_ignores_external_diff_and_textconv),
@@ -1944,21 +2086,80 @@ TESTS: list[tuple[str, Callable[[Path], None]]] = [
     ("fork_fetch_rejects_ref_sha_repo_event_and_object_mismatch_content_free", fork_fetch_rejects_ref_sha_repo_event_and_object_mismatch_content_free),
     ("pr_policy_workflow_is_base_only_and_declares_post_merge_bootstrap_gate", pr_policy_workflow_is_base_only_and_declares_post_merge_bootstrap_gate),
     ("every_remote_workflow_action_is_full_sha_pinned_and_provenanced", every_remote_workflow_action_is_full_sha_pinned_and_provenanced),
+    ("tracked_only_skips_local_only_tests_and_exits_by_the_tests_it_ran", tracked_only_skips_local_only_tests_and_exits_by_the_tests_it_ran),
+    ("default_mode_fails_on_a_missing_local_only_file_and_never_skips", default_mode_fails_on_a_missing_local_only_file_and_never_skips),
+    ("tracked_only_is_refused_while_a_local_only_file_is_tracked", tracked_only_is_refused_while_a_local_only_file_is_tracked),
+    ("tracked_only_is_refused_when_the_skip_list_names_an_unregistered_test", tracked_only_is_refused_when_the_skip_list_names_an_unregistered_test),
+    ("tracked_only_is_rejected_anywhere_but_first", tracked_only_is_rejected_anywhere_but_first),
+    ("local_only_skip_list_is_exactly_the_eleven_reviewed_registered_tests", local_only_skip_list_is_exactly_the_eleven_reviewed_registered_tests),
+    ("tracked_only_is_refused_when_git_cannot_list_tracked_files", tracked_only_is_refused_when_git_cannot_list_tracked_files),
 ]
 
 
-def main(selected_names: list[str]) -> int:
+# Tests that read local-only governance files from ROOT.  Those files are
+# gitignored on purpose and never published, so a clean checkout such as CI
+# cannot run these.  Only --tracked-only skips them; a missing file never does.
+LOCAL_ONLY_TESTS = frozenset({
+    # The fixture copies .githooks/pre-push into its disposable project.
+    "safe_push_accepts_only_current_task_or_verification_branch",
+    "safe_push_rejects_milestone_task_and_destination_mismatch",
+    "safe_push_rejects_wrong_repo_detached_head_and_upstream_mismatch",
+    "safe_push_rejects_remapped_multiple_or_credentialed_origin",
+    "safe_push_rejects_receivepack_mirror_and_git_environment_injection",
+    "policy_plumbing_uses_audited_git_and_rejects_path_loader_and_scoped_config_controls",
+    # Runs .githooks/pre-push.  The first also checks staged and CI policy,
+    # which need only tracked files, but cannot run at all without the hook.
+    "config_agents_and_gitignore_are_policy_surfaces_locally_outgoing_and_in_ci",
+    "pre_push_rejects_governance_in_every_outgoing_ref_and_intermediate_commit",
+    # Reads .codex/rules/default.rules.  The second needs it for one check only.
+    "execpolicy_is_literal_three_force_push_denials_without_broad_allows",
+    "mutable_local_wrapper_is_advisory_and_never_the_pr_policy_authority",
+    # Hashes .codex/config.toml and the ten role files.
+    "codex_fixed_config_and_ten_roles_are_byte_identical",
+})
+# Every ROOT file that justifies an entry above.
+LOCAL_ONLY_PATHS = (".githooks/pre-push", ".codex/rules/default.rules", *FIXED_CODEX_FILES)
+
+
+def tracked_only_problem(registered: set[str]) -> str | None:
+    """Say why --tracked-only must be refused, or None when it may be honoured."""
+    unregistered = sorted(LOCAL_ONLY_TESTS - registered)
+    if unregistered:
+        return "local-only set names unregistered tests: " + ", ".join(unregistered)
+    # :(icase) because a case-insensitive checkout reads .GitHooks/pre-push as the hook.
+    listing = run(["git", "-C", ROOT, "ls-files", "-z", "--", *(f":(icase){relative}" for relative in LOCAL_ONLY_PATHS)])
+    if listing.returncode:
+        return "cannot verify that the local-only governance files are untracked"
+    tracked = [name.decode("utf-8", "replace") for name in listing.stdout.split(b"\0") if name]
+    if tracked:
+        return "the tracked-only split is obsolete, restore the full suite; now tracked: " + ", ".join(tracked)
+    return None
+
+
+def main(arguments: list[str]) -> int:
+    tracked_only = arguments[:1] == ["--tracked-only"]
+    selected_names = arguments[1:] if tracked_only else arguments
     by_name = dict(TESTS)
     unknown = [name for name in selected_names if name not in by_name]
     if unknown:
         print("unknown test selection: " + ", ".join(unknown), file=sys.stderr)
         return 2
+    if tracked_only:
+        problem = tracked_only_problem(set(by_name))
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
     selected = [(name, by_name[name]) for name in selected_names] if selected_names else TESTS
     passed = 0
+    skipped = 0
     failed: list[tuple[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="whisperspree-t0-0-policy-") as tempdir:
         temporary_root = Path(tempdir)
         for name, test in selected:
+            if tracked_only and name in LOCAL_ONLY_TESTS:
+                skipped += 1
+                print(f"SKIP {name}: needs local-only governance files")
+                continue
             case_dir = temporary_root / name
             case_dir.mkdir()
             try:
@@ -1969,7 +2170,8 @@ def main(selected_names: list[str]) -> int:
             else:
                 passed += 1
                 print(f"PASS {name}")
-    print(f"SUMMARY total={len(selected)} passed={passed} failed={len(failed)}")
+    skipped_field = f" skipped={skipped}" if tracked_only else ""
+    print(f"SUMMARY total={len(selected)} passed={passed} failed={len(failed)}{skipped_field}")
     return 1 if failed else 0
 
 
