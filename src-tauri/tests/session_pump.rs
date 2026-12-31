@@ -2,14 +2,17 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
-    asr::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer},
+    asr::{
+        tinyasr::{TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyLimits},
+        AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer,
+    },
     audio::vad::{
         VadDecision, VadSegmenter, ENDPOINT_SILENCE_FRAMES, ENDPOINT_SILENCE_MS, VAD_FRAME_SAMPLES,
     },
@@ -779,4 +782,174 @@ async fn ec_1_1_a_hand_over_keeps_the_pauses_of_the_speech_that_is_replayed() {
     let (mut pump, _) = pump_after(&[5, 4], true).await;
     pump.hand_over(frames(9));
     assert_eq!(replayed(&mut pump), []);
+}
+
+// ---------------------------------------------------------------------------
+// N5: many short phrases. Every replayed pause is 700 ms of zeros for a
+// streaming recognizer, and tinyasr gives a session up (`ASR-SLOW`) when more
+// than 60 s of audio wait for the model. 30 s of retained speech with more
+// than 43 pauses was more than that before the model had heard anything.
+// ---------------------------------------------------------------------------
+
+/// Sixty phrases of 480 ms (28.8 s of speech), a pause after each.
+const SHORT_PHRASES: [usize; 60] = [16; 60];
+
+#[tokio::test]
+async fn ec_1_1_the_pauses_of_many_short_phrases_are_replayed_shorter_but_all_of_them() {
+    let (mut pump, phrases) = pump_after(&SHORT_PHRASES, true).await;
+    let live = pump.recognizer_mut().heard();
+    let live_silence: u32 = live.iter().map(silence_of).sum();
+    assert_eq!(
+        live_silence,
+        60 * ENDPOINT_SILENCE_MS,
+        "live: 42 s of pauses"
+    );
+
+    let heard = replayed(&mut pump);
+    assert_eq!(heard.len(), 120, "60 phrases, a pause behind each");
+    for (index, pair) in heard.chunks(2).enumerate() {
+        assert_eq!(pair[0], Heard::Audio(phrases[index].clone()), "{index}");
+        assert_eq!(pair[1], Heard::Silence(250), "pause {index}");
+    }
+    // 28.8 s of speech and 15 s of silence: well inside what tinyasr queues.
+    assert_eq!(heard.iter().map(silence_of).sum::<u32>(), 15_000);
+
+    // Up to 21 pauses fit as they are (21 x 700 ms is less than 15 s).
+    let (mut pump, _) = pump_after(&[16; 21], true).await;
+    let heard = replayed(&mut pump);
+    let pauses: Vec<u32> = heard.iter().map(silence_of).filter(|ms| *ms > 0).collect();
+    assert_eq!(pauses, [ENDPOINT_SILENCE_MS; 21]);
+}
+
+fn silence_of(heard: &Heard) -> u32 {
+    match heard {
+        Heard::Silence(silence_ms) => *silence_ms,
+        Heard::Audio(_) => 0,
+    }
+}
+
+/// What the tinyasr model double was pushed: (samples, all zeros).
+type Pushes = Arc<Mutex<Vec<(usize, bool)>>>;
+
+/// A tinyasr model that processes nothing while it is held: everything the
+/// engine is fed stays queued, as with a model that is busy or slow.
+#[derive(Clone, Default)]
+struct StalledModel {
+    held: Arc<(Mutex<bool>, Condvar)>,
+    pushes: Pushes,
+}
+
+impl StalledModel {
+    fn set_held(&self, held: bool) {
+        *self.held.0.lock().unwrap() = held;
+        self.held.1.notify_all();
+    }
+}
+
+/// Lets the model go when the test ends, also when it fails.
+struct Unstall(StalledModel);
+
+impl Drop for Unstall {
+    fn drop(&mut self) {
+        self.0.set_held(false);
+    }
+}
+
+impl TinyBackend for StalledModel {
+    fn open(&mut self, _: &TinyFiles, lang: &str, _: usize) -> Result<String, Error> {
+        Ok(lang.to_owned())
+    }
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error> {
+        let mut held = self.held.0.lock().unwrap();
+        while *held {
+            held = self.held.1.wait(held).unwrap();
+        }
+        drop(held);
+        let zeros = pcm.iter().all(|sample| *sample == 0.0);
+        self.pushes.lock().unwrap().push((pcm.len(), zeros));
+        Ok(Vec::new())
+    }
+    fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
+        Ok(Vec::new())
+    }
+    fn close(&mut self) {}
+}
+
+fn tiny_engine(model: StalledModel, limits: TinyLimits) -> TinyAsrEngine {
+    let files = TinyFiles {
+        asr: "pack.tzf".into(),
+        vad: "vad.onnx".into(),
+        asr_sha256: None,
+        vad_sha256: None,
+    };
+    TinyAsrEngine::with_limits(model, files, 1, limits)
+}
+
+/// The same utterance replayed onto the real tinyasr engine with its
+/// production bounds, while the model has not processed a single sample.
+#[tokio::test]
+async fn ec_1_1_a_replay_with_sixty_pauses_does_not_fail_tinyasr_as_too_slow() {
+    let mut decisions = Vec::new();
+    for frames in SHORT_PHRASES {
+        decisions.extend(spoken(frames));
+        decisions.push(VadDecision::Endpoint);
+    }
+    let audio = vec![0.5_f32; decisions.len() * VAD_FRAME_SAMPLES];
+    // The live recognizer is not what this test is about: it may queue all.
+    let roomy = TinyLimits {
+        max_queued_audio: Duration::from_secs(3_600),
+        ..TinyLimits::default()
+    };
+    let live = tiny_engine(StalledModel::default(), roomy);
+    let mut pump = SessionPump::new(live, ScriptedGate { decisions });
+    let (tx, _live_events) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    pump.push_samples(&audio).unwrap();
+
+    let model = StalledModel::default();
+    model.set_held(true);
+    let unstall = Unstall(model.clone());
+    let (tx, _events) = mpsc::channel(4);
+    let mut successor = tiny_engine(model.clone(), TinyLimits::default());
+    successor.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    *pump.recognizer_mut() = successor;
+
+    let replayed = pump.replay_utterance();
+    assert_eq!(
+        replayed.as_ref().map_err(Error::code),
+        Ok(&()),
+        "{replayed:?}"
+    );
+    let queued = pump.recognizer_mut().queued_audio();
+    assert!(
+        queued <= Duration::from_secs(45),
+        "{queued:?} queued: no room is left for what is said next"
+    );
+    // 15 s said after the hand-over still fit while the model is stalled.
+    for _ in 0..500 {
+        pump.recognizer_mut()
+            .feed(&[0.5; VAD_FRAME_SAMPLES])
+            .expect("speech after the replay is accepted");
+    }
+
+    drop(unstall);
+    let finalized = pump.finalize_with_tail(&[]);
+    let finalized = tokio::time::timeout(Duration::from_secs(10), finalized).await;
+    finalized
+        .expect("the model works through the replay within 10 s")
+        .expect("the session finalizes");
+
+    // Between two phrases the model still hears zeros.
+    let pushes = model.pushes.lock().unwrap().clone();
+    let mut runs: Vec<(bool, usize)> = Vec::new();
+    for (samples, zeros) in pushes {
+        match runs.last_mut() {
+            Some((kind, total)) if *kind == zeros => *total += samples,
+            _ => runs.push((zeros, samples)),
+        }
+    }
+    let pauses: Vec<usize> = runs.iter().filter(|run| run.0).map(|run| run.1).collect();
+    assert_eq!(pauses, [250 * 16; 60], "sixty pauses of 250 ms");
+    let phrases: Vec<usize> = runs.iter().filter(|run| !run.0).map(|run| run.1).collect();
+    assert_eq!(phrases[..59], [16 * VAD_FRAME_SAMPLES; 59]);
 }
