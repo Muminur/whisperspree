@@ -1640,6 +1640,7 @@ fn fr_5_2_tinyasr_previews_reach_the_hud_while_listening() {
             (16_000, vec![partial("hello wor")]),
         ],
         on_finish: Some(vec![commit("hello world")]),
+        ..TinyScript::default()
     });
     let mut session = fixture.build();
     session.start().unwrap();
@@ -2177,9 +2178,7 @@ fn t3_19_a_tinyasr_model_that_dies_at_the_release_fails_the_stop_and_types_nothi
         world.speak(&speech("f2_long"));
         let stopped = session.stop();
         let log = lifecycle(world);
-        if world.count("Finalizing") == 1 {
-            assert_eq!(stopped.unwrap_err().code(), "ASR-LOAD", "{case}");
-        }
+        assert_eq!(stopped.unwrap_err().code(), "ASR-LOAD", "{case}");
         assert_eq!(world.count("failed ASR-LOAD"), 1, "{case}: {log:?}");
         assert_eq!(
             &log[log.len() - 3..],

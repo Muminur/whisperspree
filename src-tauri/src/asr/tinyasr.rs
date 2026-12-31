@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc as std_mpsc, Arc, Mutex, PoisonError,
+        mpsc as std_mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     time::Instant,
 };
@@ -63,8 +63,9 @@ pub trait TinyBackend: Send + 'static {
     /// Loads the model files and opens one session; returns the language code in use.
     fn open(&mut self, asr: &Path, vad: &Path, lang: &str, threads: usize)
         -> Result<String, Error>;
-    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent>;
-    fn finish(&mut self) -> Vec<TinyEvent>;
+    /// An error means the model is gone: the session then fails as a whole.
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error>;
+    fn finish(&mut self) -> Result<Vec<TinyEvent>, Error>;
     fn close(&mut self);
 }
 
@@ -87,7 +88,7 @@ enum Command {
     },
     Finish {
         generation: u64,
-        reply: oneshot::Sender<FinalTranscript>,
+        reply: oneshot::Sender<Result<FinalTranscript, Error>>,
     },
     /// Wakes the worker so it closes an aborted session.
     Aborted,
@@ -98,8 +99,7 @@ enum Command {
 /// the number and never waits for the model.
 pub struct TinyAsrEngine {
     commands: std_mpsc::Sender<Command>,
-    /// The generation that may still produce events.
-    live: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     generation: u64,
     files: TinyFiles,
     threads: usize,
@@ -110,10 +110,10 @@ impl TinyAsrEngine {
     /// ends when the engine is dropped; it is never joined.
     pub fn new(backend: impl TinyBackend, files: TinyFiles, threads: usize) -> Self {
         let (commands, queue) = std_mpsc::channel();
-        let live = Arc::new(AtomicU64::new(0));
+        let shared = Arc::new(Shared::default());
         let worker = Worker {
             backend: Box::new(backend),
-            live: Arc::clone(&live),
+            shared: Arc::clone(&shared),
             session: None,
         };
         let spawned = std::thread::Builder::new()
@@ -125,7 +125,7 @@ impl TinyAsrEngine {
         }
         Self {
             commands,
-            live,
+            shared,
             generation: 0,
             files,
             threads,
@@ -134,12 +134,20 @@ impl TinyAsrEngine {
 
     /// Ends the current generation and returns the next one.
     fn next_generation(&mut self) -> u64 {
-        self.generation = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.generation = self.shared.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.generation
     }
 
     fn send(&self, command: Command) -> Result<(), Error> {
         self.commands.send(command).map_err(|_| worker_stopped())
+    }
+
+    /// The reason the current session failed on the worker, if it did.
+    fn failure(&self) -> Result<(), Error> {
+        match &*self.shared.failed() {
+            Some((generation, error)) if *generation == self.generation => Err(error.clone()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -164,14 +172,22 @@ impl SpeechRecognizer for TinyAsrEngine {
     }
 
     fn feed(&mut self, pcm_16k_mono: &[f32]) -> Result<(), Error> {
+        self.failure()?;
         self.send(Command::Audio {
             generation: self.generation,
             samples: pcm_16k_mono.to_vec(),
         })
     }
 
+    /// A model that died while listening ends the session here: the session
+    /// loop calls this on every round.
+    async fn service(&mut self) -> Result<(), Error> {
+        self.failure()
+    }
+
     /// The voice gate drops silence; the model needs it to end a sentence.
     fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        self.failure()?;
         self.send(Command::Silence {
             generation: self.generation,
             samples: silence_ms as usize * SAMPLES_PER_MS,
@@ -184,9 +200,9 @@ impl SpeechRecognizer for TinyAsrEngine {
             generation: self.generation,
             reply,
         })?;
-        finished
-            .await
-            .map_err(|_| Error::AsrLoad("tinyasr session ended before it was finalized".into()))
+        finished.await.map_err(|_| {
+            Error::AsrLoad("tinyasr session ended before it was finalized".into())
+        })?
     }
 
     async fn abort(&mut self) {
@@ -206,6 +222,21 @@ fn session_language(configured: Option<&str>) -> String {
     bare.to_lowercase()
 }
 
+/// What the engine and its worker both see.
+#[derive(Default)]
+struct Shared {
+    /// The generation that may still produce events.
+    live: AtomicU64,
+    /// The session whose model died, with the reason.
+    failed: Mutex<Option<(u64, Error)>>,
+}
+
+impl Shared {
+    fn failed(&self) -> MutexGuard<'_, Option<(u64, Error)>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 struct Segment {
     text: String,
     words: Vec<WordTiming>,
@@ -223,7 +254,7 @@ impl Segment {
 /// The worker's side of one started session.
 struct Session {
     generation: u64,
-    live: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     events: mpsc::Sender<AsrEvent>,
     language: String,
     segments: Vec<Segment>,
@@ -234,7 +265,7 @@ struct Session {
 impl Session {
     /// False once the engine aborted or restarted: nothing may be sent anymore.
     fn is_live(&self) -> bool {
-        self.live.load(Ordering::SeqCst) == self.generation
+        self.shared.live.load(Ordering::SeqCst) == self.generation
     }
 
     fn apply(&mut self, events: Vec<TinyEvent>) {
@@ -296,7 +327,7 @@ fn current(session: &mut Option<Session>, generation: u64) -> Option<&mut Sessio
 
 struct Worker {
     backend: Box<dyn TinyBackend>,
-    live: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     session: Option<Session>,
 }
 
@@ -336,8 +367,8 @@ impl Worker {
                     }
                 }
                 Command::Finish { generation, reply } => {
-                    if let Some(transcript) = self.finish(generation) {
-                        let _ = reply.send(transcript);
+                    if let Some(finished) = self.finish(generation) {
+                        let _ = reply.send(finished);
                     }
                 }
                 Command::Aborted => {}
@@ -370,7 +401,7 @@ impl Worker {
         );
         self.session = Some(Session {
             generation,
-            live: Arc::clone(&self.live),
+            shared: Arc::clone(&self.shared),
             events,
             language,
             segments: Vec::new(),
@@ -380,30 +411,53 @@ impl Worker {
         Ok(())
     }
 
-    /// Pushes `samples` in slices. False once the session is gone or aborted;
-    /// what the model returns after an abort is dropped.
+    /// Pushes `samples` in slices. False once the session is gone, aborted or
+    /// failed; what the model returns after an abort is dropped.
     fn push(&mut self, generation: u64, samples: &[f32]) -> bool {
         for slice in samples.chunks(MAX_SLICE_SAMPLES) {
             let Some(session) = current(&mut self.session, generation) else {
                 return false;
             };
-            let events = self.backend.push(slice);
+            let pushed = self.backend.push(slice);
             if !session.is_live() {
                 return false;
             }
-            session.samples += slice.len();
-            session.apply(events);
+            match pushed {
+                Ok(events) => {
+                    session.samples += slice.len();
+                    session.apply(events);
+                }
+                Err(error) => {
+                    self.fail(generation, error);
+                    return false;
+                }
+            }
         }
         true
     }
 
-    fn finish(&mut self, generation: u64) -> Option<FinalTranscript> {
-        let session = current(&mut self.session, generation)?;
+    /// `None` when there is no such session to answer for: the caller then
+    /// learns that from the dropped reply.
+    fn finish(&mut self, generation: u64) -> Option<Result<FinalTranscript, Error>> {
+        let Some(session) = current(&mut self.session, generation) else {
+            // A session that failed earlier ends with its own error.
+            return match &*self.shared.failed() {
+                Some((failed, error)) if *failed == generation => Some(Err(error.clone())),
+                _ => None,
+            };
+        };
         let started = Instant::now();
-        let events = self.backend.finish();
+        let finished = self.backend.finish();
         if !session.is_live() {
             return None;
         }
+        let events = match finished {
+            Ok(events) => events,
+            Err(error) => {
+                self.fail(generation, error.clone());
+                return Some(Err(error));
+            }
+        };
         session.apply(events);
         let transcript = session.transcript();
         // §12 P-3: counts and durations only, never text.
@@ -416,7 +470,15 @@ impl Worker {
             "tinyasr session finished"
         );
         self.close();
-        Some(transcript)
+        Some(Ok(transcript))
+    }
+
+    /// The model is gone: the session ends here and every later call of the
+    /// engine reports `error`. What was committed so far is not a transcript.
+    fn fail(&mut self, generation: u64, error: Error) {
+        tracing::warn!(code = error.code(), "tinyasr session failed");
+        *self.shared.failed() = Some((generation, error));
+        self.close();
     }
 
     fn close(&mut self) {
@@ -505,9 +567,10 @@ impl RealBackend {
         }
     }
 
-    /// Sends one call to the model thread and waits for its answer. `None`
-    /// when no session is open or the thread is gone.
-    fn ask<T>(&mut self, call: impl FnOnce(std_mpsc::Sender<T>) -> Call) -> Option<T> {
+    /// Sends one call to the model thread and waits for its answer. An error
+    /// when no session is open or the thread is gone, for instance after a
+    /// panic in the model library; the next call then starts a new thread.
+    fn ask<T>(&mut self, call: impl FnOnce(std_mpsc::Sender<T>) -> Call) -> Result<T, Error> {
         let models = &self.models;
         let calls = self.calls.get_or_insert_with(|| {
             let (calls, queue) = std_mpsc::channel();
@@ -518,8 +581,11 @@ impl RealBackend {
             calls
         });
         let (reply, answer) = std_mpsc::channel();
-        calls.send(call(reply)).ok()?;
-        answer.recv().ok()
+        let sent = calls.send(call(reply)).is_ok();
+        if !sent {
+            self.calls = None;
+        }
+        answer.recv().map_err(|_| model_stopped())
     }
 }
 
@@ -542,16 +608,15 @@ impl TinyBackend for RealBackend {
             threads,
             reply,
         })
-        .unwrap_or_else(|| Err(Error::AsrLoad("tinyasr model thread stopped".into())))
+        .unwrap_or_else(Err)
     }
 
-    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent> {
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error> {
         self.ask(|reply| Call::Push(pcm.to_vec(), reply))
-            .unwrap_or_default()
     }
 
-    fn finish(&mut self) -> Vec<TinyEvent> {
-        self.ask(Call::Finish).unwrap_or_default()
+    fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
+        self.ask(Call::Finish)
     }
 
     fn close(&mut self) {
@@ -561,12 +626,18 @@ impl TinyBackend for RealBackend {
     }
 }
 
+/// No session is open, or the model thread ended (it does when the model
+/// library panics). Never "no events": that would end a dictation as silence.
+fn model_stopped() -> Error {
+    Error::AsrLoad("the tinyasr model stopped".into())
+}
+
 /// The model thread: one session at a time, borrowing the models held here.
 fn serve_models(cache: &ModelCache, queue: &std_mpsc::Receiver<Call>) {
     let mut next = queue.recv().ok();
     while let Some(call) = next.take() {
         // Without an open session only `Open` means anything; the other calls
-        // drop their reply channel, which the caller reads as "no events".
+        // drop their reply channel, which the caller reads as a failed model.
         if let Call::Open {
             files,
             lang,
