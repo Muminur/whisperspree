@@ -15,6 +15,12 @@ export interface IpcMock {
   invoked: Array<{ cmd: string; args: unknown }>;
   /** The next `download_model` fails in the background with `app:error`. */
   failNextDownload: () => void;
+  /**
+   * Downloads stand still from now on, the running ones included. A reload
+   * of the page sets them going again, so a spec can reload mid-download
+   * without racing the 750 ms a download takes.
+   */
+  pauseDownloads: () => void;
 }
 
 // A download sends a progress event per tick, the last one with every byte,
@@ -23,6 +29,21 @@ export interface IpcMock {
 const DOWNLOAD_TICK_MS = 150;
 const DOWNLOAD_TICKS = 4;
 const DOWNLOAD_FAILS_AT_TICK = 3;
+
+// The backend outlives a window; the adapter lives in the page. So that a
+// reloaded page finds its download still running, the running downloads are
+// kept for the tab: { [id]: { tick, fails } }. Installed models are not kept.
+const RUNNING_DOWNLOADS_KEY = "ipc.mock.downloads";
+type RunningDownloads = Record<string, { tick: number; fails: boolean }>;
+
+function readRunningDownloads(): RunningDownloads {
+  try {
+    return (JSON.parse(window.sessionStorage.getItem(RUNNING_DOWNLOADS_KEY) ?? "{}") ?? {}) as RunningDownloads;
+  } catch {
+    // Not what this adapter wrote: nothing was running.
+    return {};
+  }
+}
 
 // The shipped manifest as `list_models` answers it; nothing is installed. The
 // pack size includes the voice detector it requires.
@@ -34,8 +55,17 @@ const initialModels = (): ModelInfo[] => [
     installed: false,
     engine: "tinyasr",
     languages: ["en", "es", "it", "pt"],
+    downloading: false,
   },
-  { id: "small", label: "Small", sizeBytes: 487_601_967, installed: false, engine: "whisper", languages: [] },
+  {
+    id: "small",
+    label: "Small",
+    sizeBytes: 487_601_967,
+    installed: false,
+    engine: "whisper",
+    languages: [],
+    downloading: false,
+  },
   {
     id: "large-v3-turbo",
     label: "Large v3 Turbo",
@@ -43,6 +73,7 @@ const initialModels = (): ModelInfo[] => [
     installed: false,
     engine: "whisper",
     languages: [],
+    downloading: false,
   },
 ];
 
@@ -112,8 +143,15 @@ export function installIpcMock(): IpcMock {
   // Model and settings state lives as long as the page.
   const models = initialModels();
   let settings = defaultSettings();
-  const downloads = new Map<string, number>();
+  // Every download the backend has, by model id, with the timer that drives
+  // it. One taken over from before a reload has none until the page first
+  // lists the models: a window must be able to find it running.
+  const downloads = new Map<string, number | undefined>();
+  const running = readRunningDownloads();
   let failNextDownload = false;
+  let paused = false;
+  const saveRunning = () =>
+    window.sessionStorage.setItem(RUNNING_DOWNLOADS_KEY, JSON.stringify(running));
 
   const emit = (event: string, payload: unknown) => {
     for (const subscription of subscribersOf(event)) subscription.deliver(payload);
@@ -127,15 +165,20 @@ export function installIpcMock(): IpcMock {
   const stopDownload = (id: string) => {
     window.clearInterval(downloads.get(id));
     downloads.delete(id);
+    delete running[id];
+    saveRunning();
   };
-  const startDownload = (model: ModelInfo, fails: boolean) => {
-    stopDownload(model.id);
+  /** Set the download of `model` going from where `running` has it. */
+  const runDownload = (model: ModelInfo) => {
     const { id, sizeBytes: total } = model;
-    let tick = 0;
+    const { fails } = running[id]!;
+    let { tick } = running[id]!;
     downloads.set(
       id,
-      window.setInterval(() => {
+      paused ? undefined : window.setInterval(() => {
         tick += 1;
+        running[id] = { tick, fails };
+        saveRunning();
         if (fails && tick === DOWNLOAD_FAILS_AT_TICK) {
           stopDownload(id);
           emit("app:error", { code: "ASR-LOAD", message: `ipc.mock: download of ${id} failed`, recoverable: true });
@@ -147,6 +190,25 @@ export function installIpcMock(): IpcMock {
         }
       }, DOWNLOAD_TICK_MS),
     );
+  };
+  const startDownload = (model: ModelInfo, fails: boolean) => {
+    // Like the backend: one download of a model at a time.
+    if (downloads.has(model.id)) {
+      throw { code: "ASR-LOAD", message: `ipc.mock: model download already active: ${model.id}` };
+    }
+    running[model.id] = { tick: 0, fails };
+    saveRunning();
+    runDownload(model);
+  };
+  // What was running before a reload is running still, but stands still.
+  for (const id of Object.keys(running)) {
+    if (models.some((model) => model.id === id)) downloads.set(id, undefined);
+    else delete running[id];
+  }
+  const resumeDownloads = () => {
+    for (const [id, timer] of downloads) {
+      if (timer === undefined && !paused) runDownload(models.find((model) => model.id === id)!);
+    }
   };
 
   const label =
@@ -202,8 +264,11 @@ export function installIpcMock(): IpcMock {
           snapshot = { ...snapshot, [kind]: "granted" };
           return null;
         }
-        case "list_models":
-          return models.map((model) => ({ ...model }));
+        case "list_models": {
+          const listed = models.map((model) => ({ ...model, downloading: downloads.has(model.id) }));
+          resumeDownloads();
+          return listed;
+        }
         case "download_model":
           startDownload(modelById(id), failNextDownload);
           failNextDownload = false;
@@ -231,6 +296,13 @@ export function installIpcMock(): IpcMock {
     emit,
     failNextDownload: () => {
       failNextDownload = true;
+    },
+    pauseDownloads: () => {
+      paused = true;
+      for (const [id, timer] of downloads) {
+        window.clearInterval(timer);
+        downloads.set(id, undefined);
+      }
     },
   };
   return w.__TAURI_MOCK__;

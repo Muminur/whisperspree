@@ -658,6 +658,27 @@ describe("Models panel and a download it did not start (FR-1.2 / T3.19)", () => 
     expect(within(pack).queryByRole("progressbar")).toBeNull();
   });
 
+  it("fr_1_2_a_failed_download_that_another_window_restarted_is_adopted_on_the_next_listing", async () => {
+    const { backend, emit } = renderModels([PACK, installed(WHISPER_SMALL)]);
+    const pack = await startDownload(PACK);
+    await emit("app:error", {
+      code: "ASR-LOAD",
+      message: "checksum mismatch",
+      recoverable: true,
+    });
+    expect(within(pack).getByRole("alert")).toBeInTheDocument();
+
+    // Another window retries it; this panel lists again after a delete.
+    backend.setDownloading(PACK.id, true);
+    const small = await row(WHISPER_SMALL);
+    fireEvent.click(button(small, `Delete ${WHISPER_SMALL.label}`));
+    fireEvent.click(button(small, "Confirm delete"));
+
+    await waitFor(() => expect(bar(pack, PACK)).toBeInTheDocument());
+    expect(within(pack).queryByRole("alert")).toBeNull();
+    expect(pack).toHaveTextContent("Downloading…");
+  });
+
   it("fr_1_2_a_refused_download_still_fails_when_the_list_cannot_be_read", async () => {
     const { backend } = renderModels();
     const pack = await row(PACK);

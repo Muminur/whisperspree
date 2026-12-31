@@ -92,6 +92,8 @@ export interface ModelInfo {
   path?: string;
   engine: "whisper" | "tinyasr";
   languages: string[];
+  /** A download of this model is running, started from any window. */
+  downloading: boolean;
 }
 
 export interface InjectionTestResult {

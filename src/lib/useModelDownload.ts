@@ -6,11 +6,18 @@
 //   - Progress arrives as `model:download:progress` { id, received, total }.
 //   - There is no completion event. `received >= total` only means the bytes
 //     arrived; verification and unpacking follow. A model is installed when
-//     `list_models` says so, so from then on the list is re-read every
-//     `recheckMs` until it does.
+//     `list_models` says so.
 //   - A background failure is `app:error` with code "ASR-LOAD" and no model
 //     id. Only one download runs at a time here, so that code fails the active
 //     download; with none running it is somebody else's error.
+//   - `list_models` says `downloading: true` for a model whose download
+//     runs, whichever window started it; no command lists downloads. A window
+//     that opens meanwhile adopts the download from there, and so does one
+//     whose `download_model` was refused because the download runs already.
+//
+// While the backend is known to have the download, the list is re-read every
+// `recheckMs`. That is how the end is seen: installed is success; neither
+// installed nor downloading means the task is gone.
 
 import { listen, type Event } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -32,8 +39,13 @@ export interface ModelDownloadOptions {
   download?: (id: string) => Promise<void>;
   cancel?: (id: string) => Promise<void>;
   eventListener?: typeof listen;
-  /** How often the list is re-read while a finished download is verified. */
+  /** How often the list is re-read while a download runs. */
   recheckMs?: number;
+  /**
+   * How long rechecks may go unanswered (the list cannot be read) before the
+   * download counts as failed. An answered recheck starts it again.
+   */
+  recheckLimitMs?: number;
 }
 
 /** A failure, by its code only. */
@@ -43,12 +55,22 @@ export interface Failure {
 
 export interface ActiveDownload {
   id: string;
-  /** 0..100. */
-  percent: number;
+  /**
+   * 0..100; null for an adopted download until its next progress event, as
+   * nothing tells how far it is.
+   */
+  percent: number | null;
   /** Every byte arrived; waiting for the backend to report the model. */
   finishing: boolean;
   /** Set when a cancel request was refused; the download is still running. */
   cancelError: Failure | null;
+  /**
+   * The backend has the download: `download_model` accepted it, or the list
+   * reported it. Before that a recheck could not tell it from one that ended.
+   */
+  confirmed: boolean;
+  /** A cancel request is on its way; the backend already stopped reporting it. */
+  cancelling: boolean;
 }
 
 interface DownloadState {
@@ -71,12 +93,29 @@ export interface ModelDownloads extends DownloadState {
 
 const INITIAL: DownloadState = { models: null, listError: null, active: null, failed: null };
 
+/** Rechecks in a row that find the download gone before it counts as ended. */
+const MISSING_RECHECKS = 2;
+
+/** A download this window did not start, or cannot tell the progress of. */
+const adopted = (id: string): ActiveDownload => ({
+  id,
+  percent: null,
+  finishing: false,
+  cancelError: null,
+  confirmed: true,
+  cancelling: false,
+});
+
+const sameModels = (left: readonly ModelInfo[] | null, right: readonly ModelInfo[]) =>
+  left !== null && JSON.stringify(left) === JSON.stringify(right);
+
 export function useModelDownload({
   list = listModels,
   download = downloadModel,
   cancel = cancelDownload,
   eventListener = listen,
   recheckMs = 500,
+  recheckLimitMs = 120_000,
 }: ModelDownloadOptions = {}): ModelDownloads {
   const [state, setState] = useState(INITIAL);
   // Event handlers and promise callbacks outlive the render that made them and
@@ -108,13 +147,40 @@ export function useModelDownload({
     [update],
   );
 
+  /**
+   * Take a fresh listing: an installed model ends its download, and a model
+   * the backend is downloading becomes the active download when none is.
+   */
+  const absorb = useCallback(
+    (listed: readonly ModelInfo[]) => {
+      const { active, failed, models: known, listError } = current.current;
+      const models = speechModels(listed);
+      const patch: Partial<DownloadState> = {};
+      if (!sameModels(known, models)) patch.models = models;
+      if (listError) patch.listError = null;
+      if (active) {
+        if (models.some((model) => model.id === active.id && model.installed)) patch.active = null;
+      } else {
+        // An installed model whose task is still winding down is not running.
+        const running = models.find((model) => model.downloading && !model.installed);
+        if (running) {
+          patch.active = adopted(running.id);
+          if (failed?.id === running.id) patch.failed = null;
+        }
+      }
+      if (Object.keys(patch).length > 0) update(patch);
+      return models;
+    },
+    [update],
+  );
+
   const reload = useCallback(
     () =>
       list().then(
-        (listed) => update({ models: speechModels(listed), listError: null }),
+        (listed) => void absorb(listed),
         (error: unknown) => update({ listError: { code: errorCode(error) } }),
       ),
-    [list, update],
+    [absorb, list, update],
   );
 
   useEffect(() => {
@@ -156,24 +222,43 @@ export function useModelDownload({
     // Listener identity is deliberately a dependency: test adapters may change.
   }, [eventListener, whileActive]);
 
-  // While a download is finishing, ask the backend whether the model is there.
-  const finishingId = state.active?.finishing ? state.active.id : null;
+  // While the backend has the download, ask it how the download stands. A
+  // cancel in flight is left alone: the backend no longer reports a download
+  // it is cleaning up after.
+  const { active } = state;
+  const watchedId =
+    active && !active.cancelling && (active.confirmed || active.finishing) ? active.id : null;
   useEffect(() => {
-    if (finishingId === null) return;
+    if (watchedId === null) return;
     let waiting = true;
     let timer: number | undefined;
+    let unanswered = 0;
+    let missing = 0;
+    // Ended without `app:error`: there is no code to show.
+    const fail = () => whileActive(watchedId, () => ({ active: null, failed: { id: watchedId, code: null } }));
     const check = () => {
       void list()
-        // A recheck that fails is simply tried again.
-        .then(speechModels, () => null)
-        .then((models) => {
+        // A recheck that fails is tried again, up to the limit.
+        .then(
+          (listed) => listed,
+          () => null,
+        )
+        .then((listed) => {
+          // An answer from before a cancel or a failure says nothing now.
           if (!waiting) return;
-          if (models?.some((model) => model.id === finishingId && model.installed)) {
-            // One update: the row never shows as both installed and downloading.
-            update({ models, active: null });
-            return;
+          if (listed === null) {
+            unanswered += 1;
+            if (unanswered * recheckMs >= recheckLimitMs) return fail();
+          } else {
+            unanswered = 0;
+            const model = absorb(listed).find(({ id }) => id === watchedId);
+            // `absorb` has ended the download already.
+            if (model?.installed) return;
+            // The backend lets go of a failed download just before it reports
+            // the failure, so the first miss waits for that `app:error`.
+            missing = model?.downloading ? 0 : missing + 1;
+            if (missing >= MISSING_RECHECKS) return fail();
           }
-          if (models) update({ models });
           timer = window.setTimeout(check, recheckMs);
         });
     };
@@ -182,32 +267,53 @@ export function useModelDownload({
       waiting = false;
       window.clearTimeout(timer);
     };
-  }, [finishingId, list, recheckMs, update]);
+  }, [absorb, list, recheckLimitMs, recheckMs, watchedId, whileActive]);
 
   const start = useCallback(
     (id: string) => {
       if (current.current.active) return;
-      update({ active: { id, percent: 0, finishing: false, cancelError: null }, failed: null });
-      download(id).catch((error: unknown) => {
-        whileActive(id, () => ({ active: null, failed: { id, code: errorCode(error) } }));
+      update({
+        active: { id, percent: 0, finishing: false, cancelError: null, confirmed: false, cancelling: false },
+        failed: null,
       });
+      download(id).then(
+        () => whileActive(id, (running) => ({ active: { ...running, confirmed: true } })),
+        (error: unknown) => {
+          // Refused. The download may run already, started from another
+          // window after this one read the list: the list tells.
+          void list()
+            .then(speechModels, () => null)
+            .then((models) => {
+              const model = models?.find((candidate) => candidate.id === id);
+              whileActive(id, () => {
+                if (model?.installed) return { models: models!, active: null };
+                if (model?.downloading) return { models: models!, active: adopted(id) };
+                return { active: null, failed: { id, code: errorCode(error) } };
+              });
+            });
+        },
+      );
     },
-    [download, update, whileActive],
+    [download, list, update, whileActive],
   );
 
   const cancelActive = useCallback(
     (id: string) => {
-      whileActive(id, (running) => ({ active: { ...running, cancelError: null } }));
-      cancel(id).then(
-        () => whileActive(id, () => ({ active: null })),
-        (error: unknown) => {
-          whileActive(id, (running) => ({
-            active: { ...running, cancelError: { code: errorCode(error) } },
-          }));
-        },
-      );
+      whileActive(id, (running) => ({ active: { ...running, cancelError: null, cancelling: true } }));
+      cancel(id)
+        .then(
+          () => whileActive(id, () => ({ active: null })),
+          (error: unknown) => {
+            whileActive(id, (running) => ({
+              active: { ...running, cancelling: false, cancelError: { code: errorCode(error) } },
+            }));
+          },
+        )
+        // A cancel can lose to the final rename: the model is installed then,
+        // whatever the cancel answered. A listing that fails changes nothing.
+        .then(() => list().then(absorb, () => undefined));
     },
-    [cancel, whileActive],
+    [absorb, cancel, list, whileActive],
   );
 
   return { ...state, reload, start, cancel: cancelActive };

@@ -168,8 +168,11 @@ export function Settings({ get = getSettings, save = updateSettings }: {
 }
 
 /**
- * TinyASR only understands the languages of an installed pack, and dictation
- * fails rather than fall back to another language: say so before it does.
+ * TinyASR only understands the languages of an installed pack and is never
+ * opened in another language. Without a pack for the chosen language the
+ * session runs on the configured Whisper model when that one is installed
+ * (asr/engines.rs `installed_local_files`), and otherwise does not start
+ * (ASR-NOMODEL): say so before it happens.
  */
 function LanguagePackNote({ language, downloads }: { language: string; downloads: ModelDownloads }) {
   const { models, active } = downloads;
@@ -180,12 +183,19 @@ function LanguagePackNote({ language, downloads }: { language: string; downloads
   if (packFor(models.filter((model) => model.installed), code)) return null;
   const pack = packFor(models, code);
   const name = languageName(code);
+  // True whichever of the two happens; which Whisper model is installed is
+  // not this note's to work out.
+  const meanwhile =
+    "dictation falls back to the configured Whisper model if that is installed, and otherwise does not start.";
 
   return (
     <div role="note" aria-label="Language pack" className="flex items-center gap-3 rounded-lg border p-3 text-sm">
       {pack ? (
         <>
-          <p>{name} dictation needs a TinyASR language pack, which must be downloaded first.</p>
+          <p>
+            {name} dictation with TinyASR needs a language pack, which must be downloaded first. Until then{" "}
+            {meanwhile}
+          </p>
           {active?.id !== pack.id && (
             <button
               type="button"
@@ -198,7 +208,10 @@ function LanguagePackNote({ language, downloads }: { language: string; downloads
           )}
         </>
       ) : (
-        <p>There is no TinyASR language pack for {name}. Choose another language, or use the Whisper engine.</p>
+        <p>
+          There is no TinyASR language pack for {name}: {meanwhile} Choose another language, or use the Whisper
+          engine.
+        </p>
       )}
     </div>
   );

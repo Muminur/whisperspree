@@ -99,6 +99,8 @@ describe("IPC mock model and settings commands (E2E-2 / T3.19)", () => {
     (await listModels()).find((model) => model.id === id)!.downloading;
   /** What a page reload does to the adapter: a new one over the same tab. */
   const reloadPage = () => {
+    // The old page's timers die with it.
+    vi.clearAllTimers();
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     Reflect.deleteProperty(window, "__TAURI_MOCK__");
     return installIpcMock();
@@ -343,25 +345,37 @@ describe("IPC mock model and settings commands (E2E-2 / T3.19)", () => {
   it("e2e_2_paused_downloads_send_nothing_until_the_page_is_reloaded", async () => {
     const mock = installIpcMock();
     const { progress } = await recordEvents();
-    const { id } = await pack();
+    const models = await listModels();
+    const { id } = models.find((model) => model.engine === "tinyasr")!;
+    const whisper = models.find((model) => model.engine === "whisper")!;
+    // One that is running already, one that starts afterwards.
+    await invoke("download_model", { id: whisper.id });
+    await vi.advanceTimersByTimeAsync(299);
+    const sent = progress.length;
+    expect(sent).toBeGreaterThanOrEqual(1);
     mock.pauseDownloads();
 
     await invoke("download_model", { id });
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(progress).toEqual([]);
-    expect(await isDownloading(id)).toBe(true);
-    expect(await isInstalled(id)).toBe(false);
+    expect(progress).toHaveLength(sent);
+    for (const model of [id, whisper.id]) {
+      expect(await isDownloading(model)).toBe(true);
+      expect(await isInstalled(model)).toBe(false);
+    }
 
     reloadPage();
     expect(await isDownloading(id)).toBe(true);
     await vi.advanceTimersByTimeAsync(1_500);
     expect(await isInstalled(id)).toBe(true);
+    expect(await isInstalled(whisper.id)).toBe(true);
   });
 
   it("e2e_2_unreadable_saved_downloads_are_ignored", async () => {
-    window.sessionStorage.setItem("ipc.mock.downloads", "not json");
-    installIpcMock();
-    expect((await listModels()).some((model) => model.downloading)).toBe(false);
+    for (const saved of ["not json", "null"]) {
+      window.sessionStorage.setItem("ipc.mock.downloads", saved);
+      reloadPage();
+      expect((await listModels()).some((model) => model.downloading)).toBe(false);
+    }
 
     window.sessionStorage.setItem(
       "ipc.mock.downloads",

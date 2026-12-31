@@ -1,7 +1,7 @@
 // T3.19 — speech-model management panel (FR-1.2): what is installed, explicit
 // downloads with progress, cancel and delete. Nothing downloads on its own.
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { deleteModel, type ModelInfo } from "../../lib/ipc";
 import {
@@ -113,8 +113,41 @@ function ModelRow({
   const download = downloads.active?.id === id ? downloads.active : null;
   const failed = downloads.failed?.id === id ? downloads.failed : null;
 
+  // The delete confirmation swaps the buttons under the keyboard: Delete goes
+  // when it opens, its own buttons go when it closes, and a delete that went
+  // through replaces Delete with Download. Focus follows each swap.
+  const rowRef = useRef<HTMLLIElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  /** The one button the row offers outside the confirmation. */
+  const actionRef = useRef<HTMLButtonElement>(null);
+  const focusOwed = useRef<"confirm" | "action" | "afterDelete" | null>(null);
+  useEffect(() => {
+    const owed = focusOwed.current;
+    if (owed === null) return;
+    if (owed === "confirm") {
+      confirmRef.current?.focus();
+      focusOwed.current = null;
+      return;
+    }
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body) {
+      // The focused button is gone. A disabled one cannot take the focus.
+      const action = actionRef.current;
+      (action && !action.disabled ? action : rowRef.current)?.focus();
+    } else if (!rowRef.current?.contains(focused)) {
+      // The user has moved on; leave the focus there.
+      focusOwed.current = null;
+    }
+    // A delete swaps the buttons once more when it settles.
+    if (owed === "action" || !model.installed || deleteError) focusOwed.current = null;
+  });
+  const moveFocus = (to: NonNullable<typeof focusOwed.current>, then: () => void) => () => {
+    focusOwed.current = to;
+    then();
+  };
+
   return (
-    <li aria-label={label} className="space-y-2 rounded-lg border p-3">
+    <li ref={rowRef} tabIndex={-1} aria-label={label} className="space-y-2 rounded-lg border p-3">
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="flex items-center gap-2 font-medium">
@@ -129,16 +162,19 @@ function ModelRow({
         <div className="flex flex-none items-center gap-2">
           <span className="text-xs">{model.installed ? "Installed" : "Not installed"}</span>
           {download ? (
-            <button type="button" className={BUTTON} onClick={() => downloads.cancel(id)}>
+            <button ref={actionRef} type="button" className={BUTTON} onClick={() => downloads.cancel(id)}>
               Cancel download of {label}
             </button>
           ) : model.installed ? (
             !confirming && (
-              <button type="button" className={BUTTON} onClick={onAskDelete}>Delete {label}</button>
+              <button ref={actionRef} type="button" className={BUTTON} onClick={moveFocus("confirm", onAskDelete)}>
+                Delete {label}
+              </button>
             )
           ) : (
             // One download at a time: a failure event names no model.
             <button
+              ref={actionRef}
               type="button"
               className={BUTTON}
               disabled={downloads.active !== null}
@@ -157,8 +193,10 @@ function ModelRow({
       {confirming && (
         <div className="flex items-center gap-2 text-xs">
           <span>Delete {label}?</span>
-          <button type="button" className={BUTTON} onClick={onConfirmDelete}>Confirm delete</button>
-          <button type="button" className={BUTTON} onClick={onKeep}>Keep model</button>
+          <button ref={confirmRef} type="button" className={BUTTON} onClick={moveFocus("afterDelete", onConfirmDelete)}>
+            Confirm delete
+          </button>
+          <button type="button" className={BUTTON} onClick={moveFocus("action", onKeep)}>Keep model</button>
         </div>
       )}
       {deleteError && <p role="alert" className="text-xs text-red-400">{withCode("Delete failed", deleteError.code)}</p>}
