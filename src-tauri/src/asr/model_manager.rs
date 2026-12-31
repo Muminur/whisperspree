@@ -2152,4 +2152,239 @@ mod tests {
         ]))
         .expect("requiring another entry is valid");
     }
+
+    // -----------------------------------------------------------------------
+    // Progress of a download that fetches more than one entry. The settings
+    // and onboarding screens draw one bar per download: every event must
+    // carry the id that was asked for and the same `total`.
+    // -----------------------------------------------------------------------
+
+    const EMBEDDED_PACK: &str = "en-es-it-pt";
+    const EMBEDDED_PACK_BYTES: u64 = 32_201_841;
+    const EMBEDDED_VAD_BYTES: u64 = 1_936_861;
+
+    /// What the server does for one entry of a plan: the Content-Length it
+    /// announces (`None` when it announces none) and the bytes it sends.
+    struct Served {
+        content_length: Option<u64>,
+        sent: u64,
+    }
+
+    impl Served {
+        /// A server that sends exactly the size in the manifest.
+        fn as_announced(bytes: u64) -> Self {
+            Self {
+                content_length: Some(bytes),
+                sent: bytes,
+            }
+        }
+    }
+
+    /// The events `download(id, ..)` reports for the current plan of `id`:
+    /// each entry's own progress, as `install_from_stream` reports it in four
+    /// chunks, mapped through `overall_progress` with the bytes received
+    /// before it and the manifest sizes still to come after it.
+    fn reported_progress(
+        manager: &ModelManager,
+        id: &str,
+        served: &[Served],
+    ) -> Vec<DownloadProgress> {
+        let plan = manager.download_plan(id).unwrap();
+        assert_eq!(plan.len(), served.len(), "one server answer per entry");
+        let sizes: Vec<u64> = plan
+            .iter()
+            .map(|entry| manager.model(entry).unwrap().approx_bytes)
+            .collect();
+        let mut events = Vec::new();
+        let mut before = 0_u64;
+        for (index, (entry, answer)) in plan.iter().zip(served).enumerate() {
+            let after: u64 = sizes[index + 1..].iter().sum();
+            let total = answer.content_length.unwrap_or(sizes[index]);
+            for quarter in 1..=4 {
+                let own = DownloadProgress {
+                    id: entry.clone(),
+                    received: answer.sent * quarter / 4,
+                    total,
+                };
+                events.push(overall_progress(id, before, after, own));
+            }
+            before += answer.sent;
+        }
+        events
+    }
+
+    fn embedded_manager() -> (tempfile::TempDir, ModelManager) {
+        let temp = tempfile::tempdir().expect("real model directory");
+        let manager = ModelManager::from_manifest_json(temp.path(), EMBEDDED_MANIFEST)
+            .expect("the embedded manifest is valid");
+        (temp, manager)
+    }
+
+    fn assert_received_never_decreases(events: &[DownloadProgress]) {
+        for pair in events.windows(2) {
+            assert!(
+                pair[0].received <= pair[1].received,
+                "received went backwards: {} then {}",
+                pair[0].received,
+                pair[1].received
+            );
+        }
+    }
+
+    #[test]
+    fn fr_1_2_pack_progress_with_a_missing_vad_has_one_total_of_vad_plus_pack_under_the_pack_id() {
+        let (_temp, manager) = embedded_manager();
+        assert_eq!(
+            manager.download_plan(EMBEDDED_PACK).unwrap(),
+            ["silero-vad", EMBEDDED_PACK]
+        );
+        let events = reported_progress(
+            &manager,
+            EMBEDDED_PACK,
+            &[
+                Served::as_announced(EMBEDDED_VAD_BYTES),
+                Served::as_announced(EMBEDDED_PACK_BYTES),
+            ],
+        );
+
+        let whole = EMBEDDED_VAD_BYTES + EMBEDDED_PACK_BYTES;
+        assert_eq!(events.len(), 8);
+        for event in &events {
+            assert_eq!(
+                event.id, EMBEDDED_PACK,
+                "the VAD file is fetched under the id of the pack that was asked for"
+            );
+            assert_eq!(
+                event.total, whole,
+                "one total from the first event to the last: {event:?}"
+            );
+        }
+        assert_received_never_decreases(&events);
+        assert!(events[0].received > 0);
+        assert_eq!(
+            events[3].received, EMBEDDED_VAD_BYTES,
+            "the VAD entry ends where the pack entry starts"
+        );
+        assert!(events[4].received > EMBEDDED_VAD_BYTES);
+        assert_eq!(events[7].received, whole, "the bar ends full");
+        // It is the size the model list shows for the pack.
+        let listed = manager.list_models().unwrap();
+        let pack = listed.iter().find(|model| model.id == EMBEDDED_PACK);
+        assert_eq!(pack.map(|model| model.size_bytes), Some(whole));
+    }
+
+    #[test]
+    fn fr_1_2_pack_progress_with_the_vad_installed_has_a_total_of_the_pack_only() {
+        let (temp, manager) = embedded_manager();
+        fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
+        assert_eq!(
+            manager.download_plan(EMBEDDED_PACK).unwrap(),
+            [EMBEDDED_PACK]
+        );
+        let events = reported_progress(
+            &manager,
+            EMBEDDED_PACK,
+            &[Served::as_announced(EMBEDDED_PACK_BYTES)],
+        );
+
+        assert_eq!(events.len(), 4);
+        for event in &events {
+            assert_eq!(event.id, EMBEDDED_PACK);
+            assert_eq!(
+                event.total, EMBEDDED_PACK_BYTES,
+                "an installed VAD file is not counted again: {event:?}"
+            );
+        }
+        assert_received_never_decreases(&events);
+        assert_eq!(events[3].received, EMBEDDED_PACK_BYTES);
+    }
+
+    #[test]
+    fn fr_1_2_a_server_without_content_length_is_reported_with_the_manifest_sizes() {
+        let (_temp, manager) = embedded_manager();
+        let silent = |bytes: u64| Served {
+            content_length: None,
+            sent: bytes,
+        };
+        let events = reported_progress(
+            &manager,
+            EMBEDDED_PACK,
+            &[silent(EMBEDDED_VAD_BYTES), silent(EMBEDDED_PACK_BYTES)],
+        );
+        let whole = EMBEDDED_VAD_BYTES + EMBEDDED_PACK_BYTES;
+        assert!(events.iter().all(|event| event.total == whole));
+        assert_eq!(events[7].received, whole);
+    }
+
+    /// Known caveat, pinned as it is: `total` trusts the Content-Length of the
+    /// entry in flight and the manifest for the entries still to come. When a
+    /// server announces another size than the manifest for a later entry, the
+    /// total changes once, at the moment that entry starts.
+    #[test]
+    fn fr_1_2_known_caveat_a_content_length_unlike_the_manifest_moves_the_total_when_its_entry_starts(
+    ) {
+        let (_temp, manager) = embedded_manager();
+        // Within the +10 % the stream limit accepts.
+        let larger_pack = EMBEDDED_PACK_BYTES + 1_000;
+        let events = reported_progress(
+            &manager,
+            EMBEDDED_PACK,
+            &[
+                Served::as_announced(EMBEDDED_VAD_BYTES),
+                Served::as_announced(larger_pack),
+            ],
+        );
+        let (vad_events, pack_events) = events.split_at(4);
+        assert!(
+            vad_events
+                .iter()
+                .all(|event| event.total == EMBEDDED_VAD_BYTES + EMBEDDED_PACK_BYTES),
+            "while the VAD file arrives the pack is counted at its manifest size"
+        );
+        assert!(
+            pack_events
+                .iter()
+                .all(|event| event.total == EMBEDDED_VAD_BYTES + larger_pack),
+            "from the pack's first event on its Content-Length is used"
+        );
+        assert_received_never_decreases(&events);
+        assert_eq!(
+            events[7].received,
+            EMBEDDED_VAD_BYTES + larger_pack,
+            "the bar still ends full"
+        );
+
+        // A first entry that differs moves the total from the first event on,
+        // away from the size the model list shows, and then keeps it.
+        let larger_vad = EMBEDDED_VAD_BYTES + 100;
+        let events = reported_progress(
+            &manager,
+            EMBEDDED_PACK,
+            &[
+                Served::as_announced(larger_vad),
+                Served::as_announced(EMBEDDED_PACK_BYTES),
+            ],
+        );
+        assert!(events
+            .iter()
+            .all(|event| event.total == larger_vad + EMBEDDED_PACK_BYTES));
+        assert_eq!(events[7].received, larger_vad + EMBEDDED_PACK_BYTES);
+    }
+
+    #[test]
+    fn fr_1_2_overall_progress_saturates_instead_of_overflowing() {
+        let own = DownloadProgress {
+            id: "vad".into(),
+            received: 2,
+            total: u64::MAX,
+        };
+        assert_eq!(
+            overall_progress("pack", u64::MAX, 5, own),
+            DownloadProgress {
+                id: "pack".into(),
+                received: u64::MAX,
+                total: u64::MAX,
+            }
+        );
+    }
 }

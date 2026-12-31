@@ -103,6 +103,13 @@ struct Shared {
     hold_changed: Condvar,
     pushes_entered: Mutex<usize>,
     push_entered: Condvar,
+    /// While true every `finish` waits before returning.
+    hold_finishes: Mutex<bool>,
+    finish_hold_changed: Condvar,
+    finishes_entered: Mutex<usize>,
+    finish_entered: Condvar,
+    /// The backend call that panics, as a broken model library would.
+    panics_in: Mutex<Option<&'static str>>,
 }
 
 /// In-memory `TinyBackend` that behaves like the real one at its edges: a
@@ -170,6 +177,47 @@ impl Fake {
     fn release_pushes(&self) {
         *self.0.hold_pushes.lock().unwrap() = false;
         self.0.hold_changed.notify_all();
+        *self.0.hold_finishes.lock().unwrap() = false;
+        self.0.finish_hold_changed.notify_all();
+    }
+
+    /// Makes every `finish` wait until the returned guard is dropped or released.
+    fn hold_finishes(&self) -> Hold {
+        *self.0.hold_finishes.lock().unwrap() = true;
+        Hold(self.clone())
+    }
+
+    fn wait_for_finishes_entered(&self, count: usize) {
+        let deadline = Instant::now() + WAIT;
+        let mut entered = self.0.finishes_entered.lock().unwrap();
+        while *entered < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "the worker called finish {} time(s) in 10 s, expected {count}",
+                *entered
+            );
+            entered = self.0.finish_entered.wait_timeout(entered, left).unwrap().0;
+        }
+    }
+
+    /// From now on the named backend call (`open`, `push` or `finish`) panics.
+    fn panic_in(&self, call: &'static str) {
+        *self.0.panics_in.lock().unwrap() = Some(call);
+    }
+
+    /// Panics without holding a lock, so the test's own view stays readable.
+    fn panic_if_scripted(&self, call: &'static str) {
+        let scripted = *self.0.panics_in.lock().unwrap();
+        if scripted == Some(call) {
+            panic!("fake: the model library panicked in {call}");
+        }
+    }
+
+    /// True once the worker thread has dropped its backend, which it does
+    /// only when it ends: `handles` is how many clones the test itself holds.
+    fn worker_ended(&self, handles: usize) -> bool {
+        Arc::strong_count(&self.0) == handles
     }
 
     fn wait_for_pushes_entered(&self, count: usize) {
@@ -215,6 +263,7 @@ impl TinyBackend for Fake {
             lang: lang.to_owned(),
             threads,
         });
+        self.panic_if_scripted("open");
         let (Ok(asr_bytes), Ok(_vad_bytes)) = (std::fs::read(asr), std::fs::read(vad)) else {
             return Err(Error::AsrNoModel("fake: model file is missing".into()));
         };
@@ -241,6 +290,7 @@ impl TinyBackend for Fake {
         self.0.pushed.lock().unwrap().extend_from_slice(pcm);
         *self.0.pushes_entered.lock().unwrap() += 1;
         self.0.push_entered.notify_all();
+        self.panic_if_scripted("push");
 
         let mut held = self.0.hold_pushes.lock().unwrap();
         while *held {
@@ -266,6 +316,15 @@ impl TinyBackend for Fake {
 
     fn finish(&mut self) -> Vec<TinyEvent> {
         self.0.calls.lock().unwrap().push(Call::Finish);
+        *self.0.finishes_entered.lock().unwrap() += 1;
+        self.0.finish_entered.notify_all();
+        self.panic_if_scripted("finish");
+        let mut held = self.0.hold_finishes.lock().unwrap();
+        while *held {
+            held = self.0.finish_hold_changed.wait(held).unwrap();
+        }
+        drop(held);
+
         let mut script = self.0.script.lock().unwrap();
         let session = script.session;
         let mut events = Vec::new();
@@ -893,4 +952,590 @@ async fn no_transcript_text_is_logged() {
         !logged.contains(MARKER),
         "transcript text was logged: {logged}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Edges of the worker that the tests above do not reach: calls without a
+// session, a backend that panics, an event channel nobody drains, and the end
+// of the session and of the worker thread.
+// ---------------------------------------------------------------------------
+
+/// A fresh fake and an engine over installed files; nothing is started.
+fn idle() -> (TinyAsrEngine, Fake, Installed) {
+    let installed = Installed::new();
+    let fake = Fake::default();
+    let engine = TinyAsrEngine::new(fake.clone(), installed.files(), THREADS);
+    (engine, fake, installed)
+}
+
+/// Every labelled event up to the moment the engine closes the channel.
+async fn until_closed(rx: &mut mpsc::Receiver<AsrEvent>) -> Vec<String> {
+    let mut seen = Vec::new();
+    while let Some(event) = within("the event channel to close", rx.recv()).await {
+        seen.extend(label(event));
+    }
+    seen
+}
+
+/// Polls `done` with a 10 s deadline.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Starts and finalizes one more session: once it returns, the worker is past
+/// every command sent before it.
+async fn run_one_more_session(engine: &mut TinyAsrEngine) -> mpsc::Receiver<AsrEvent> {
+    let (tx, rx) = mpsc::channel(256);
+    within("the next start", engine.start(config(Some("en")), tx))
+        .await
+        .expect("the next session starts");
+    within("the next finalize", engine.finalize())
+        .await
+        .expect("the next session finalizes");
+    rx
+}
+
+#[tokio::test]
+async fn finalize_without_a_started_session_is_asr_load_and_never_reaches_the_backend() {
+    let (mut engine, fake, _installed) = idle();
+
+    // Audio and silence without a session are accepted and go nowhere.
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    engine.endpoint_silence(700).unwrap();
+    let error = within("finalize without start", engine.finalize())
+        .await
+        .expect_err("there is no session to finalize");
+
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    // The reply to that finalize came after the audio in the queue.
+    assert_eq!(fake.calls(), Vec::<Call>::new());
+}
+
+#[tokio::test]
+async fn a_second_finalize_is_asr_load_and_the_session_is_finished_and_closed_once() {
+    let (mut engine, fake, mut rx, installed) = started().await;
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["done"], 0.0))]);
+
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+    assert_eq!(transcript.text, "done");
+    let error = within("the second finalize", engine.finalize())
+        .await
+        .expect_err("a finished session cannot be finalized again");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::Open {
+                asr: installed.files().asr,
+                vad: installed.files().vad,
+                lang: "en".into(),
+                threads: THREADS,
+            },
+            Call::Finish,
+            Call::Close,
+        ],
+        "finalize finishes and closes the model session exactly once"
+    );
+    // The engine lets go of the event channel when the session is finalized.
+    assert_eq!(until_closed(&mut rx).await, ["S:done"]);
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_session_and_the_engine_can_start_again() {
+    let installed = Installed::new();
+    let files = installed.files();
+    std::fs::write(&files.asr, CORRUPT).unwrap();
+    let fake = Fake::default();
+    let mut engine = TinyAsrEngine::new(fake.clone(), files.clone(), THREADS);
+    let (tx, mut rx) = mpsc::channel(256);
+    let error = within("a failing start", engine.start(config(Some("en")), tx))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ASR-LOAD");
+
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    engine.endpoint_silence(700).unwrap();
+    let error = within("finalize after a failed start", engine.finalize())
+        .await
+        .expect_err("a session that did not open cannot be finalized");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|call| matches!(call, Call::Open { .. })),
+        "nothing but the failed open reached the backend: {:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        until_closed(&mut rx).await,
+        Vec::<String>::new(),
+        "the event channel of a failed start is closed, with nothing in it"
+    );
+
+    // Once the file is whole the same engine serves a session.
+    std::fs::write(&files.asr, b"fake pack").unwrap();
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["works"], 0.0))]);
+    let (tx, _rx) = mpsc::channel(256);
+    within("start", engine.start(config(Some("en")), tx))
+        .await
+        .expect("start once the pack is readable");
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+    assert_eq!(transcript.text, "works");
+    assert_eq!(fake.pushed().len(), FRAME, "only the new session's audio");
+}
+
+/// A panic in the model library ends the worker thread. Nothing may hang or
+/// panic on the session thread: every call reports ASR-LOAD from then on.
+#[tokio::test]
+async fn a_backend_panic_in_push_ends_the_session_and_every_later_call_is_asr_load() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.panic_in("push");
+
+    engine
+        .feed(&audio(FRAME, 0.25))
+        .expect("the panic happens later, on the worker");
+    let error = within("finalize after the panic", engine.finalize())
+        .await
+        .expect_err("the session died with the worker");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert_eq!(
+        until_closed(&mut rx).await,
+        Vec::<String>::new(),
+        "the event channel closes instead of staying open forever"
+    );
+
+    eventually("the worker thread to end", || fake.worker_ended(1)).await;
+    for (call, result) in [
+        ("feed", engine.feed(&audio(FRAME, 0.25))),
+        ("endpoint_silence", engine.endpoint_silence(700)),
+    ] {
+        let error = result.expect_err("the worker is gone");
+        assert_eq!(error.code(), "ASR-LOAD", "{call}: {error:?}");
+    }
+    let (tx, _rx) = mpsc::channel(256);
+    let error = within(
+        "start after the panic",
+        engine.start(config(Some("en")), tx),
+    )
+    .await
+    .expect_err("a dead worker cannot open a session");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    let error = within("finalize on a dead worker", engine.finalize())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    within("abort on a dead worker", engine.abort()).await;
+}
+
+#[tokio::test]
+async fn a_backend_panic_in_open_or_finish_is_reported_as_asr_load() {
+    let (mut engine, fake, _installed) = idle();
+    fake.panic_in("open");
+    let (tx, mut rx) = mpsc::channel(256);
+    let error = within("start", engine.start(config(Some("en")), tx))
+        .await
+        .expect_err("the model library panicked while loading");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["kept"], 0.0))]);
+    fake.panic_in("finish");
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let error = within("finalize", engine.finalize())
+        .await
+        .expect_err("the model library panicked while finishing");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert_eq!(
+        until_closed(&mut rx).await,
+        ["S:kept"],
+        "what was committed before the panic was still delivered"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_replace_clears_the_committed_text_and_replace_sends_no_event() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.after_samples(
+        1,
+        FRAME,
+        vec![TinyEvent::Commit(words(&["one", "two"], 0.0))],
+    );
+    fake.after_samples(1, 2 * FRAME, vec![TinyEvent::Replace(Vec::new())]);
+    fake.after_samples(1, 3 * FRAME, vec![TinyEvent::Replace(words(&["uno"], 0.0))]);
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["three"], 1.0))]);
+
+    for _ in 0..3 {
+        engine.feed(&audio(FRAME, 0.25)).unwrap();
+    }
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+
+    assert_eq!(transcript.text, "uno three");
+    assert_eq!(
+        transcript.words,
+        [timing("uno", 0, 250), timing("three", 1_000, 1_250)]
+    );
+    // Current behaviour: the segments already sent are not corrected.
+    assert_eq!(until_closed(&mut rx).await, ["S:one two", "S:three"]);
+}
+
+#[tokio::test]
+async fn an_empty_commit_is_not_a_segment() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(Vec::new())]);
+    fake.on_finish(
+        1,
+        vec![
+            TinyEvent::Commit(Vec::new()),
+            TinyEvent::Commit(words(&["only"], 0.0)),
+        ],
+    );
+
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+
+    assert_eq!(transcript.text, "only");
+    assert_eq!(transcript.words, [timing("only", 0, 250)]);
+    assert_eq!(until_closed(&mut rx).await, ["S:only"]);
+}
+
+/// A preview is replaced by the next one, so the model never waits for a
+/// reader: with no room in the channel the preview is dropped.
+#[tokio::test]
+async fn partials_are_dropped_when_the_event_channel_is_full_and_never_stall_the_model() {
+    let (mut engine, fake, _installed) = idle();
+    for (index, text) in ["one", "two", "three"].into_iter().enumerate() {
+        fake.after_samples(
+            1,
+            (index + 1) * FRAME,
+            vec![TinyEvent::Partial {
+                open: words(&[text], 0.0),
+                tail: Vec::new(),
+            }],
+        );
+    }
+    let (tx, mut rx) = mpsc::channel(1);
+    within("start", engine.start(config(Some("en")), tx))
+        .await
+        .unwrap();
+
+    for _ in 0..3 {
+        engine.feed(&audio(FRAME, 0.25)).unwrap();
+    }
+    // Nobody reads the channel until the session is over.
+    let transcript = within("finalize with a full event channel", engine.finalize())
+        .await
+        .unwrap();
+
+    assert_eq!(transcript.text, "");
+    assert_eq!(fake.pushed().len(), 3 * FRAME, "all the audio was decoded");
+    assert_eq!(
+        until_closed(&mut rx).await,
+        ["P:one"],
+        "only the preview that found room is delivered"
+    );
+}
+
+/// Final text is never dropped: a commit waits for room in the channel.
+#[tokio::test]
+async fn a_commit_waits_for_room_in_a_full_event_channel_and_is_delivered() {
+    let (mut engine, fake, _installed) = idle();
+    fake.after_samples(
+        1,
+        FRAME,
+        vec![TinyEvent::Partial {
+            open: words(&["preview"], 0.0),
+            tail: Vec::new(),
+        }],
+    );
+    fake.after_samples(
+        1,
+        2 * FRAME,
+        vec![
+            TinyEvent::Commit(words(&["first"], 0.0)),
+            TinyEvent::Commit(words(&["second"], 0.5)),
+        ],
+    );
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["third"], 1.0))]);
+    let (tx, mut rx) = mpsc::channel(1);
+    within("start", engine.start(config(Some("en")), tx))
+        .await
+        .unwrap();
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+
+    // The session task reads events on its own task while the stop waits.
+    let finalizing = tokio::spawn(async move { engine.finalize().await });
+    assert_eq!(
+        until_closed(&mut rx).await,
+        ["P:preview", "S:first", "S:second", "S:third"]
+    );
+    let transcript = within("finalize", finalizing).await.unwrap().unwrap();
+    assert_eq!(transcript.text, "first second third");
+}
+
+#[tokio::test]
+async fn the_final_text_is_complete_when_the_event_receiver_is_gone() {
+    let (mut engine, fake, rx, _installed) = started().await;
+    drop(rx);
+    fake.after_samples(
+        1,
+        FRAME,
+        vec![
+            TinyEvent::Partial {
+                open: words(&["he"], 0.0),
+                tail: Vec::new(),
+            },
+            TinyEvent::Commit(words(&["hello"], 0.0)),
+        ],
+    );
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["world"], 0.5))]);
+
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let transcript = within("finalize without a reader", engine.finalize())
+        .await
+        .unwrap();
+
+    assert_eq!(transcript.text, "hello world");
+    assert_eq!(
+        transcript.words,
+        [timing("hello", 0, 250), timing("world", 500, 750)]
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_engine_closes_the_open_session_and_ends_the_worker_thread() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    engine.feed(&audio(FRAME, 0.5)).unwrap();
+
+    drop(engine);
+
+    eventually("the worker thread to end", || fake.worker_ended(1)).await;
+    let calls = fake.calls();
+    assert!(matches!(calls[0], Call::Open { .. }), "{calls:?}");
+    assert_eq!(
+        calls.last(),
+        Some(&Call::Close),
+        "the model session is closed on the worker thread: {calls:?}"
+    );
+    assert_eq!(calls.iter().filter(|call| **call == Call::Close).count(), 1);
+    assert!(
+        !calls.contains(&Call::Finish),
+        "a dropped session is not finalized: {calls:?}"
+    );
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn dropping_an_engine_that_never_started_ends_the_worker_without_a_backend_call() {
+    let (engine, fake, _installed) = idle();
+    assert!(!fake.worker_ended(1), "the worker owns the backend");
+
+    drop(engine);
+
+    eventually("the worker thread to end", || fake.worker_ended(1)).await;
+    assert_eq!(fake.calls(), Vec::<Call>::new());
+}
+
+#[tokio::test]
+async fn an_aborted_session_is_closed_without_waiting_for_the_next_start() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+
+    within("abort", engine.abort()).await;
+
+    eventually("the aborted session to be closed", || {
+        fake.calls().contains(&Call::Close)
+    })
+    .await;
+    assert!(!fake.calls().contains(&Call::Finish));
+    assert_eq!(
+        until_closed(&mut rx).await,
+        Vec::<String>::new(),
+        "the aborted session's event channel is closed"
+    );
+    assert!(!fake.worker_ended(1), "the worker stays for the next start");
+}
+
+#[tokio::test]
+async fn starting_again_without_finalizing_closes_the_previous_session_first() {
+    let (mut engine, fake, mut old_rx, _installed) = started().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["old"], 0.0))]);
+    fake.on_finish(2, vec![TinyEvent::Commit(words(&["new"], 0.0))]);
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+
+    let (tx, _new_rx) = mpsc::channel(256);
+    within("the second start", engine.start(config(Some("es")), tx))
+        .await
+        .expect("a start replaces the open session");
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+
+    assert_eq!(transcript.text, "new", "nothing of the replaced session");
+    assert_eq!(transcript.language.as_deref(), Some("es"));
+    let calls: Vec<Call> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| !matches!(call, Call::Push { .. }))
+        .collect();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                Call::Open { .. },
+                Call::Close,
+                Call::Open { .. },
+                Call::Finish,
+                Call::Close
+            ]
+        ),
+        "the first session is closed before the second opens: {calls:?}"
+    );
+    // The replaced session's channel is closed; a segment it produced before
+    // the restart may or may not have made it.
+    let old = until_closed(&mut old_rx).await;
+    assert!(old.iter().all(|event| event == "S:old"), "{old:?}");
+}
+
+#[tokio::test]
+async fn audio_and_silence_after_an_abort_reach_no_session() {
+    let (mut engine, fake, _rx, _installed) = started().await;
+    within("abort", engine.abort()).await;
+
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    engine.endpoint_silence(700).unwrap();
+    let error = within("finalize after abort", engine.finalize())
+        .await
+        .expect_err("an aborted session cannot be finalized");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+
+    let _rx = run_one_more_session(&mut engine).await;
+    assert_eq!(
+        fake.pushes_by_session(),
+        [Vec::<usize>::new(), Vec::new()],
+        "neither the aborted nor the next session heard that audio"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_during_a_long_endpoint_silence_stops_between_slices() {
+    let (mut engine, fake, _rx, _installed) = started().await;
+    let hold = fake.hold_pushes();
+    engine.endpoint_silence(30_000).unwrap();
+    fake.wait_for_pushes_entered(1);
+
+    within("abort with the backend stuck in push", engine.abort()).await;
+    hold.release();
+
+    let _rx = run_one_more_session(&mut engine).await;
+    let pushes = fake.pushes_by_session();
+    assert_eq!(
+        pushes[0],
+        [MAX_SLICE],
+        "30 s of silence is pushed in 320 ms slices and stops once aborted"
+    );
+    assert!(fake.pushed().iter().all(|sample| *sample == 0.0));
+}
+
+/// The stop was abandoned (its future dropped) while the model was still in
+/// `finish`, and the session was then aborted: what `finish` returns is late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finish_that_returns_after_an_abort_delivers_nothing() {
+    let (mut engine, fake, mut old_rx, _installed) = started().await;
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["stale"], 0.0))]);
+    let hold = fake.hold_finishes();
+    {
+        let entered = {
+            let fake = fake.clone();
+            tokio::task::spawn_blocking(move || fake.wait_for_finishes_entered(1))
+        };
+        tokio::select! {
+            biased;
+            result = engine.finalize() => panic!("finish is held, got {result:?}"),
+            entered = entered => entered.expect("the worker reached finish"),
+        }
+    }
+    within("abort with the backend stuck in finish", engine.abort()).await;
+    hold.release();
+
+    let mut new_rx = run_one_more_session(&mut engine).await;
+    assert_eq!(
+        until_closed(&mut old_rx).await,
+        Vec::<String>::new(),
+        "a segment produced after the abort must not be delivered"
+    );
+    assert_eq!(until_closed(&mut new_rx).await, Vec::<String>::new());
+    let calls = fake.calls();
+    assert_eq!(
+        calls.iter().filter(|call| **call == Call::Finish).count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|call| **call == Call::Close).count(),
+        2,
+        "the aborted session is closed too: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn word_times_never_go_backwards_or_negative_and_a_leading_join_starts_a_word() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.on_finish(
+        1,
+        vec![TinyEvent::Commit(vec![
+            // No word before it to attach to.
+            joined("'s", 0.0, 0.1),
+            // A negative or NaN time is 0.
+            word("a", -1.0, f32::NAN),
+            // An end before the start is the start.
+            word("b", 0.5, 0.25),
+            // A joined word extends the word before it, never shortens it.
+            word("c", 1.0, 1.2),
+            joined("d", 1.2, 1.1),
+            joined("e", 1.2, 1.5),
+        ])],
+    );
+
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+
+    assert_eq!(transcript.text, "'s a b cde");
+    let expected = [
+        timing("'s", 0, 100),
+        timing("a", 0, 0),
+        timing("b", 500, 500),
+        timing("cde", 1_000, 1_500),
+    ];
+    assert_eq!(transcript.words, expected);
+    assert_eq!(
+        segments(&mut rx, 1).await,
+        [("'s a b cde".to_owned(), expected.to_vec())]
+    );
+}
+
+#[tokio::test]
+async fn a_blank_or_auto_language_opens_english_and_spaces_around_a_code_are_ignored() {
+    let cases = [
+        (Some(""), "en"),
+        (Some("   "), "en"),
+        (Some("auto"), "en"),
+        (Some("AUTO"), "en"),
+        (Some(" Auto "), "en"),
+        (Some(" es-419 "), "es"),
+        (Some("IT"), "it"),
+    ];
+    for (language, expected) in cases {
+        let (mut engine, fake, _installed) = idle();
+        let (tx, _rx) = mpsc::channel(256);
+        within("start", engine.start(config(language), tx))
+            .await
+            .unwrap_or_else(|error| panic!("{language:?} must start: {error:?}"));
+        assert_eq!(fake.opened_languages(), [expected], "{language:?}");
+    }
 }
