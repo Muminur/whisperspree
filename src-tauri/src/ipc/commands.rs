@@ -1339,9 +1339,10 @@ mod tests {
     #[test]
     fn ec_0_5_poisoned_settings_lock_returns_db_io_without_panic() {
         let temp = tempfile::tempdir().expect("real tempdir for poisoned state test");
-        let state = IpcState::new(
+        let state = IpcState::with_runtime(
             SettingsStore::new(temp.path().to_path_buf()),
             Arc::new(InMemoryKeyStore::new()),
+            Arc::new(RecordingRuntime::default()),
         );
 
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1363,9 +1364,10 @@ mod tests {
     #[test]
     fn ec_0_5_concurrent_settings_updates_preserve_every_real_store_patch() {
         let temp = tempfile::tempdir().expect("real tempdir for settings store");
-        let state = Arc::new(IpcState::new(
+        let state = Arc::new(IpcState::with_runtime(
             SettingsStore::new(temp.path().to_path_buf()),
             Arc::new(InMemoryKeyStore::new()),
+            Arc::new(RecordingRuntime::default()),
         ));
         let barrier = Arc::new(Barrier::new(5));
         let mut workers = Vec::new();
