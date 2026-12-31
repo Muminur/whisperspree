@@ -818,14 +818,11 @@ fn remove_temp_files(paths: &[&Path]) {
 
 fn label_for(model: &ModelSpec) -> String {
     if model.engine == ModelEngine::Tinyasr {
-        let languages: Vec<&str> = model
-            .languages
-            .iter()
-            .map(|code| language_name(code))
-            .collect();
-        return match languages.is_empty() {
-            true => format!("TinyASR · {}", model.id),
-            false => format!("TinyASR · {}", languages.join(", ")),
+        // The languages are listed next to the label, not in it.
+        return match model.languages.as_slice() {
+            [] => format!("TinyASR {}", model.id),
+            [code] => format!("TinyASR {}", language_name(code)),
+            _ => "TinyASR Multilingual".to_owned(),
         };
     }
     match model.id.as_str() {

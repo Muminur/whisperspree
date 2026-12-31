@@ -29,7 +29,7 @@ const DOWNLOAD_FAILS_AT_TICK = 3;
 const initialModels = (): ModelInfo[] => [
   {
     id: "en-es-it-pt",
-    label: "TinyASR · English, Spanish, Italian, Portuguese",
+    label: "TinyASR Multilingual",
     sizeBytes: 34_138_702,
     installed: false,
     engine: "tinyasr",
