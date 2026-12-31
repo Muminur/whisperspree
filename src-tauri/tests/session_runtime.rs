@@ -301,6 +301,10 @@ struct TinyScript {
     on_samples: Vec<(usize, Vec<TinyEvent>)>,
     /// Returned by `finish`; without a script one commit of "tiny words".
     on_finish: Option<Vec<TinyEvent>>,
+    /// The model dies in the push that brings the session to this many samples.
+    push_fails_at: Option<usize>,
+    /// The model dies in `finish`.
+    finish_fails: bool,
 }
 
 #[derive(Default)]
@@ -369,12 +373,15 @@ impl TinyBackend for Tiny {
         Ok(lang.to_owned())
     }
 
-    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent> {
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error> {
         self.world.tiny.lock().unwrap().pushes[self.session].push(TinyPush {
             samples: pcm.len(),
             all_zeros: pcm.iter().all(|sample| *sample == 0.0),
         });
         self.samples += pcm.len();
+        if self.script.push_fails_at.is_some_and(|at| at <= self.samples) {
+            return Err(Error::AsrLoad("double: the model died".into()));
+        }
         let mut events = Vec::new();
         let mut index = 0;
         while index < self.script.on_samples.len() {
@@ -384,12 +391,15 @@ impl TinyBackend for Tiny {
                 index += 1;
             }
         }
-        events
+        Ok(events)
     }
 
-    fn finish(&mut self) -> Vec<TinyEvent> {
+    fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
+        if self.script.finish_fails {
+            return Err(Error::AsrLoad("double: the model died".into()));
+        }
         let scripted = self.script.on_finish.take();
-        scripted.unwrap_or_else(|| vec![commit("tiny words")])
+        Ok(scripted.unwrap_or_else(|| vec![commit("tiny words")]))
     }
 
     fn close(&mut self) {}
@@ -1548,6 +1558,7 @@ fn ec_1_1_text_finalized_by_the_cloud_is_kept_and_tinyasr_adds_only_the_rest() {
         world.script_tiny(TinyScript {
             on_samples: vec![(1, vec![commit("Local one.")])],
             on_finish: Some(vec![commit("Local two.")]),
+            ..TinyScript::default()
         });
         let mut session = fixture.build();
         session.start().unwrap();
@@ -1658,6 +1669,7 @@ fn fr_3_3_spoken_commands_edit_or_cancel_a_tinyasr_dictation() {
             // Every commit is one segment.
             on_samples: vec![(1, live.iter().map(|text| commit(text)).collect())],
             on_finish: Some(vec![commit(last)]),
+            ..TinyScript::default()
         });
         let mut session = fixture.build();
         session.start().unwrap();
@@ -1690,6 +1702,7 @@ fn fr_1_3_a_cancelled_tinyasr_session_ends_in_idle_and_the_next_one_starts_clean
         world.script_tiny(TinyScript {
             on_samples: vec![(1, vec![partial("stale"), commit("Stale text.")])],
             on_finish: Some(vec![commit("Stale end.")]),
+            ..TinyScript::default()
         });
         world.script_tiny(TinyScript {
             on_finish: Some(vec![commit("Fresh text.")]),
@@ -2095,4 +2108,90 @@ fn fr_1_2_a_cloud_session_that_cannot_connect_closes_the_microphone_it_opened() 
         "{log:?}"
     );
     assert!(world.injected().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// T3.19 review: a tinyasr model that dies mid-session. The dictation must end
+// in an error, never as silence or as text that stops where the model died.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t3_19_a_tinyasr_model_that_dies_while_listening_ends_the_session_in_error_then_idle() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    world.script_tiny(TinyScript {
+        on_samples: vec![(1, vec![commit("Only the start.")])],
+        push_fails_at: Some(8_000),
+        ..TinyScript::default()
+    });
+    let mut session = fixture.build();
+    session.start().unwrap();
+    world.speak(&speech("f2_long"));
+    // No release: the session loop notices by itself.
+    tick_until(&mut session, "the failure", || world.count("Idle") == 1);
+
+    let log = lifecycle(world);
+    assert_eq!(
+        &log[log.len() - 4..],
+        ["mic close", "Error", "failed ASR-LOAD", "Idle"],
+        "{log:?}"
+    );
+    assert_eq!(world.count("silence"), 0, "{log:?}");
+    assert!(!log.iter().any(|line| line.starts_with("final ")), "{log:?}");
+    assert!(world.injected().is_empty(), "a cut-off dictation was typed");
+
+    // The next dictation gets a new engine and works.
+    session.start().expect("the next session starts");
+    world.speak(&speech("f1_short"));
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
+}
+
+#[test]
+fn t3_19_a_tinyasr_model_that_dies_at_the_release_fails_the_stop_and_types_nothing() {
+    for (case, script) in [
+        (
+            "in the last pushes",
+            TinyScript {
+                on_samples: vec![(1, vec![commit("Only the start.")])],
+                // More than a whole second of speech: reached during `stop`
+                // at the latest, whatever was pushed while listening.
+                push_fails_at: Some(16_000),
+                ..TinyScript::default()
+            },
+        ),
+        (
+            "in finish",
+            TinyScript {
+                on_samples: vec![(1, vec![commit("Only the start.")])],
+                finish_fails: true,
+                ..TinyScript::default()
+            },
+        ),
+    ] {
+        let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+        let world = &fixture.world;
+        world.script_tiny(script);
+        let mut session = fixture.build();
+        session.start().unwrap();
+        world.speak(&speech("f2_long"));
+        let stopped = session.stop();
+        let log = lifecycle(world);
+        if world.count("Finalizing") == 1 {
+            assert_eq!(stopped.unwrap_err().code(), "ASR-LOAD", "{case}");
+        }
+        assert_eq!(world.count("failed ASR-LOAD"), 1, "{case}: {log:?}");
+        assert_eq!(
+            &log[log.len() - 3..],
+            ["Error", "failed ASR-LOAD", "Idle"],
+            "{case}: {log:?}"
+        );
+        assert_eq!(world.count("silence"), 0, "{case}: {log:?}");
+        assert!(
+            !log.iter().any(|line| line.starts_with("final ")),
+            "{case}: {log:?}"
+        );
+        assert!(world.injected().is_empty(), "{case}: text was typed");
+        assert_eq!((world.count("mic open"), world.count("mic close")), (1, 1));
+    }
 }

@@ -110,6 +110,8 @@ struct Shared {
     finish_entered: Condvar,
     /// The backend call that panics, as a broken model library would.
     panics_in: Mutex<Option<&'static str>>,
+    /// The backend call that returns an error instead of events.
+    fails_in: Mutex<Option<&'static str>>,
 }
 
 /// In-memory `TinyBackend` that behaves like the real one at its edges: a
@@ -206,6 +208,24 @@ impl Fake {
         *self.0.panics_in.lock().unwrap() = Some(call);
     }
 
+    /// From now on the named backend call (`push` or `finish`) reports that the
+    /// model is gone, as the real backend does when its model thread died.
+    fn fail_in(&self, call: &'static str) {
+        *self.0.fails_in.lock().unwrap() = Some(call);
+    }
+
+    fn stop_failing(&self) {
+        *self.0.fails_in.lock().unwrap() = None;
+    }
+
+    fn fail_if_scripted(&self, call: &'static str) -> Result<(), Error> {
+        let scripted = *self.0.fails_in.lock().unwrap();
+        if scripted == Some(call) {
+            return Err(Error::AsrLoad(format!("fake: the model died in {call}")));
+        }
+        Ok(())
+    }
+
     /// Panics without holding a lock, so the test's own view stays readable.
     fn panic_if_scripted(&self, call: &'static str) {
         let scripted = *self.0.panics_in.lock().unwrap();
@@ -282,7 +302,7 @@ impl TinyBackend for Fake {
         Ok(reported.unwrap_or_else(|| lang.to_owned()))
     }
 
-    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent> {
+    fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error> {
         self.0.calls.lock().unwrap().push(Call::Push {
             len: pcm.len(),
             all_zeros: pcm.iter().all(|sample| *sample == 0.0),
@@ -291,6 +311,7 @@ impl TinyBackend for Fake {
         *self.0.pushes_entered.lock().unwrap() += 1;
         self.0.push_entered.notify_all();
         self.panic_if_scripted("push");
+        self.fail_if_scripted("push")?;
 
         let mut held = self.0.hold_pushes.lock().unwrap();
         while *held {
@@ -311,14 +332,15 @@ impl TinyBackend for Fake {
                 index += 1;
             }
         }
-        events
+        Ok(events)
     }
 
-    fn finish(&mut self) -> Vec<TinyEvent> {
+    fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
         self.0.calls.lock().unwrap().push(Call::Finish);
         *self.0.finishes_entered.lock().unwrap() += 1;
         self.0.finish_entered.notify_all();
         self.panic_if_scripted("finish");
+        self.fail_if_scripted("finish")?;
         let mut held = self.0.hold_finishes.lock().unwrap();
         while *held {
             held = self.0.finish_hold_changed.wait(held).unwrap();
@@ -336,7 +358,7 @@ impl TinyBackend for Fake {
                 index += 1;
             }
         }
-        events
+        Ok(events)
     }
 
     fn close(&mut self) {
@@ -1538,4 +1560,130 @@ async fn a_blank_or_auto_language_opens_english_and_spaces_around_a_code_are_ign
             .unwrap_or_else(|error| panic!("{language:?} must start: {error:?}"));
         assert_eq!(fake.opened_languages(), [expected], "{language:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// A model that dies without a panic on the worker: the backend reports an
+// error from `push` or `finish` (the real backend does when its model thread
+// is gone). The session must fail; it may never end as silence or as a
+// transcript that stops where the model died.
+// ---------------------------------------------------------------------------
+
+/// Waits until `service` reports the failed session.
+async fn service_failure(engine: &mut TinyAsrEngine) -> Error {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Err(error) = engine.service().await {
+            return error;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "service did not report the dead model within 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_backend_error_in_push_fails_the_session_instead_of_cutting_the_transcript() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["kept"], 0.0))]);
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["never"], 1.0))]);
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    assert_eq!(labels(&mut rx, 1).await, ["S:kept"]);
+    within("service of a healthy session", engine.service())
+        .await
+        .expect("nothing failed yet");
+
+    fake.fail_in("push");
+    engine
+        .feed(&audio(FRAME, 0.25))
+        .expect("the failure happens later, on the worker");
+    // While listening the session loop learns of it from `service`.
+    let error = service_failure(&mut engine).await;
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    for (call, result) in [
+        ("feed", engine.feed(&audio(FRAME, 0.25))),
+        ("endpoint_silence", engine.endpoint_silence(700)),
+    ] {
+        let error = result.expect_err("the session has failed");
+        assert_eq!(error.code(), "ASR-LOAD", "{call}: {error:?}");
+    }
+    let error = within("finalize of the failed session", engine.finalize())
+        .await
+        .expect_err("what was committed before the failure is not a complete transcript");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+
+    assert_eq!(
+        until_closed(&mut rx).await,
+        Vec::<String>::new(),
+        "nothing more is delivered and the event channel closes"
+    );
+    let calls = fake.calls();
+    assert!(!calls.contains(&Call::Finish), "{calls:?}");
+    assert_eq!(calls.last(), Some(&Call::Close), "{calls:?}");
+    assert_eq!(
+        fake.pushed().len(),
+        2 * FRAME,
+        "audio after the failure never reaches the model"
+    );
+
+    // The worker survives: the same engine serves the next session.
+    fake.stop_failing();
+    fake.on_finish(2, vec![TinyEvent::Commit(words(&["fresh"], 0.0))]);
+    let (tx, mut rx) = mpsc::channel(256);
+    within("the next start", engine.start(config(Some("en")), tx))
+        .await
+        .expect("the next session starts");
+    within("service of the next session", engine.service())
+        .await
+        .expect("the failure belongs to the session before");
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let transcript = within("the next finalize", engine.finalize())
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "fresh");
+    assert_eq!(until_closed(&mut rx).await, ["S:fresh"]);
+}
+
+#[tokio::test]
+async fn a_backend_error_in_an_endpoint_silence_fails_the_session() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.fail_in("push");
+    engine.endpoint_silence(700).unwrap();
+    let error = within("finalize", engine.finalize())
+        .await
+        .expect_err("the model died while it heard the pause");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+    let pushes = fake.pushes_by_session();
+    assert_eq!(pushes[0].len(), 1, "no slice follows the failed one");
+}
+
+#[tokio::test]
+async fn a_backend_error_in_finish_fails_the_session_instead_of_finalizing_it() {
+    let (mut engine, fake, mut rx, _installed) = started().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["kept"], 0.0))]);
+    fake.fail_in("finish");
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+
+    let error = within("finalize", engine.finalize())
+        .await
+        .expect_err("the committed start is not the whole dictation");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert_eq!(until_closed(&mut rx).await, ["S:kept"]);
+    let calls = fake.calls();
+    assert_eq!(
+        &calls[calls.len() - 2..],
+        [Call::Finish, Call::Close],
+        "the failed session is closed"
+    );
+    let error = within("service after the failure", engine.service())
+        .await
+        .expect_err("the session has failed");
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+
+    fake.stop_failing();
+    let mut rx = run_one_more_session(&mut engine).await;
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
 }
