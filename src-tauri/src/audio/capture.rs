@@ -188,7 +188,7 @@ impl CaptureQueue {
         for (offset, frame) in input.chunks_exact(channels).take(accepted).enumerate() {
             let mut sum = 0.0;
             for (index, sample) in frame.iter().enumerate() {
-                if mask.map_or(true, |mask| mask & (1 << index) != 0) {
+                if mask.is_none_or(|mask| mask & (1 << index) != 0) {
                     sum += sample.to_sample::<f32>();
                 }
             }

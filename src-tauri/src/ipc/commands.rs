@@ -873,7 +873,7 @@ fn throttle_progress(
     let mut last = None::<Instant>;
     move |progress| {
         let complete = progress.total > 0 && progress.received == progress.total;
-        if complete || last.map_or(true, |last| last.elapsed() >= PROGRESS_INTERVAL) {
+        if complete || last.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL) {
             last = Some(Instant::now());
             report(progress);
         }

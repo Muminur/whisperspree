@@ -134,7 +134,7 @@ pub fn resolve_style(app: &AppContext, rules: &[AppRuleRow]) -> AppStyle {
 
 fn user_rule_matches(rule: &AppRuleRow, app: &AppContext) -> bool {
     rule.bundle_id == app.bundle_id
-        && rule.title_regex.as_ref().map_or(true, |pattern| {
+        && rule.title_regex.as_ref().is_none_or(|pattern| {
             regex::Regex::new(pattern)
                 .map(|regex| regex.is_match(&app.title))
                 // A persisted invalid expression cannot prevent dictation from
