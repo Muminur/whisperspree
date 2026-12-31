@@ -125,3 +125,8 @@ tempfile = "3"
 # took 15 s), which makes dictation in a development build unusable.
 [profile.dev.package.tinyasr]
 opt-level = 3
+
+# Every load of a tinyasr pack hashes its 39 MB again; unoptimized that takes
+# about 2 s of a development build's start, optimized about a tenth of that.
+[profile.dev.package.sha2]
+opt-level = 3
