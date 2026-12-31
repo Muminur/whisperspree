@@ -13,16 +13,24 @@
 //! Model output is not deterministic across runs, so every assertion is a
 //! word-error-rate threshold, never an exact string.
 
-use std::{collections::VecDeque, env, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::VecDeque,
+    env, fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
+use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{
         model_manager::ModelManager,
-        tinyasr::{RealBackend, TinyAsrEngine, TinyFiles},
+        tinyasr::{RealBackend, TinyAsrEngine, TinyBackend, TinyFiles},
         AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer,
     },
     audio::vad::{ENDPOINT_SILENCE_MS, VAD_FRAME_MS, VAD_FRAME_SAMPLES},
+    error::Error,
+    pipeline::session_pump::{local_vad_gate, SessionPump},
     testutil::wer::{alignment_diff, word_error_rate},
 };
 
@@ -267,4 +275,279 @@ fn read_pcm16_mono_16khz_wav(path: &str) -> Vec<f32> {
         .chunks_exact(2)
         .map(|sample| i16::from_le_bytes(sample.try_into().unwrap()) as f32 / i16::MAX as f32)
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// EC-1.1: a recognizer that takes over hears the retained utterance in one
+// burst. The production pump and voice gate decide what is retained and where
+// the pauses were; the real model must then find the words of the ungated run.
+// ---------------------------------------------------------------------------
+
+/// What the pump feeds while the cloud engine would be listening, then the
+/// real engine for the replay.
+enum Listener {
+    Cloud { endpoints: usize },
+    Tiny(TinyAsrEngine),
+}
+
+#[async_trait]
+impl SpeechRecognizer for Listener {
+    async fn start(&mut self, _: AsrConfig, _: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
+        match self {
+            Self::Cloud { .. } => Ok(()),
+            Self::Tiny(engine) => engine.feed(samples),
+        }
+    }
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        match self {
+            Self::Cloud { endpoints } => {
+                *endpoints += 1;
+                Ok(())
+            }
+            Self::Tiny(engine) => engine.endpoint_silence(silence_ms),
+        }
+    }
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        match self {
+            Self::Cloud { .. } => Err(Error::NetStream("lost".into())),
+            Self::Tiny(engine) => engine.finalize().await,
+        }
+    }
+    async fn abort(&mut self) {}
+}
+
+/// A dictation of three sentences with a pause after each: the fixtures in
+/// `parts`, each followed by 1.2 s of silence. Returns it with its reference.
+fn dictation(parts: &[&str]) -> (Vec<f32>, String) {
+    let mut audio = Vec::new();
+    let mut reference = Vec::new();
+    for part in parts {
+        audio.extend(read_pcm16_mono_16khz_wav(&fixture_path(part, "wav")));
+        audio.resize(audio.len() + 16_000 * 12 / 10, 0.0);
+        let text = fs::read_to_string(fixture_path(part, "txt"))
+            .expect("fixture reference transcript must be committed");
+        reference.push(text.trim().to_owned());
+    }
+    (audio, reference.join(" "))
+}
+
+#[tokio::test]
+#[ignore = "requires WHISPERSPREE_TEST_TINYASR and WHISPERSPREE_TEST_SILERO"]
+async fn tinyasr_golden_a_replayed_utterance_keeps_the_words_of_the_live_run() {
+    let (audio, reference) = dictation(&["f1_short", "f2_long", "f1_short"]);
+    let wer_of = |hypothesis: &str| word_error_rate(&reference, hypothesis);
+
+    // The ungated run: every sample, in frames.
+    let (mut engine, _events) = started("en").await;
+    feed_in_frames(&mut engine, &audio);
+    let ungated = finalized(&mut engine).await;
+
+    // The pump gates the audio for a recognizer that is then lost.
+    let mut pump = SessionPump::new(Listener::Cloud { endpoints: 0 }, local_vad_gate());
+    let (tx, _rx) = mpsc::channel(16);
+    pump.start(config("en"), tx).await.unwrap();
+    pump.push_samples(&audio).unwrap();
+    let Listener::Cloud { endpoints } = *pump.recognizer_mut() else {
+        unreachable!("the cloud stand-in is still the recognizer");
+    };
+    let retained = pump.utterance_samples().len();
+
+    // The replay: one burst, pauses in place.
+    let (engine, _events) = started("en").await;
+    *pump.recognizer_mut() = Listener::Tiny(engine);
+    pump.replay_utterance().unwrap();
+    let replayed = tokio::time::timeout(MODEL_WAIT, pump.recognizer_mut().finalize())
+        .await
+        .expect("finalize completes within two minutes")
+        .expect("finalize succeeds");
+
+    // For comparison only: the same retained speech without its pauses.
+    let (mut engine, _events) = started("en").await;
+    engine.feed(pump.utterance_samples()).unwrap();
+    let butted = finalized(&mut engine).await;
+
+    let (live, replay, without) = (
+        wer_of(&ungated.text),
+        wer_of(&replayed.text),
+        wer_of(&butted.text),
+    );
+    assert!(
+        endpoints >= 3,
+        "the gate must drop the pause after every sentence, got {endpoints} endpoint(s)"
+    );
+    println!(
+        "three sentences: {} samples, {retained} retained, {endpoints} endpoint(s); WER ungated {live:.3}, \
+         replayed with pauses {replay:.3}, replayed without {without:.3}",
+        audio.len()
+    );
+    assert!(
+        replay <= 0.30,
+        "replayed WER {replay:.3}\nungated:  {}\nreplayed: {}",
+        ungated.text,
+        replayed.text
+    );
+    assert!(
+        replay - live <= 0.10,
+        "the replay lost words: WER {replay:.3} against {live:.3} ungated\nungated:  {}\nreplayed: {}",
+        ungated.text,
+        replayed.text
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The installed files are verified and loaded once, ahead of the first
+// dictation. These print what that costs; run with `--nocapture`.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[tokio::test]
+#[ignore = "requires WHISPERSPREE_TEST_TINYASR and WHISPERSPREE_TEST_SILERO"]
+async fn tinyasr_golden_the_warm_up_verifies_the_real_files_and_the_first_start_is_served_from_it()
+{
+    let files = model_files();
+
+    // What the verification alone costs: read both files and hash them.
+    let started_at = Instant::now();
+    let (asr, vad) = (fs::read(&files.asr).unwrap(), fs::read(&files.vad).unwrap());
+    let read = started_at.elapsed();
+    let (asr_sha256, vad_sha256) = (sha256_hex(&asr), sha256_hex(&vad));
+    let hashed = started_at.elapsed() - read;
+    assert_eq!(
+        Some(asr_sha256),
+        files.asr_sha256,
+        "the pack is the pinned one"
+    );
+    assert_eq!(
+        Some(vad_sha256),
+        files.vad_sha256,
+        "the VAD is the pinned one"
+    );
+
+    let mut root = RealBackend::default();
+    let started_at = Instant::now();
+    root.warm(&files, THREADS).expect("the real files warm up");
+    let warm = started_at.elapsed();
+
+    let mut engine = TinyAsrEngine::new(root.sharing_models(), files.clone(), THREADS);
+    let (tx, _events) = mpsc::channel(4_096);
+    let started_at = Instant::now();
+    tokio::time::timeout(MODEL_WAIT, engine.start(config("en"), tx))
+        .await
+        .expect("start answers")
+        .expect("start succeeds");
+    let first_start = started_at.elapsed();
+    println!(
+        "verify: read {} bytes in {read:?}, sha-256 in {hashed:?}; warm-up (read, verify, parse) \
+         {warm:?}; first session start after it {first_start:?}",
+        asr.len() + vad.len()
+    );
+    assert!(
+        first_start < warm,
+        "the start after a warm-up loads nothing: {first_start:?} against {warm:?}"
+    );
+
+    let audio = read_pcm16_mono_16khz_wav(&fixture_path("f1_short", "wav"));
+    feed_in_frames(&mut engine, &audio);
+    let transcript = finalized(&mut engine).await;
+    assert_wer("f1_short", &transcript.text, 0.15);
+}
+
+/// A damaged download or a file cut short, with the checksum of exactly those
+/// bytes so that the check passes and the model library has to refuse them.
+#[tokio::test]
+#[ignore = "requires WHISPERSPREE_TEST_TINYASR and WHISPERSPREE_TEST_SILERO"]
+async fn tinyasr_golden_a_cut_or_damaged_real_pack_is_a_load_failure_and_never_a_panic() {
+    let real = model_files();
+    let (asr, vad) = (fs::read(&real.asr).unwrap(), fs::read(&real.vad).unwrap());
+    let damaged_in_the_middle = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        let middle = bytes.len() / 2;
+        for byte in &mut bytes[middle..middle + 4_096] {
+            *byte = !*byte;
+        }
+        bytes
+    };
+    let damaged_header = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        for byte in &mut bytes[8..64] {
+            *byte = 0xff;
+        }
+        bytes
+    };
+    let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+        ("pack cut to 4 KiB", asr[..4_096].to_vec(), vad.clone()),
+        ("pack cut to 64 KiB", asr[..65_536].to_vec(), vad.clone()),
+        (
+            "pack cut in half",
+            asr[..asr.len() / 2].to_vec(),
+            vad.clone(),
+        ),
+        (
+            "pack without its last byte",
+            asr[..asr.len() - 1].to_vec(),
+            vad.clone(),
+        ),
+        (
+            "pack with a damaged header",
+            damaged_header(&asr),
+            vad.clone(),
+        ),
+        ("VAD cut to 4 KiB", asr.clone(), vad[..4_096].to_vec()),
+        (
+            "VAD cut in half",
+            asr.clone(),
+            vad[..vad.len() / 2].to_vec(),
+        ),
+        (
+            "VAD with a damaged header",
+            asr.clone(),
+            damaged_header(&vad),
+        ),
+        (
+            "VAD that is the pack",
+            asr.clone(),
+            asr[..vad.len()].to_vec(),
+        ),
+    ];
+    for (case, asr, vad) in &cases {
+        let outcome = load_on_a_thread(asr, vad);
+        println!("{case}: {outcome:?}");
+        let error = outcome
+            .unwrap_or_else(|| panic!("{case}: the model library panicked or hung"))
+            .expect_err(case);
+        assert_eq!(error.code(), "ASR-LOAD", "{case}: {error:?}");
+    }
+
+    // Damage inside the weights is not something the library can see: it is
+    // the checksum that refuses such a file. Shown here, not asserted.
+    let weights = load_on_a_thread(&damaged_in_the_middle(&asr), &vad);
+    println!("pack with damaged weights and a matching checksum: {weights:?}");
+    assert!(weights.is_some(), "the model library panicked or hung");
+}
+
+/// Loads `asr` and `vad` as installed files with matching checksums. `None`
+/// when the loading thread panicked or did not answer in two minutes.
+fn load_on_a_thread(asr: &[u8], vad: &[u8]) -> Option<Result<(), Error>> {
+    let dir = tempfile::tempdir().unwrap();
+    let files = TinyFiles {
+        asr: dir.path().join("en-es-it-pt.tzf"),
+        vad: dir.path().join("silero_vad.onnx"),
+        asr_sha256: Some(sha256_hex(asr)),
+        vad_sha256: Some(sha256_hex(vad)),
+    };
+    fs::write(&files.asr, asr).unwrap();
+    fs::write(&files.vad, vad).unwrap();
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut backend = RealBackend::default();
+        let _ = done.send(backend.warm(&files, 1));
+    });
+    outcome.recv_timeout(MODEL_WAIT).ok()
 }
