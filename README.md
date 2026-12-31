@@ -76,8 +76,14 @@ sequenceDiagram
 
     U->>S: Hold right Option
     S->>T: Note frontmost app
-    S->>A: Start (load the model or connect)
-    S->>M: Open input
+    alt Local engine (tinyasr or Whisper)
+        S->>A: Start (load the model)
+        S->>M: Open input
+    else Cloud engine (Deepgram)
+        S->>M: Open input
+        S->>A: Start (connect)
+        Note over S,A: Speech during the connect waits in the capture queue
+    end
     S-->>H: listening
     loop While the key is held
         M->>S: Audio
@@ -152,7 +158,7 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | Local speech-to-text (tinyasr) | In progress | The default local engine. Needs its language pack (English, Spanish, Italian, Portuguese). Run with the real model on Windows x86_64 only so far |
 | Local speech-to-text (whisper.cpp) | In progress | Optional local engine, chosen in Settings. Needs a Whisper model |
 | Cloud speech-to-text (Deepgram) | In progress | Needs a key in the Keychain |
-| Cloud-to-local fallback when the stream drops | In progress | Continues on the configured local engine, tinyasr by default |
+| Cloud-to-local fallback when the stream drops | In progress | Continues on the configured local engine, tinyasr by default, or on the other local engine when only that one has an installed model |
 | Model download, checksum, cancel and delete | Implemented | From the Settings window and onboarding. Compressed downloads are verified before and after unpacking |
 | HUD overlay: state, level meter, engine badge | In progress | Shows live partial text from Deepgram and tinyasr; Whisper sends none |
 | Settings window | In progress | Engine mode, local engine, language, and the speech-models panel |
@@ -283,13 +289,14 @@ The default mode is `auto`: cloud if a Deepgram key is stored, otherwise local. 
 - **Local:** download a speech model. Nothing is downloaded until you press a download button, and no model ships with the app.
   - **Onboarding** (**Open Onboarding** in the menu) has a **Download speech model** step for the tinyasr pack. You can skip it.
   - **Settings** has a **Speech models** panel that lists the tinyasr pack and the Whisper models, with download, cancel and delete for each.
+  - A download keeps running when its window is closed. A window opened meanwhile shows it as in progress and can cancel it. A model cannot be deleted while it is downloading.
 - **Cloud:** store your Deepgram API key in the macOS Keychain as a generic password with service `whisperspree` and account `deepgram_api_key`.
 
 #### The tinyasr pack
 
 | | |
 |---|---|
-| Name | `en-es-it-pt`, shown as "TinyASR · English, Spanish, Italian, Portuguese" |
+| Name | `en-es-it-pt`, shown as "TinyASR Multilingual" with its languages on the line below |
 | Languages | English, Spanish, Italian, Portuguese |
 | Download | About 34 MB: the pack (32.2 MB) and the voice-activity model it needs (1.9 MB), both gzip-compressed |
 | On disk | About 39 MB: `en-es-it-pt.tzf` and `silero_vad.onnx` in `~/Library/Application Support/WhisperSpree/models/` |
@@ -312,7 +319,7 @@ The Language selector offers only those languages. To dictate in another languag
 
 How a local session picks its model:
 
-- **tinyasr** uses the installed pack that lists the session's language. Region tags are dropped (`en-US` is `en`) and `auto` is English. If the Language selector names a language whose pack is not installed, Settings shows a note with a download button, or says that no pack exists for it.
+- **tinyasr** uses the installed pack that lists the session's language. Region tags are dropped (`en-US` is `en`) and `auto` is English. If the Language selector names a language whose pack is not installed, Settings shows a note with a download button, or says that no pack exists for it; the note also says what dictation does meanwhile (the two points below).
 - **Whisper** uses the model named by `asr.localModel` in `settings.json` (default `small`). There is no selector for it yet.
 - If the configured local engine has nothing installed that can serve the session and the other local engine has, the other one is used and a warning is written to the log. A tinyasr pack is never used for a language it does not list.
 - If neither local engine can serve the session, dictation fails with `ASR-NOMODEL`. The model is loaded before the microphone opens, so nothing is recorded in that case.
@@ -343,7 +350,7 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo llvm-cov --manifest-path src-tauri/Cargo.toml --fail-under-lines 85 \
-  --ignore-filename-regex '(^|/)(hotkey/|inject/macos|context/macos|audio/capture)|(^|/)(lib\.rs|main\.rs)$'
+  --ignore-filename-regex '(^|/)(hotkey/|inject/macos|context/macos|audio/capture)|(^|/)(lib\.rs|main\.rs)$|(^|/)vendor/tinyasr/'
 
 # Hygiene: each command should print nothing
 grep -rnI --exclude-dir=target "danger_accept_invalid_certs" src-tauri/src src
@@ -414,7 +421,7 @@ flowchart TD
 
 To keep audio on your Mac, set the mode to `local`; `auto` uses the cloud whenever a Deepgram key is stored. Both local engines, tinyasr and Whisper, run entirely on the Mac.
 
-If the cloud stream drops during a dictation, the session continues on the configured local engine (tinyasr by default) when a model for it is installed; from that point the audio stays on the Mac.
+If the cloud stream drops during a dictation, the session continues on the configured local engine (tinyasr by default) when a model for it is installed, or on the other local engine when only that one has an installed model; from that point the audio stays on the Mac. With no local model installed the dictation ends with an error.
 
 Model files are fetched only when you press a download button in Settings or onboarding. No model ships with the app, and starting the app or dictating never starts a download.
 
@@ -438,7 +445,7 @@ App data lives in `~/Library/Application Support/WhisperSpree/`.
 ### Guard rails
 
 - The web UI's content security policy limits it to app content and the Tauri IPC channel.
-- Model downloads use HTTPS, follow redirects only to the model host and its storage domains, and must match a pinned SHA-256 before they are installed. A compressed download is checked again after unpacking, against a second pinned SHA-256 and a size cap.
+- Model downloads use HTTPS, are requested only from the model host (`huggingface.co`, `hf.co` and their subdomains), follow redirects only within those domains, and must match a pinned SHA-256 before they are installed. A compressed download is checked again after unpacking, against a second pinned SHA-256 and a size cap.
 - The tinyasr pack is fetched from a pinned revision of its repository, not from a moving branch.
 - CI fails if `danger_accept_invalid_certs` appears in the source, if the Rust core uses `std::process::Command` or print macros, or if the UI uses `eval` or `dangerouslySetInnerHTML`.
 - There is no analytics or crash-reporting code.
