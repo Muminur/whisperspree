@@ -5,7 +5,7 @@
 //! session action and sends that action down the supplied `mpsc` channel. The
 //! Tokio session owner is deliberately the consumer of that channel (§5.4).
 
-use crate::pipeline::DictationRuntime;
+use crate::pipeline::{DictationRuntime, PendingStop};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -575,6 +575,12 @@ pub fn spawn_rdev_listener(
 /// through the same runtime boundary used by IPC and the tray. The worker is
 /// deliberately separate from rdev and never runs session work in a raw input
 /// callback.
+///
+/// Actions reach the runtime in the order they were pressed. A stop is only
+/// requested here; a second thread waits for its result, because a stop does
+/// not end before the recognizer has and Escape must reach the runtime while
+/// it still waits (FR-1.3). Joining the returned handle also waits for the
+/// results of those stops.
 pub fn spawn_action_bridge(
     runtime: Arc<dyn DictationRuntime>,
     actions: Receiver<HotkeyAction>,
@@ -582,19 +588,55 @@ pub fn spawn_action_bridge(
     thread::Builder::new()
         .name("whisperspree-hotkey-actions".into())
         .spawn(move || {
+            let (stops, pending) = mpsc::channel::<PendingStop>();
+            let waiter = thread::Builder::new()
+                .name("whisperspree-hotkey-stops".into())
+                .spawn(move || {
+                    while let Ok(stopped) = pending.recv() {
+                        report(HotkeyAction::Stop, stopped());
+                    }
+                });
+            if let Err(error) = &waiter {
+                // `pending` went with the closure: every stop is then waited
+                // for on this thread, as before.
+                tracing::warn!(%error, "hotkey stop waiter did not start");
+            }
             while let Ok(action) = actions.recv() {
-                let result = match action {
-                    HotkeyAction::Start => runtime.start_dictation(),
-                    HotkeyAction::Stop => runtime.stop_dictation(),
-                    HotkeyAction::Cancel => runtime.cancel_dictation(),
-                    HotkeyAction::CancelSilent => runtime.cancel_silent_dictation(),
-                };
-                if let Err(error) = result {
-                    tracing::warn!(code = %error.code(), %error, ?action, "hotkey action dispatch failed");
-                }
+                dispatch_action(runtime.as_ref(), action, &stops);
+            }
+            drop(stops);
+            if let Ok(waiter) = waiter {
+                let _ = waiter.join();
             }
         })
         .expect("hotkey action bridge thread must start")
+}
+
+/// Hands one action to the runtime. Everything but a stop is waited for
+/// here; a stop is requested in its turn and its result is left to the
+/// thread behind `stops`, or waited for here when that thread is gone.
+fn dispatch_action(
+    runtime: &dyn DictationRuntime,
+    action: HotkeyAction,
+    stops: &Sender<PendingStop>,
+) {
+    let result = match action {
+        HotkeyAction::Start => runtime.start_dictation(),
+        HotkeyAction::Stop => match stops.send(runtime.stop_dictation_queued()) {
+            Ok(()) => return,
+            Err(mpsc::SendError(stopped)) => stopped(),
+        },
+        HotkeyAction::Cancel => runtime.cancel_dictation(),
+        HotkeyAction::CancelSilent => runtime.cancel_silent_dictation(),
+    };
+    report(action, result);
+}
+
+/// Logs a failed action with its code; never any transcript text.
+fn report(action: HotkeyAction, result: Result<(), crate::error::Error>) {
+    if let Err(error) = result {
+        tracing::warn!(code = %error.code(), %error, ?action, "hotkey action dispatch failed");
+    }
 }
 
 /// Spawn the rdev source plus a control-plane handle. Raw events and control
