@@ -214,7 +214,7 @@ async fn ec_1_1_gated_utterance_samples_are_retained_bounded_for_cloud_local_fal
                     VadDecision::Suppress,
                     VadDecision::SpeechStarted { buffered_frames: 1 },
                 ];
-                d.extend(std::iter::repeat(VadDecision::Feed).take(1_200));
+                d.extend(std::iter::repeat_n(VadDecision::Feed, 1_200));
                 d
             },
         },
