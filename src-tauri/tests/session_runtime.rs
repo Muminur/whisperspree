@@ -55,7 +55,7 @@ use std::{
     collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use whisperspree_lib::{
@@ -65,7 +65,7 @@ use whisperspree_lib::{
         local_whisper::{DecodedWindow, LocalDecoder},
         mode::EngineMode,
         model_manager::ModelManager,
-        tinyasr::{TinyBackend, TinyEvent, TinyFiles, TinyWord},
+        tinyasr::{TinyBackend, TinyEvent, TinyFiles, TinyLimits, TinyWord},
         AsrConfig, AsrEvent,
     },
     audio::{
@@ -112,6 +112,16 @@ struct World {
     cloud_samples: Arc<Mutex<usize>>,
     /// Spoken into the microphone while the websocket connects.
     said_while_connecting: Arc<Mutex<Option<Vec<f32>>>>,
+    /// Holds the tinyasr double inside `finish`, as a hung model would.
+    tiny_finish: Arc<(Mutex<FinishGate>, Condvar)>,
+    /// The bounds the provider gives its tinyasr engines; none is production's.
+    tiny_limits: Arc<Mutex<Option<TinyLimits>>>,
+}
+
+#[derive(Default)]
+struct FinishGate {
+    held: bool,
+    entered: usize,
 }
 
 impl World {
@@ -160,6 +170,23 @@ impl World {
         let pushes = self.tiny_pushes(session);
         let audio = pushes.iter().filter(|push| !push.all_zeros);
         audio.map(|push| push.samples).sum()
+    }
+    /// From now on the tinyasr double does not return from `finish`.
+    fn hold_tiny_finish(&self) {
+        self.tiny_finish.0.lock().unwrap().held = true;
+    }
+    fn release_tiny_finish(&self) {
+        self.tiny_finish.0.lock().unwrap().held = false;
+        self.tiny_finish.1.notify_all();
+    }
+    fn wait_for_tiny_finish(&self, entered: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut gate = self.tiny_finish.0.lock().unwrap();
+        while gate.entered < entered {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the model was not asked to finish in 10 s");
+            gate = self.tiny_finish.1.wait_timeout(gate, left).unwrap().0;
+        }
     }
     fn loaded_whisper_models(&self) -> Vec<String> {
         let mut log = self.log();
@@ -397,6 +424,14 @@ impl TinyBackend for Tiny {
     }
 
     fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
+        let (gate, changed) = &*self.world.tiny_finish;
+        let mut gate = gate.lock().unwrap();
+        gate.entered += 1;
+        changed.notify_all();
+        while gate.held {
+            gate = changed.wait(gate).unwrap();
+        }
+        drop(gate);
         if self.script.finish_fails {
             return Err(Error::AsrLoad("double: the model died".into()));
         }
@@ -564,7 +599,7 @@ impl Fixture {
     fn engines(&self) -> Engines {
         let world = self.world.clone();
         let tiny_world = self.world.clone();
-        InstalledEngines::new(
+        let mut engines = InstalledEngines::new(
             Arc::clone(&self.settings),
             ModelManager::new(self.dir.path()).unwrap(),
             self.keys.clone(),
@@ -578,7 +613,11 @@ impl Fixture {
                 Ok(Whisper(world.clone()))
             },
             move || Tiny::new(tiny_world.clone()),
-        )
+        );
+        if let Some(limits) = *self.world.tiny_limits.lock().unwrap() {
+            engines.set_tiny_limits(limits);
+        }
+        engines
     }
 
     fn settings(&self) -> Settings {
@@ -2228,4 +2267,122 @@ fn t3_19_a_tinyasr_session_is_opened_with_the_manifest_checksums_of_its_files() 
             vad_sha256: vad,
         }]
     );
+}
+
+// ---------------------------------------------------------------------------
+// T3.19 review: `finalize` is bounded and can be cancelled. The model double
+// is held inside `finish` until the test lets it go, so no bound here races
+// with a slow machine.
+// ---------------------------------------------------------------------------
+
+/// Releases the held model double when the test ends, also when it fails.
+struct ReleaseTinyFinish<'a>(&'a World);
+
+impl Drop for ReleaseTinyFinish<'_> {
+    fn drop(&mut self) {
+        self.0.release_tiny_finish();
+    }
+}
+
+#[test]
+fn t3_19_a_tinyasr_model_that_hangs_at_the_release_ends_in_asr_slow_then_idle() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    *world.tiny_limits.lock().unwrap() = Some(TinyLimits {
+        finalize_base: Duration::from_millis(100),
+        ..TinyLimits::default()
+    });
+    let mut session = fixture.build();
+    session.start().unwrap();
+    world.speak(&speech("f1_short"));
+    world.hold_tiny_finish();
+    let release = ReleaseTinyFinish(world);
+
+    let error = session.stop().expect_err("the model never finished");
+    assert_eq!(error.code(), "ASR-SLOW");
+    let log = lifecycle(world);
+    assert_eq!(
+        &log[log.len() - 5..],
+        [
+            "Finalizing",
+            "mic close",
+            "Error",
+            "failed ASR-SLOW",
+            "Idle"
+        ],
+        "{log:?}"
+    );
+    assert!(world.injected().is_empty());
+
+    // The session thread is free again: the next dictation works, while the
+    // old model call is still stuck and also after it returns.
+    world.wait_for_tiny_finish(1);
+    session.start().expect("the next session starts");
+    world.speak(&speech("f1_short"));
+    drop(release);
+    session.stop().expect("the next session finishes");
+    assert_eq!(world.injected(), ["tiny words"]);
+    assert_eq!(world.count("failed ASR-SLOW"), 1);
+}
+
+/// Esc while "Finalizing": the request must not wait for the model.
+#[test]
+fn fr_1_3_cancel_ends_a_session_that_is_still_finalizing() {
+    let fixture = Arc::new(Fixture::new(
+        serde_json::json!({"mode": "local"}),
+        &[PACK, VAD],
+    ));
+    let world = &fixture.world;
+    // Far beyond every deadline of this test: only the cancel can end it.
+    *world.tiny_limits.lock().unwrap() = Some(TinyLimits {
+        finalize_base: Duration::from_secs(600),
+        ..TinyLimits::default()
+    });
+    let builder = Arc::clone(&fixture);
+    let runtime = Arc::new(SessionRuntime::spawn(move || Ok(builder.build())));
+    runtime.start_dictation().unwrap();
+    world.speak(&speech("f1_short"));
+    world.hold_tiny_finish();
+    let release = ReleaseTinyFinish(world);
+
+    let (stopped_tx, stopped) = std::sync::mpsc::channel();
+    let stopping = Arc::clone(&runtime);
+    std::thread::spawn(move || stopped_tx.send(stopping.stop_dictation()));
+    world.wait_for_tiny_finish(1);
+    assert!(stopped.try_recv().is_err(), "the stop waits for the model");
+
+    let (cancelled_tx, cancelled) = std::sync::mpsc::channel();
+    let cancelling = Arc::clone(&runtime);
+    std::thread::spawn(move || cancelled_tx.send(cancelling.cancel_dictation()));
+    let wait = Duration::from_secs(10);
+    cancelled
+        .recv_timeout(wait)
+        .expect("the cancel is served while the model still finalizes")
+        .expect("the cancel succeeds");
+    stopped
+        .recv_timeout(wait)
+        .expect("the stop returns once the session is cancelled")
+        .expect("a cancelled stop is not a failure");
+
+    let log = lifecycle(world);
+    assert_eq!(
+        &log[log.len() - 4..],
+        ["Finalizing", "mic close", "cancelled", "Idle"],
+        "{log:?}"
+    );
+    assert_eq!(world.count("Idle"), 1, "{log:?}");
+    assert_eq!(world.count("Error"), 0, "{log:?}");
+    assert!(world.injected().is_empty());
+
+    // The next dictation is not affected by the cancel, by the model call
+    // that is still stuck, or by its late return.
+    runtime.start_dictation().expect("the next session starts");
+    world.speak(&speech("f1_short"));
+    drop(release);
+    runtime.stop_dictation().expect("the next session finishes");
+    assert_eq!(world.injected(), ["tiny words"]);
+    // A second Esc with nothing to cancel behaves as before.
+    runtime.toggle_dictation().unwrap();
+    runtime.cancel_dictation().unwrap();
+    assert_eq!(world.injected().len(), 1);
 }

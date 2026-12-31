@@ -51,7 +51,9 @@ use std::{
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{
-        tinyasr::{RealBackend, TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyWord},
+        tinyasr::{
+            RealBackend, TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyLimits, TinyWord,
+        },
         AsrConfig, AsrEvent, SpeechRecognizer,
     },
     error::Error,
@@ -1925,5 +1927,220 @@ async fn an_engine_on_the_real_backend_reports_a_bad_pack_at_start_and_starts_no
         assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
         let error = within("finalize", engine.finalize()).await.unwrap_err();
         assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time and memory bounds. A model that hangs must not keep the session thread
+// in `finalize` for good, and audio the model cannot keep up with must not
+// pile up without limit.
+//
+// Timing: the model double is held until the test lets it go, so a bound that
+// expires is never a race. The bounds below are short only to keep the tests
+// fast; every wait for them has the usual 10 s deadline.
+// ---------------------------------------------------------------------------
+
+/// A started session whose `finalize` gives up after 100 ms plus twice the
+/// queued audio, and whose queue takes one second of audio.
+async fn started_with_short_limits() -> (TinyAsrEngine, Fake, mpsc::Receiver<AsrEvent>, Installed) {
+    let installed = Installed::new();
+    let fake = Fake::default();
+    let limits = TinyLimits {
+        finalize_base: Duration::from_millis(100),
+        max_queued_audio: Duration::from_secs(1),
+        ..TinyLimits::default()
+    };
+    let mut engine = TinyAsrEngine::with_limits(fake.clone(), installed.files(), THREADS, limits);
+    let (tx, rx) = mpsc::channel(256);
+    within("start", engine.start(config(Some("en")), tx))
+        .await
+        .expect("start over installed files");
+    (engine, fake, rx, installed)
+}
+
+/// The numbers production runs with. The model decodes at 0.3 to 0.5 times
+/// real time on a desktop CPU and `finish` takes up to 1.3 s there, so twice
+/// the queued audio plus 5 s leaves a fourfold margin before a slow machine
+/// is mistaken for a hung model.
+#[test]
+fn the_default_finalize_bound_is_five_seconds_plus_twice_the_queued_audio() {
+    let limits = TinyLimits::default();
+    assert_eq!(limits.finalize_base, Duration::from_secs(5));
+    assert_eq!(limits.finalize_audio_factor, 2);
+    assert_eq!(limits.max_queued_audio, Duration::from_secs(60));
+
+    let seconds = |audio_s: u64| limits.finalize_bound(audio_s * 16_000).as_secs_f64();
+    assert_eq!(seconds(0), 5.0);
+    assert_eq!(seconds(1), 7.0);
+    // A whole EC-1.1 replay.
+    assert_eq!(seconds(30), 65.0);
+    // The queue never holds more than its limit, so this is the ceiling.
+    assert_eq!(seconds(60), 125.0);
+    assert_eq!(limits.finalize_bound(8_000), Duration::from_secs(6));
+}
+
+#[tokio::test]
+async fn finalize_gives_up_on_a_model_that_never_returns_from_finish() {
+    let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["kept"], 0.0))]);
+    fake.on_finish(1, vec![TinyEvent::Commit(words(&["late"], 1.0))]);
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    assert_eq!(labels(&mut rx, 1).await, ["S:kept"]);
+
+    let hold = fake.hold_finishes();
+    let error = within("finalize on a hung model", engine.finalize())
+        .await
+        .expect_err("the model never answered");
+    assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+    fake.wait_for_finishes_entered(1);
+    // The session is over for the engine: aborted, and failed for the caller.
+    let error = within("service", engine.service()).await.unwrap_err();
+    assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+    assert_eq!(
+        engine.feed(&audio(FRAME, 0.25)).unwrap_err().code(),
+        "ASR-SLOW"
+    );
+
+    // The model answers after all: nothing of it is delivered.
+    hold.release();
+    assert_eq!(
+        until_closed(&mut rx).await,
+        Vec::<String>::new(),
+        "the late result of an abandoned session is dropped"
+    );
+    eventually("the abandoned session to be closed", || {
+        fake.calls().last() == Some(&Call::Close)
+    })
+    .await;
+
+    // The next session starts clean on the same engine.
+    fake.on_finish(2, vec![TinyEvent::Commit(words(&["fresh"], 0.0))]);
+    let (tx, mut rx) = mpsc::channel(256);
+    within("the next start", engine.start(config(Some("en")), tx))
+        .await
+        .expect("the next session starts");
+    within("service of the next session", engine.service())
+        .await
+        .expect("the timeout belongs to the session before");
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    let transcript = within("the next finalize", engine.finalize())
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "fresh");
+    assert_eq!(until_closed(&mut rx).await, ["S:fresh"]);
+}
+
+#[tokio::test]
+async fn finalize_gives_up_on_a_model_that_never_returns_from_push() {
+    let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+    fake.after_samples(1, FRAME, vec![TinyEvent::Commit(words(&["late"], 0.0))]);
+    let hold = fake.hold_pushes();
+    engine.feed(&audio(FRAME, 0.25)).unwrap();
+    fake.wait_for_pushes_entered(1);
+
+    let error = within("finalize behind a hung push", engine.finalize())
+        .await
+        .expect_err("the model never answered");
+    assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+    // A second finalize does not wait again.
+    let error = within("the second finalize", engine.finalize())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+
+    hold.release();
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+    eventually("the abandoned session to be closed", || {
+        fake.calls().last() == Some(&Call::Close)
+    })
+    .await;
+    assert!(
+        !fake.calls().contains(&Call::Finish),
+        "an abandoned session is closed, not finished: {:?}",
+        fake.calls()
+    );
+    let mut rx = run_one_more_session(&mut engine).await;
+    assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+}
+
+/// The limit is on audio the model has not processed yet, not on the length
+/// of a dictation.
+#[tokio::test]
+async fn audio_the_model_has_processed_does_not_count_against_the_queue_limit() {
+    let (mut engine, fake, _rx, _installed) = started_with_short_limits().await;
+    for round in 1..=4 {
+        // 900 ms each, 3.6 s in all, against a limit of one second.
+        engine.feed(&audio(900 * SAMPLES_PER_MS, 0.25)).unwrap();
+        eventually("the model to take the audio", || {
+            fake.pushed().len() == round * 900 * SAMPLES_PER_MS
+        })
+        .await;
+        eventually("the queue to be counted as empty", || {
+            engine.queued_audio() == Duration::ZERO
+        })
+        .await;
+    }
+    let transcript = within("finalize", engine.finalize()).await.unwrap();
+    assert_eq!(transcript.text, "");
+}
+
+#[tokio::test]
+async fn more_queued_audio_than_the_limit_fails_the_session_instead_of_growing_the_queue() {
+    for silence in [false, true] {
+        let (mut engine, fake, mut rx, _installed) = started_with_short_limits().await;
+        let hold = fake.hold_pushes();
+        // Exactly the limit is still accepted: half a second, twice.
+        if silence {
+            engine.endpoint_silence(500).unwrap();
+            engine.endpoint_silence(500).unwrap();
+        } else {
+            engine.feed(&audio(500 * SAMPLES_PER_MS, 0.25)).unwrap();
+            engine.feed(&audio(500 * SAMPLES_PER_MS, 0.25)).unwrap();
+        }
+        assert_eq!(engine.queued_audio(), Duration::from_secs(1));
+        fake.wait_for_pushes_entered(1);
+
+        let refused = if silence {
+            engine.endpoint_silence(30)
+        } else {
+            engine.feed(&audio(FRAME, 0.25))
+        };
+        let error = refused.expect_err("the queue is full");
+        assert_eq!(error.code(), "ASR-SLOW", "silence {silence}: {error:?}");
+        assert_eq!(
+            engine.queued_audio(),
+            Duration::from_secs(1),
+            "what is refused is not queued"
+        );
+        // The session has failed as a whole, not just this frame.
+        for (call, result) in [
+            ("feed", engine.feed(&audio(FRAME, 0.25))),
+            ("endpoint_silence", engine.endpoint_silence(700)),
+        ] {
+            assert_eq!(result.unwrap_err().code(), "ASR-SLOW", "{call}");
+        }
+        let error = within("service", engine.service()).await.unwrap_err();
+        assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+        let error = within("finalize", engine.finalize()).await.unwrap_err();
+        assert_eq!(error.code(), "ASR-SLOW", "{error:?}");
+
+        hold.release();
+        assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+        let mut rx = run_one_more_session(&mut engine).await;
+        assert_eq!(until_closed(&mut rx).await, Vec::<String>::new());
+        assert!(
+            fake.pushed().len() <= MAX_SLICE,
+            "the queued second is dropped with the session: {} samples reached the model",
+            fake.pushed().len()
+        );
+
+        // The next session starts with an empty queue.
+        let (tx, _rx) = mpsc::channel(256);
+        within("start", engine.start(config(Some("en")), tx))
+            .await
+            .unwrap();
+        assert_eq!(engine.queued_audio(), Duration::ZERO);
+        engine.feed(&audio(900 * SAMPLES_PER_MS, 0.25)).unwrap();
+        within("finalize", engine.finalize()).await.unwrap();
     }
 }
