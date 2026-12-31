@@ -1772,7 +1772,12 @@ mod tests {
         }
 
         fn model_details(&self, id: &str) -> Result<ModelDetails, ModelManagerError> {
-            let support = self.support_files.lock().unwrap().iter().any(|file| file == id);
+            let support = self
+                .support_files
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|file| file == id);
             Ok(ModelDetails {
                 engine: if support {
                     ModelEngine::Vad
@@ -2299,7 +2304,11 @@ mod tests {
             .start_download("tiny".into(), |_| {})
             .expect_err("one download of a model at a time");
         assert_eq!(second.code, "ASR-LOAD");
-        assert_eq!(downloading(&state, "tiny"), json!(true), "the first runs on");
+        assert_eq!(
+            downloading(&state, "tiny"),
+            json!(true),
+            "the first runs on"
+        );
 
         tauri::async_runtime::block_on(state.cancel_download("tiny"))
             .unwrap_or_else(|_| panic!("cancel must complete"));
@@ -2405,7 +2414,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn download(&self, _id: String, _on_progress: ModelProgressCallback) -> ModelDownloadFuture {
+        fn download(
+            &self,
+            _id: String,
+            _on_progress: ModelProgressCallback,
+        ) -> ModelDownloadFuture {
             Box::pin(async {
                 // Nothing listens on port 1; reqwest names the URL in its text.
                 let request = crate::network::guard::NetworkGuard::for_api()?.request(LEAKY_URL)?;

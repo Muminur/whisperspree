@@ -1274,10 +1274,7 @@ mod tests {
 
     #[test]
     fn ec_1_3_manifest_and_override_require_https_base_urls() {
-        let insecure = FIXTURE_MANIFEST.replace(
-            "https://models.hf.co/",
-            "http://models.hf.co/",
-        );
+        let insecure = FIXTURE_MANIFEST.replace("https://models.hf.co/", "http://models.hf.co/");
         assert!(matches!(
             ModelManifest::from_json(&insecure),
             Err(ModelManagerError::InvalidManifest(_))
@@ -1716,9 +1713,8 @@ mod tests {
             manifest_of(vec![whisper, pack, vad_entry()])
         };
 
-        let manifest =
-            ModelManifest::from_json(&own_base("https://packs.hf.co/rev/models"))
-                .expect("an HTTPS per-entry base_url is valid");
+        let manifest = ModelManifest::from_json(&own_base("https://packs.hf.co/rev/models"))
+            .expect("an HTTPS per-entry base_url is valid");
         let url_of = |id: &str| {
             manifest
                 .models
@@ -2592,7 +2588,9 @@ mod tests {
             entry
         };
         let manifest = |base_url: &str, entry: Value| {
-            ModelManifest::from_json(&json!({ "base_url": base_url, "models": [entry] }).to_string())
+            ModelManifest::from_json(
+                &json!({ "base_url": base_url, "models": [entry] }).to_string(),
+            )
         };
 
         for allowed in [
