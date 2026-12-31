@@ -1,0 +1,665 @@
+//! tinyasr streaming recognizer behind the §9.3 boundary.
+//!
+//! A `push` of 30 ms of audio can take hundreds of milliseconds and `finish`
+//! over a second, so one dedicated thread owns the [`TinyBackend`]. The engine
+//! only enqueues: `feed` never waits, and `start`/`finalize` await a reply
+//! without blocking the async executor. Tests drive the engine through an
+//! in-memory backend; [`RealBackend`] is the glue over the vendored library.
+
+use super::{AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer};
+use crate::{error::Error, ipc::events::WordTiming};
+use async_trait::async_trait;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc, Arc, Mutex, PoisonError,
+    },
+    time::Instant,
+};
+use tokio::sync::{mpsc, oneshot};
+
+const SAMPLES_PER_MS: usize = 16;
+/// 320 ms, the model's streaming chunk. A longer `feed` (EC-1.1 replays up to
+/// 30 s at once) is cut into slices so an abort is noticed between them.
+const MAX_SLICE_SAMPLES: usize = 320 * SAMPLES_PER_MS;
+/// One language per session; "auto" is English in this version.
+const DEFAULT_LANGUAGE: &str = "en";
+
+/// A recognized word. `join` means it is written without a space before it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TinyWord {
+    pub text: String,
+    pub start_s: f32,
+    pub end_s: f32,
+    pub join: bool,
+}
+
+/// What the model reports, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TinyEvent {
+    /// Final words, after all earlier ones.
+    Commit(Vec<TinyWord>),
+    /// Replaces every committed word of the session.
+    Replace(Vec<TinyWord>),
+    /// The words that are not final yet, replacing the previous partial.
+    Partial {
+        open: Vec<TinyWord>,
+        tail: Vec<TinyWord>,
+    },
+}
+
+/// The installed model files of one language pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TinyFiles {
+    pub asr: PathBuf,
+    pub vad: PathBuf,
+}
+
+/// The model-owning boundary. It is created on the caller's thread and from
+/// then on only called from the engine's worker thread. No implementation may
+/// initiate a network request: models are installed by `ModelManager`.
+pub trait TinyBackend: Send + 'static {
+    /// Loads the model files and opens one session; returns the language code in use.
+    fn open(&mut self, asr: &Path, vad: &Path, lang: &str, threads: usize)
+        -> Result<String, Error>;
+    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent>;
+    fn finish(&mut self) -> Vec<TinyEvent>;
+    fn close(&mut self);
+}
+
+enum Command {
+    Start {
+        generation: u64,
+        files: TinyFiles,
+        language: String,
+        threads: usize,
+        events: mpsc::Sender<AsrEvent>,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
+    Audio {
+        generation: u64,
+        samples: Vec<f32>,
+    },
+    Silence {
+        generation: u64,
+        samples: usize,
+    },
+    Finish {
+        generation: u64,
+        reply: oneshot::Sender<FinalTranscript>,
+    },
+    /// Wakes the worker so it closes an aborted session.
+    Aborted,
+}
+
+/// Streaming local engine. Every session gets a new generation number; the
+/// worker drops whatever belongs to an older one, so `abort` only has to bump
+/// the number and never waits for the model.
+pub struct TinyAsrEngine {
+    commands: std_mpsc::Sender<Command>,
+    /// The generation that may still produce events.
+    live: Arc<AtomicU64>,
+    generation: u64,
+    files: TinyFiles,
+    threads: usize,
+}
+
+impl TinyAsrEngine {
+    /// Starts the worker thread. Nothing is loaded until `start`. The thread
+    /// ends when the engine is dropped; it is never joined.
+    pub fn new(backend: impl TinyBackend, files: TinyFiles, threads: usize) -> Self {
+        let (commands, queue) = std_mpsc::channel();
+        let live = Arc::new(AtomicU64::new(0));
+        let worker = Worker {
+            backend: Box::new(backend),
+            live: Arc::clone(&live),
+            session: None,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("whisperspree-tinyasr".into())
+            .spawn(move || worker.run(queue));
+        if let Err(error) = spawned {
+            // The queue is gone with the closure, so `start` reports the failure.
+            tracing::error!(%error, "tinyasr worker thread did not start");
+        }
+        Self {
+            commands,
+            live,
+            generation: 0,
+            files,
+            threads,
+        }
+    }
+
+    /// Ends the current generation and returns the next one.
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.generation
+    }
+
+    fn send(&self, command: Command) -> Result<(), Error> {
+        self.commands.send(command).map_err(|_| worker_stopped())
+    }
+}
+
+fn worker_stopped() -> Error {
+    Error::AsrLoad("tinyasr worker stopped".into())
+}
+
+#[async_trait]
+impl SpeechRecognizer for TinyAsrEngine {
+    async fn start(&mut self, cfg: AsrConfig, tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        let generation = self.next_generation();
+        let (reply, opened) = oneshot::channel();
+        self.send(Command::Start {
+            generation,
+            files: self.files.clone(),
+            language: session_language(cfg.language.as_deref()),
+            threads: self.threads,
+            events: tx,
+            reply,
+        })?;
+        opened.await.map_err(|_| worker_stopped())?
+    }
+
+    fn feed(&mut self, pcm_16k_mono: &[f32]) -> Result<(), Error> {
+        self.send(Command::Audio {
+            generation: self.generation,
+            samples: pcm_16k_mono.to_vec(),
+        })
+    }
+
+    /// The voice gate drops silence; the model needs it to end a sentence.
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        self.send(Command::Silence {
+            generation: self.generation,
+            samples: silence_ms as usize * SAMPLES_PER_MS,
+        })
+    }
+
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        let (reply, finished) = oneshot::channel();
+        self.send(Command::Finish {
+            generation: self.generation,
+            reply,
+        })?;
+        finished
+            .await
+            .map_err(|_| Error::AsrLoad("tinyasr session ended before it was finalized".into()))
+    }
+
+    async fn abort(&mut self) {
+        self.next_generation();
+        let _ = self.commands.send(Command::Aborted);
+    }
+}
+
+/// One bare lower-case language code: region tags are stripped (`en-US`,
+/// `EN_us` → `en`) and no choice or "auto" means English.
+fn session_language(configured: Option<&str>) -> String {
+    let configured = configured.map_or("", str::trim);
+    if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
+        return DEFAULT_LANGUAGE.to_owned();
+    }
+    let bare = configured.split(['-', '_']).next().unwrap_or_default();
+    bare.to_lowercase()
+}
+
+struct Segment {
+    text: String,
+    words: Vec<WordTiming>,
+}
+
+impl Segment {
+    fn new(words: &[TinyWord]) -> Self {
+        Self {
+            text: join_words(words.iter()),
+            words: word_timings(words),
+        }
+    }
+}
+
+/// The worker's side of one started session.
+struct Session {
+    generation: u64,
+    live: Arc<AtomicU64>,
+    events: mpsc::Sender<AsrEvent>,
+    language: String,
+    segments: Vec<Segment>,
+    samples: usize,
+    partials: usize,
+}
+
+impl Session {
+    /// False once the engine aborted or restarted: nothing may be sent anymore.
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::SeqCst) == self.generation
+    }
+
+    fn apply(&mut self, events: Vec<TinyEvent>) {
+        for event in events {
+            match event {
+                TinyEvent::Commit(words) if words.is_empty() => {}
+                TinyEvent::Commit(words) => {
+                    let segment = Segment::new(&words);
+                    // The session task drains this channel on its own task, so
+                    // waiting for room here cannot stall the session.
+                    let _ = self.events.blocking_send(AsrEvent::Segment {
+                        text: segment.text.clone(),
+                        words: segment.words.clone(),
+                    });
+                    self.segments.push(segment);
+                }
+                TinyEvent::Replace(words) => {
+                    self.segments.clear();
+                    if !words.is_empty() {
+                        self.segments.push(Segment::new(&words));
+                    }
+                }
+                TinyEvent::Partial { open, tail } => {
+                    self.partials += 1;
+                    // A preview is replaced by the next one; never wait for room.
+                    let _ = self.events.try_send(AsrEvent::Partial {
+                        text: join_words(open.iter().chain(&tail)),
+                    });
+                }
+            }
+        }
+    }
+
+    fn transcript(&self) -> FinalTranscript {
+        let texts: Vec<&str> = self
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect();
+        FinalTranscript {
+            text: texts.join(" "),
+            words: self
+                .segments
+                .iter()
+                .flat_map(|segment| segment.words.iter().cloned())
+                .collect(),
+            language: Some(self.language.clone()),
+        }
+    }
+}
+
+/// The session `generation` belongs to, while it may still produce events.
+fn current(session: &mut Option<Session>, generation: u64) -> Option<&mut Session> {
+    session
+        .as_mut()
+        .filter(|session| session.generation == generation && session.is_live())
+}
+
+struct Worker {
+    backend: Box<dyn TinyBackend>,
+    live: Arc<AtomicU64>,
+    session: Option<Session>,
+}
+
+impl Worker {
+    /// Runs until the engine is dropped. The backend is dropped on this thread.
+    fn run(mut self, queue: std_mpsc::Receiver<Command>) {
+        while let Ok(command) = queue.recv() {
+            if self.session.as_ref().is_some_and(|open| !open.is_live()) {
+                self.close();
+            }
+            match command {
+                Command::Start {
+                    generation,
+                    files,
+                    language,
+                    threads,
+                    events,
+                    reply,
+                } => {
+                    let opened = self.start(generation, &files, &language, threads, events);
+                    let _ = reply.send(opened);
+                }
+                Command::Audio {
+                    generation,
+                    samples,
+                } => {
+                    self.push(generation, &samples);
+                }
+                Command::Silence {
+                    generation,
+                    samples,
+                } => {
+                    let zeros = vec![0.0; samples.min(MAX_SLICE_SAMPLES)];
+                    let mut left = samples;
+                    while left > 0 && self.push(generation, &zeros[..left.min(zeros.len())]) {
+                        left -= left.min(zeros.len());
+                    }
+                }
+                Command::Finish { generation, reply } => {
+                    if let Some(transcript) = self.finish(generation) {
+                        let _ = reply.send(transcript);
+                    }
+                }
+                Command::Aborted => {}
+            }
+        }
+        self.close();
+    }
+
+    fn start(
+        &mut self,
+        generation: u64,
+        files: &TinyFiles,
+        language: &str,
+        threads: usize,
+        events: mpsc::Sender<AsrEvent>,
+    ) -> Result<(), Error> {
+        self.close();
+        let started = Instant::now();
+        let language = self
+            .backend
+            .open(&files.asr, &files.vad, language, threads)
+            .inspect_err(|error| {
+                tracing::warn!(code = error.code(), "tinyasr session did not open");
+            })?;
+        tracing::debug!(
+            language = %language,
+            threads,
+            open_ms = started.elapsed().as_millis() as u64,
+            "tinyasr session opened"
+        );
+        self.session = Some(Session {
+            generation,
+            live: Arc::clone(&self.live),
+            events,
+            language,
+            segments: Vec::new(),
+            samples: 0,
+            partials: 0,
+        });
+        Ok(())
+    }
+
+    /// Pushes `samples` in slices. False once the session is gone or aborted;
+    /// what the model returns after an abort is dropped.
+    fn push(&mut self, generation: u64, samples: &[f32]) -> bool {
+        for slice in samples.chunks(MAX_SLICE_SAMPLES) {
+            let Some(session) = current(&mut self.session, generation) else {
+                return false;
+            };
+            let events = self.backend.push(slice);
+            if !session.is_live() {
+                return false;
+            }
+            session.samples += slice.len();
+            session.apply(events);
+        }
+        true
+    }
+
+    fn finish(&mut self, generation: u64) -> Option<FinalTranscript> {
+        let session = current(&mut self.session, generation)?;
+        let started = Instant::now();
+        let events = self.backend.finish();
+        if !session.is_live() {
+            return None;
+        }
+        session.apply(events);
+        let transcript = session.transcript();
+        // §12 P-3: counts and durations only, never text.
+        tracing::debug!(
+            audio_ms = (session.samples / SAMPLES_PER_MS) as u64,
+            segments = session.segments.len(),
+            words = transcript.words.len(),
+            partials = session.partials,
+            finish_ms = started.elapsed().as_millis() as u64,
+            "tinyasr session finished"
+        );
+        self.close();
+        Some(transcript)
+    }
+
+    fn close(&mut self) {
+        if self.session.take().is_some() {
+            self.backend.close();
+        }
+    }
+}
+
+/// A space before each word unless it is marked `join` or starts the text.
+fn join_words<'a>(words: impl Iterator<Item = &'a TinyWord>) -> String {
+    let mut text = String::new();
+    for word in words {
+        if !word.join && !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&word.text);
+    }
+    text
+}
+
+/// Timings at whitespace-word granularity (§8.2): a `join` word extends the
+/// word before it.
+fn word_timings(words: &[TinyWord]) -> Vec<WordTiming> {
+    let mut timings: Vec<WordTiming> = Vec::new();
+    for word in words {
+        let (start, end) = (seconds_to_ms(word.start_s), seconds_to_ms(word.end_s));
+        match timings.last_mut().filter(|_| word.join) {
+            Some(last) => {
+                last.w.push_str(&word.text);
+                last.e = last.e.max(end);
+            }
+            None => timings.push(WordTiming {
+                w: word.text.clone(),
+                s: start,
+                e: end.max(start),
+            }),
+        }
+    }
+    timings
+}
+
+fn seconds_to_ms(seconds: f32) -> u32 {
+    // `as` saturates: a negative or NaN time becomes 0.
+    (f64::from(seconds) * 1_000.0).round() as u32
+}
+
+// --- Production backend ------------------------------------------------------
+//
+// `tinyasr::Session` borrows the `Models` it was created from and is not
+// `Send`, so the pair cannot be stored in a struct that moves between threads.
+// `RealBackend` therefore holds only a channel: a model thread keeps the models
+// in a stack frame, the session borrows from that frame, and both are created
+// and dropped there. The thread starts at the first `open` and ends when the
+// backend is dropped.
+
+type Loaded = (TinyFiles, usize, Arc<::tinyasr::Models>);
+type ModelCache = Arc<Mutex<Option<Loaded>>>;
+
+enum Call {
+    Open {
+        files: TinyFiles,
+        lang: String,
+        threads: usize,
+        reply: std_mpsc::Sender<Result<String, Error>>,
+    },
+    Push(Vec<f32>, std_mpsc::Sender<Vec<TinyEvent>>),
+    Finish(std_mpsc::Sender<Vec<TinyEvent>>),
+    Close,
+}
+
+/// [`TinyBackend`] over the vendored tinyasr library. Loads nothing until `open`.
+#[derive(Default)]
+pub struct RealBackend {
+    models: ModelCache,
+    calls: Option<std_mpsc::Sender<Call>>,
+}
+
+impl RealBackend {
+    /// A backend for another engine that reuses the models this one loaded, so
+    /// a second dictation does not load the same files again.
+    pub fn sharing_models(&self) -> Self {
+        Self {
+            models: Arc::clone(&self.models),
+            calls: None,
+        }
+    }
+
+    /// Sends one call to the model thread and waits for its answer. `None`
+    /// when no session is open or the thread is gone.
+    fn ask<T>(&mut self, call: impl FnOnce(std_mpsc::Sender<T>) -> Call) -> Option<T> {
+        let models = &self.models;
+        let calls = self.calls.get_or_insert_with(|| {
+            let (calls, queue) = std_mpsc::channel();
+            let models = Arc::clone(models);
+            let _ = std::thread::Builder::new()
+                .name("whisperspree-tinyasr-model".into())
+                .spawn(move || serve_models(&models, &queue));
+            calls
+        });
+        let (reply, answer) = std_mpsc::channel();
+        calls.send(call(reply)).ok()?;
+        answer.recv().ok()
+    }
+}
+
+impl TinyBackend for RealBackend {
+    fn open(
+        &mut self,
+        asr: &Path,
+        vad: &Path,
+        lang: &str,
+        threads: usize,
+    ) -> Result<String, Error> {
+        let files = TinyFiles {
+            asr: asr.to_path_buf(),
+            vad: vad.to_path_buf(),
+        };
+        let lang = lang.to_owned();
+        self.ask(|reply| Call::Open {
+            files,
+            lang,
+            threads,
+            reply,
+        })
+        .unwrap_or_else(|| Err(Error::AsrLoad("tinyasr model thread stopped".into())))
+    }
+
+    fn push(&mut self, pcm: &[f32]) -> Vec<TinyEvent> {
+        self.ask(|reply| Call::Push(pcm.to_vec(), reply))
+            .unwrap_or_default()
+    }
+
+    fn finish(&mut self) -> Vec<TinyEvent> {
+        self.ask(Call::Finish).unwrap_or_default()
+    }
+
+    fn close(&mut self) {
+        if let Some(calls) = &self.calls {
+            let _ = calls.send(Call::Close);
+        }
+    }
+}
+
+/// The model thread: one session at a time, borrowing the models held here.
+fn serve_models(cache: &ModelCache, queue: &std_mpsc::Receiver<Call>) {
+    let mut next = queue.recv().ok();
+    while let Some(call) = next.take() {
+        // Without an open session only `Open` means anything; the other calls
+        // drop their reply channel, which the caller reads as "no events".
+        if let Call::Open {
+            files,
+            lang,
+            threads,
+            reply,
+        } = call
+        {
+            match load_models(cache, &files, threads) {
+                Err(error) => drop(reply.send(Err(error))),
+                Ok(models) => {
+                    match ::tinyasr::Session::new(&models, &lang, ::tinyasr::Options::default()) {
+                        Err(_) => drop(reply.send(Err(Error::AsrNoModel(format!(
+                            "the installed tinyasr pack has no language '{lang}'"
+                        ))))),
+                        Ok(mut session) => {
+                            let _ = reply.send(Ok(session.lang().to_owned()));
+                            next = serve_session(&mut session, queue);
+                        }
+                    }
+                }
+            }
+        }
+        next = next.or_else(|| queue.recv().ok());
+    }
+}
+
+/// Serves one session until it is closed. Returns the `Open` that replaced it.
+fn serve_session(
+    session: &mut ::tinyasr::Session<'_>,
+    queue: &std_mpsc::Receiver<Call>,
+) -> Option<Call> {
+    loop {
+        match queue.recv().ok()? {
+            Call::Push(pcm, reply) => drop(reply.send(tiny_events(session.push(&pcm)))),
+            Call::Finish(reply) => drop(reply.send(tiny_events(session.finish()))),
+            Call::Close => return None,
+            open @ Call::Open { .. } => return Some(open),
+        }
+    }
+}
+
+/// The cached models for `files`, loaded again only when the files or the
+/// thread count change.
+fn load_models(
+    cache: &ModelCache,
+    files: &TinyFiles,
+    threads: usize,
+) -> Result<Arc<::tinyasr::Models>, Error> {
+    let mut cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, _, models)) = cached
+        .as_ref()
+        .filter(|(loaded, with, _)| loaded == files && *with == threads)
+    {
+        return Ok(Arc::clone(models));
+    }
+    // Release the old models first; two sets need not fit in memory.
+    *cached = None;
+    if !files.asr.is_file() || !files.vad.is_file() {
+        return Err(Error::AsrNoModel(
+            "no installed tinyasr language pack".into(),
+        ));
+    }
+    let mut models = ::tinyasr::Models::load_file(&files.asr, &files.vad)
+        .map_err(|error| Error::AsrLoad(format!("loading tinyasr model: {error}")))?;
+    models.set_threads(threads);
+    let models = Arc::new(models);
+    *cached = Some((files.clone(), threads, Arc::clone(&models)));
+    Ok(models)
+}
+
+fn tiny_events(events: Vec<::tinyasr::Event>) -> Vec<TinyEvent> {
+    let words = |words: Vec<::tinyasr::Word>| -> Vec<TinyWord> {
+        words
+            .into_iter()
+            .map(|word| TinyWord {
+                text: word.text,
+                start_s: word.start,
+                end_s: word.end,
+                join: word.join,
+            })
+            .collect()
+    };
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            ::tinyasr::Event::Commit(committed) => Some(TinyEvent::Commit(words(committed))),
+            ::tinyasr::Event::Replace(replaced) => Some(TinyEvent::Replace(words(replaced))),
+            ::tinyasr::Event::Partial { open, tail } => Some(TinyEvent::Partial {
+                open: words(open),
+                tail: words(tail),
+            }),
+            // End-of-turn diagnostics.
+            ::tinyasr::Event::Eou { .. } => None,
+        })
+        .collect()
+}
