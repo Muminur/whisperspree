@@ -632,8 +632,9 @@ mod tests {
             "hotkey": { "mode": "push_to_talk", "pushToTalkKey": "AltRight",
                         "toggleCombo": "Ctrl+Alt+Space", "escCancels": true },
             "audio": { "inputDeviceId": null },
-            "asr": { "localModel": "small", "effectiveLocalModel": null,
-                     "cloudProvider": "deepgram", "language": "auto" },
+            "asr": { "localEngine": "tinyasr", "localModel": "small",
+                     "effectiveLocalModel": null, "cloudProvider": "deepgram",
+                     "language": "auto" },
             "postprocess": { "enabled": true, "personaId": "clean",
                              "llmProvider": "anthropic",
                              "modelFast": "claude-haiku-4-5",
@@ -1183,6 +1184,152 @@ mod tests {
                 std::fs::read(tmp.path().join("settings.json.corrupt")).unwrap(),
                 broken
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // `asr.localEngine` (T3.19): "tinyasr" | "whisper", default "tinyasr".
+    // Read through the wire JSON so the tests name the field the frontend
+    // sees.
+    // -----------------------------------------------------------------------
+
+    fn local_engine(settings: &Settings) -> Value {
+        serde_json::to_value(settings).expect("serialize Settings")["asr"]["localEngine"].clone()
+    }
+
+    fn on_disk(dir: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap()
+    }
+
+    /// Decision 3: tinyasr is the default local engine; the whisper tier and
+    /// the other defaults stay as they were.
+    #[test]
+    fn the_default_local_engine_is_tinyasr() {
+        let defaults = Settings::default();
+        assert_eq!(local_engine(&defaults), "tinyasr");
+        assert_eq!(defaults.mode, "auto");
+        assert_eq!(defaults.asr.local_model, "small");
+        assert_eq!(defaults.asr.language, "auto");
+        assert_eq!(defaults.version, 1);
+    }
+
+    /// Decision 3: a file written before the field existed reads as tinyasr,
+    /// with no version bump and without being rewritten by the read.
+    #[test]
+    fn existing_settings_without_local_engine_read_as_tinyasr() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let mut stored = prd_8_3_json();
+        stored["asr"]
+            .as_object_mut()
+            .unwrap()
+            .remove("localEngine")
+            .expect("the §8.3 literal names localEngine");
+        stored["asr"]["localModel"] = serde_json::json!("medium");
+        stored["mode"] = serde_json::json!("local");
+        let bytes = serde_json::to_string_pretty(&stored).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let settings = store.get().expect("an older settings.json still loads");
+        assert_eq!(local_engine(&settings), "tinyasr");
+        assert_eq!(settings.version, 1, "no settings version bump");
+        assert_eq!(settings.asr.local_model, "medium");
+        assert_eq!(settings.mode, "local");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            bytes,
+            "reading must not rewrite the file"
+        );
+
+        let saved = store
+            .update(serde_json::json!({ "hud": { "showPartials": false } }))
+            .expect("an older settings.json stays writable");
+        assert_eq!(local_engine(&saved), "tinyasr");
+        let after = on_disk(tmp.path());
+        assert_eq!(after["version"], 1);
+        assert_eq!(after["asr"]["localEngine"], "tinyasr");
+        assert_eq!(after["asr"]["localModel"], "medium");
+    }
+
+    /// Whisper stays selectable: the choice is returned, persisted and read
+    /// back by a fresh store.
+    #[test]
+    fn local_engine_whisper_round_trips() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let updated = store
+            .update(serde_json::json!({ "asr": { "localEngine": "whisper" } }))
+            .expect("update");
+        assert_eq!(local_engine(&updated), "whisper");
+        assert_eq!(
+            updated.asr.local_model, "small",
+            "sibling fields are untouched"
+        );
+        assert_eq!(on_disk(tmp.path())["asr"]["localEngine"], "whisper");
+
+        let fresh = SettingsStore::new(tmp.path().to_path_buf());
+        assert_eq!(local_engine(&fresh.get().expect("get")), "whisper");
+
+        let back = fresh
+            .update(serde_json::json!({ "asr": { "localEngine": "tinyasr" } }))
+            .expect("update");
+        assert_eq!(local_engine(&back), "tinyasr");
+    }
+
+    /// Q8-c reject-by-ignore, exactly as for `mode` and `hotkey.mode`: an
+    /// unknown or wrong-type value in a patch is dropped and the previous
+    /// value survives; one already on disk reads as the default.
+    #[test]
+    fn an_unknown_local_engine_is_rejected_or_ignored() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        store
+            .update(serde_json::json!({ "asr": { "localEngine": "whisper" } }))
+            .expect("seed a non-default engine");
+
+        for invalid in [
+            serde_json::json!("vosk"),
+            serde_json::json!("Whisper"),
+            serde_json::json!(""),
+            serde_json::json!(7),
+            Value::Null,
+        ] {
+            let after = store
+                .update(serde_json::json!({
+                    "asr": { "localEngine": invalid, "language": "es" }
+                }))
+                .expect("an invalid enum patch must not error, only be ignored");
+            assert_eq!(
+                local_engine(&after),
+                "whisper",
+                "{invalid} must be dropped, keeping the previous engine"
+            );
+            assert_eq!(after.asr.language, "es", "valid siblings still apply");
+            assert_eq!(on_disk(tmp.path())["asr"]["localEngine"], "whisper");
+        }
+
+        // A hand-edited file: the bad value costs only its own field.
+        let mut stored = on_disk(tmp.path());
+        stored["asr"]["localEngine"] = serde_json::json!("vosk");
+        std::fs::write(tmp.path().join("settings.json"), stored.to_string()).unwrap();
+        let read = store.get().expect("get must not fail");
+        assert_eq!(local_engine(&read), "tinyasr");
+        assert_eq!(read.asr.language, "es");
+    }
+
+    /// The pure pass itself, next to `validate_clamps_timeout_ms`.
+    #[test]
+    fn validate_drops_an_unknown_local_engine_and_keeps_known_ones() {
+        let mut invalid = serde_json::json!({ "asr": { "localEngine": "vosk", "language": "en" } });
+        validate(&mut invalid);
+        assert_eq!(invalid, serde_json::json!({ "asr": { "language": "en" } }));
+
+        for engine in ["tinyasr", "whisper"] {
+            let mut valid = serde_json::json!({ "asr": { "localEngine": engine } });
+            validate(&mut valid);
+            assert_eq!(valid["asr"]["localEngine"], engine);
         }
     }
 }

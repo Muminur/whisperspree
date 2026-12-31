@@ -226,23 +226,57 @@ fn fr_0_5_model_info_round_trips_prd_shape_and_omits_absent_path() {
         "sizeBytes": 466_000_000_u64,
         "installed": true,
         "path": "/Library/Application Support/WhisperSpree/models/small.bin",
+        "engine": "whisper",
+        "languages": [],
     });
     let not_installed = json!({
         "id": "large-v3",
         "label": "Large v3",
         "sizeBytes": 3_100_000_000_u64,
         "installed": false,
+        "engine": "whisper",
+        "languages": [],
+    });
+    // T3.19: a tinyasr pack names its engine and the languages it serves.
+    let pack = json!({
+        "id": "en-es-it-pt",
+        "label": "English, Spanish, Italian, Portuguese",
+        "sizeBytes": 32_201_841_u64,
+        "installed": false,
+        "engine": "tinyasr",
+        "languages": ["en", "es", "it", "pt"],
     });
 
-    for wire in [installed, not_installed] {
-        let model: commands::ModelInfo = serde_json::from_value(wire.clone())
-            .expect("T0.5 §9.1 list_models must accept {id,label,sizeBytes,installed,path?}");
+    for wire in [installed, not_installed, pack] {
+        let model: commands::ModelInfo = serde_json::from_value(wire.clone()).expect(
+            "§9.1 list_models must accept {id,label,sizeBytes,installed,path?,engine,languages}",
+        );
         assert_eq!(
             serde_json::to_value(model).unwrap(),
             wire,
-            "T0.5 §9.1 ModelInfo must preserve camelCase fields and omit a missing path"
+            "§9.1 ModelInfo must preserve camelCase fields, omit a missing path and always \
+             carry engine and languages"
         );
     }
+}
+
+/// T3.19: `engine` is "whisper" | "tinyasr" (never "vad": those entries are
+/// not listed) and `languages` is always an array, empty for whisper models.
+#[test]
+fn fr_1_2_model_info_always_serializes_engine_and_languages() {
+    let whisper: commands::ModelInfo = serde_json::from_value(json!({
+        "id": "small",
+        "label": "Small",
+        "sizeBytes": 487_601_967_u64,
+        "installed": false,
+        "engine": "whisper",
+        "languages": [],
+    }))
+    .expect("a whisper ModelInfo");
+    let wire = serde_json::to_value(whisper).unwrap();
+    assert_eq!(wire["engine"], "whisper");
+    assert_eq!(wire["languages"], json!([]));
+    assert!(wire.get("path").is_none());
 }
 
 #[test]

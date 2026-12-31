@@ -809,4 +809,704 @@ mod tests {
             .expect("set WHISPERSPREE_TEST_MODEL=/path/to/ggml-tiny.bin");
         assert!(std::path::Path::new(&path).is_file());
     }
+
+    // -----------------------------------------------------------------------
+    // tinyasr model packs (T3.19).
+    //
+    // Manifest contract these tests fix. Every entry keeps `id`, `file`,
+    // `approx_bytes`, `sha256` and may add:
+    //   engine           "whisper" (default) | "tinyasr" | "vad"
+    //   base_url         replaces the manifest `base_url` for this entry
+    //   gzip             the server file is `<file>.gz`; `approx_bytes` and
+    //                    `sha256` then describe those downloaded bytes
+    //   unpacked_bytes   exact size after inflating (the hard inflate cap)
+    //   unpacked_sha256  SHA-256 after inflating
+    //   languages        language codes of a tinyasr pack
+    //   requires         ids of entries that must be installed as well
+    // `file` is always the name on disk: `ggml-*.bin`, `*.tzf` or
+    // `silero_vad.onnx`, a bare file name.
+    // Temp files: the download is `<file>.part` as before, the inflated copy
+    // is `<file>.unpacked.part`.
+    // -----------------------------------------------------------------------
+
+    use serde_json::{json, Value};
+
+    const INFLATE_PART_SUFFIX: &str = ".unpacked.part";
+    const WHISPER_TINY_SHA: &str =
+        "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A gzip member around a raw deflate stream (RFC 1952).
+    fn gzip_frame(deflate: Vec<u8>, crc: u32, plain_len: u32) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        out.extend(deflate);
+        out.extend(crc.to_le_bytes());
+        out.extend(plain_len.to_le_bytes());
+        out
+    }
+
+    /// Valid gzip of `plain` made of stored deflate blocks, so the tests need
+    /// no compression library of their own.
+    fn gzip_stored(plain: &[u8]) -> Vec<u8> {
+        let mut deflate = Vec::new();
+        let blocks: Vec<&[u8]> = plain.chunks(65_535).collect();
+        for (index, block) in blocks.iter().enumerate() {
+            deflate.push(u8::from(index + 1 == blocks.len()));
+            let len = block.len() as u16;
+            deflate.extend(len.to_le_bytes());
+            deflate.extend((!len).to_le_bytes());
+            deflate.extend_from_slice(block);
+        }
+        gzip_frame(deflate, crc32(plain), plain.len() as u32)
+    }
+
+    /// One fixed-Huffman deflate block that inflates to `1 + 258 * matches`
+    /// zero bytes: a literal 0, then `matches` copies of length 258 at
+    /// distance 1 (13 bits each).
+    fn deflate_zeros(matches: usize) -> Vec<u8> {
+        let mut deflate = Vec::new();
+        let (mut current, mut used) = (0_u8, 0_u8);
+        let mut push = |code: u16, bits: u8, msb_first: bool| {
+            for index in 0..bits {
+                let shift = if msb_first { bits - 1 - index } else { index };
+                current |= (((code >> shift) & 1) as u8) << used;
+                used += 1;
+                if used == 8 {
+                    deflate.push(current);
+                    current = 0;
+                    used = 0;
+                }
+            }
+        };
+        push(1, 1, false); // BFINAL
+        push(1, 2, false); // BTYPE = fixed Huffman
+        push(0b0011_0000, 8, true); // literal 0
+        for _ in 0..matches {
+            push(0b1100_0101, 8, true); // length 258
+            push(0, 5, true); // distance 1
+        }
+        push(0, 7, true); // end of block
+        push(0, 7, false); // pad to a whole byte
+        deflate
+    }
+
+    /// Valid, highly compressed gzip of zero bytes, with its plain bytes.
+    fn gzip_zeros(matches: usize) -> (Vec<u8>, Vec<u8>) {
+        let plain = vec![0_u8; 1 + 258 * matches];
+        let gzip = gzip_frame(deflate_zeros(matches), crc32(&plain), plain.len() as u32);
+        (gzip, plain)
+    }
+
+    /// A gzip entry whose compressed size and checksum match `served`.
+    fn gzip_entry(
+        id: &str,
+        file: &str,
+        engine: &str,
+        served: &[u8],
+        unpacked_bytes: usize,
+        unpacked_sha256: &str,
+    ) -> Value {
+        json!({
+            "id": id,
+            "file": file,
+            "engine": engine,
+            "gzip": true,
+            "approx_bytes": served.len(),
+            "sha256": sha256_hex(served),
+            "unpacked_bytes": unpacked_bytes,
+            "unpacked_sha256": unpacked_sha256,
+        })
+    }
+
+    fn manifest_of(models: Vec<Value>) -> String {
+        json!({ "base_url": "https://models.example.invalid/", "models": models }).to_string()
+    }
+
+    /// A manager with the single gzip pack `pack` -> `pack.tzf`.
+    fn pack_manager(
+        served: &[u8],
+        unpacked_bytes: usize,
+        unpacked_sha256: &str,
+    ) -> (tempfile::TempDir, ModelManager) {
+        let mut entry = gzip_entry(
+            "pack",
+            "pack.tzf",
+            "tinyasr",
+            served,
+            unpacked_bytes,
+            unpacked_sha256,
+        );
+        entry["languages"] = json!(["en"]);
+        let temp = tempfile::tempdir().expect("real model directory");
+        let manager = ModelManager::from_manifest_json(temp.path(), &manifest_of(vec![entry]))
+            .expect("a gzip tinyasr entry named *.tzf must be a valid manifest entry");
+        (temp, manager)
+    }
+
+    /// Pack `pack` (needs `vad`), the VAD entry and one whisper model.
+    fn pack_vad_whisper_manifest() -> String {
+        let mut pack = gzip_entry(
+            "pack",
+            "pack.tzf",
+            "tinyasr",
+            b"gz",
+            4,
+            &sha256_hex(b"pack"),
+        );
+        pack["languages"] = json!(["en", "es"]);
+        pack["requires"] = json!(["vad"]);
+        let vad = gzip_entry(
+            "vad",
+            "silero_vad.onnx",
+            "vad",
+            b"gz",
+            3,
+            &sha256_hex(b"vad"),
+        );
+        let whisper = json!({
+            "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 4, "sha256": WHISPER_TINY_SHA
+        });
+        manifest_of(vec![whisper, pack, vad])
+    }
+
+    fn pack_vad_whisper_manager() -> (tempfile::TempDir, ModelManager) {
+        let temp = tempfile::tempdir().expect("real model directory");
+        let manager = ModelManager::from_manifest_json(temp.path(), &pack_vad_whisper_manifest())
+            .expect("a manifest with a pack, its VAD and a whisper model must be valid");
+        (temp, manager)
+    }
+
+    fn owned_chunks(
+        bytes: &[u8],
+    ) -> impl futures_util::Stream<Item = Result<Vec<u8>, ModelManagerError>> + Unpin {
+        futures_util::stream::iter(
+            bytes
+                .chunks(4096)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    async fn install_pack(manager: &ModelManager, served: &[u8]) -> Result<(), ModelManagerError> {
+        manager
+            .install_from_stream("pack", owned_chunks(served), None, STALL_TIMEOUT, |_| {})
+            .await
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn manifest_accepts_tinyasr_and_vad_entries_and_rejects_other_file_names() {
+        let valid = pack_vad_whisper_manifest();
+        let manifest = ModelManifest::from_json(&valid)
+            .expect("engine tinyasr with *.tzf and engine vad with silero_vad.onnx must validate");
+        let files: Vec<&str> = manifest
+            .models
+            .iter()
+            .map(|model| model.file.as_str())
+            .collect();
+        assert_eq!(files, ["ggml-tiny.bin", "pack.tzf", "silero_vad.onnx"]);
+
+        // Entries without any of the new fields are whisper models, as before.
+        ModelManifest::from_json(FIXTURE_MANIFEST).expect("a whisper-only manifest still parses");
+
+        for bad in [
+            "../pack.tzf",
+            "sub/pack.tzf",
+            "sub\\\\pack.tzf",
+            "/abs/pack.tzf",
+            "C:\\\\pack.tzf",
+            "..",
+            ".tzf/..",
+            "pack.tzf.gz",
+            "pack.tzf.exe",
+            "pack.onnx",
+            "silero_vad.onnx.gz",
+            "pack.bin",
+            "pack",
+        ] {
+            let invalid = valid.replace("\"pack.tzf\"", &format!("\"{bad}\""));
+            assert_ne!(
+                invalid, valid,
+                "the fixture must contain the pack file name"
+            );
+            assert!(
+                matches!(
+                    ModelManifest::from_json(&invalid),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "file name {bad} must be rejected"
+            );
+        }
+
+        let unknown_engine = valid.replace("\"tinyasr\"", "\"other\"");
+        assert!(
+            matches!(
+                ModelManifest::from_json(&unknown_engine),
+                Err(ModelManagerError::InvalidManifest(_))
+            ),
+            "an engine that is not whisper, tinyasr or vad must be rejected"
+        );
+    }
+
+    #[test]
+    fn a_gzip_entry_must_announce_its_unpacked_size_and_checksum() {
+        let complete = gzip_entry(
+            "pack",
+            "pack.tzf",
+            "tinyasr",
+            b"gz",
+            4,
+            &sha256_hex(b"pack"),
+        );
+        ModelManifest::from_json(&manifest_of(vec![complete.clone()]))
+            .expect("the complete gzip entry is valid");
+
+        let mut no_size = complete.clone();
+        no_size.as_object_mut().unwrap().remove("unpacked_bytes");
+        let mut zero_size = complete.clone();
+        zero_size["unpacked_bytes"] = json!(0);
+        let mut no_checksum = complete.clone();
+        no_checksum
+            .as_object_mut()
+            .unwrap()
+            .remove("unpacked_sha256");
+        let mut short_checksum = complete.clone();
+        short_checksum["unpacked_sha256"] = json!("abc123");
+        for (reason, entry) in [
+            ("no unpacked_bytes", no_size),
+            ("unpacked_bytes of 0", zero_size),
+            ("no unpacked_sha256", no_checksum),
+            ("unpacked_sha256 that is not 64 hex digits", short_checksum),
+        ] {
+            assert!(
+                matches!(
+                    ModelManifest::from_json(&manifest_of(vec![entry])),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "a gzip entry with {reason} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requirement_must_name_an_entry_of_the_manifest() {
+        let dangling = pack_vad_whisper_manifest().replace("[\"vad\"]", "[\"missing\"]");
+        assert!(matches!(
+            ModelManifest::from_json(&dangling),
+            Err(ModelManagerError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn embedded_manifest_has_the_pinned_tinyasr_pack() {
+        const REVISION: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+        let raw: Value = serde_json::from_str(EMBEDDED_MANIFEST).expect("embedded manifest JSON");
+        let entries = raw["models"].as_array().expect("models array");
+        let by_file = |file: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["file"] == file)
+                .unwrap_or_else(|| panic!("the embedded manifest must have an entry for {file}"))
+        };
+
+        let pack = by_file("en-es-it-pt.tzf");
+        let vad = by_file("silero_vad.onnx");
+        assert_eq!(pack["engine"], "tinyasr");
+        assert_eq!(pack["gzip"], true);
+        assert_eq!(pack["approx_bytes"], 32_201_841);
+        assert_eq!(
+            pack["sha256"],
+            "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"
+        );
+        assert_eq!(pack["unpacked_bytes"], 36_923_569);
+        assert_eq!(
+            pack["unpacked_sha256"],
+            "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3"
+        );
+        assert_eq!(pack["languages"], json!(["en", "es", "it", "pt"]));
+        assert_eq!(pack["requires"], json!([vad["id"]]));
+
+        assert_eq!(vad["engine"], "vad");
+        assert_eq!(vad["gzip"], true);
+        assert_eq!(vad["approx_bytes"], 1_936_861);
+        assert_eq!(
+            vad["sha256"],
+            "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+        );
+        assert_eq!(vad["unpacked_bytes"], 2_204_103);
+        assert_eq!(
+            vad["unpacked_sha256"],
+            "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+        );
+
+        for entry in [pack, vad] {
+            let base_url = entry["base_url"]
+                .as_str()
+                .expect("tinyasr files have their own base_url");
+            assert!(
+                base_url.contains(REVISION),
+                "{base_url} must pin the revision"
+            );
+            assert!(
+                !base_url.contains("/main/"),
+                "{base_url} must not follow main"
+            );
+        }
+
+        let manifest = ModelManifest::embedded().expect("the embedded manifest validates");
+        let url_of = |file: &str| {
+            manifest
+                .models
+                .iter()
+                .find(|model| model.file == file)
+                .unwrap()
+                .download_url(&manifest.base_url)
+                .unwrap()
+        };
+        let models =
+            format!("https://huggingface.co/TelegramMessenger/TinyASR/resolve/{REVISION}/models");
+        assert_eq!(
+            url_of("en-es-it-pt.tzf"),
+            format!("{models}/en-es-it-pt.tzf.gz")
+        );
+        assert_eq!(
+            url_of("silero_vad.onnx"),
+            format!("{models}/silero_vad.onnx.gz")
+        );
+        // The five whisper models are untouched.
+        assert_eq!(
+            url_of("ggml-tiny.bin"),
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin"
+        );
+        for id in ["tiny", "base", "small", "medium", "large-v3-turbo"] {
+            assert!(
+                manifest.models.iter().any(|model| model.id == id),
+                "whisper model {id} must stay in the manifest"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_base_url_is_honoured_and_held_to_the_same_rules() {
+        let own_base = |base_url: &str| {
+            let mut pack = gzip_entry(
+                "pack",
+                "pack.tzf",
+                "tinyasr",
+                b"gz",
+                4,
+                &sha256_hex(b"pack"),
+            );
+            pack["base_url"] = json!(base_url);
+            let whisper = json!({
+                "id": "tiny", "file": "ggml-tiny.bin", "approx_bytes": 4, "sha256": WHISPER_TINY_SHA
+            });
+            manifest_of(vec![whisper, pack])
+        };
+
+        let manifest =
+            ModelManifest::from_json(&own_base("https://packs.example.invalid/rev/models"))
+                .expect("an HTTPS per-entry base_url is valid");
+        let url_of = |id: &str| {
+            manifest
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap()
+                .download_url(&manifest.base_url)
+                .unwrap()
+        };
+        assert_eq!(
+            url_of("pack"),
+            "https://packs.example.invalid/rev/models/pack.tzf.gz",
+            "the entry's own base_url wins and a gzip entry is fetched as <file>.gz"
+        );
+        assert_eq!(
+            url_of("tiny"),
+            "https://models.example.invalid/ggml-tiny.bin",
+            "entries without base_url keep the manifest base_url"
+        );
+
+        for unsafe_base in [
+            "http://packs.example.invalid/",
+            "https://user:password@packs.example.invalid/",
+            "https://packs.example.invalid/?redirect=https://other.example/",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    ModelManifest::from_json(&own_base(unsafe_base)),
+                    Err(ModelManagerError::InvalidManifest(_))
+                ),
+                "per-entry base_url {unsafe_base} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fr_1_2_a_gzip_model_is_verified_inflated_and_promoted() {
+        let text: Vec<u8> = (0..150_000_u32).map(|index| (index % 251) as u8).collect();
+        let (zeros_gzip, zeros) = gzip_zeros(400);
+        for (served, plain) in [(gzip_stored(&text), text), (zeros_gzip, zeros)] {
+            let (temp, manager) = pack_manager(&served, plain.len(), &sha256_hex(&plain));
+            let mut last = None;
+            manager
+                .install_from_stream(
+                    "pack",
+                    owned_chunks(&served),
+                    None,
+                    STALL_TIMEOUT,
+                    |update| last = Some(update.received),
+                )
+                .await
+                .expect("a gzip model with matching checksums installs");
+
+            assert_eq!(
+                last,
+                Some(served.len() as u64),
+                "progress counts the download"
+            );
+            assert!(
+                fs::read(temp.path().join("pack.tzf")).unwrap() == plain,
+                "the installed file must hold the inflated bytes"
+            );
+            assert_eq!(
+                files_in(temp.path()),
+                ["pack.tzf"],
+                "no part or temp file may remain"
+            );
+            assert_eq!(
+                manager.resolve_installed("pack").unwrap(),
+                temp.path().join("pack.tzf")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_an_inflate_larger_than_announced_is_refused() {
+        const ANNOUNCED: usize = 1024;
+        // Inflates to about 64 MiB from about 400 kB. The trailer is never
+        // reached by an inflate that stops at the announced size.
+        let bomb = gzip_frame(deflate_zeros(250_000), 0, 0);
+        // The announced checksum is that of the first ANNOUNCED bytes, so
+        // cutting the output off at the cap instead of refusing it would pass.
+        let (temp, manager) = pack_manager(&bomb, ANNOUNCED, &sha256_hex(&[0_u8; ANNOUNCED]));
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (done, dir) = (done.clone(), temp.path().to_path_buf());
+            std::thread::spawn(move || {
+                let mut most = 0_u64;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let now: u64 = fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|entry| entry.metadata().ok())
+                        .map(|metadata| metadata.len())
+                        .sum();
+                    most = most.max(now);
+                }
+                most
+            })
+        };
+        let result = install_pack(&manager, &bomb).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let most_on_disk = watcher.join().unwrap();
+
+        let error = result.expect_err("more inflated bytes than announced must be refused");
+        assert!(
+            matches!(error, ModelManagerError::Io(_)),
+            "the size cap, not a checksum, must stop it: {error}"
+        );
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+        let allowed = (bomb.len() + ANNOUNCED + 1024 * 1024) as u64;
+        assert!(
+            most_on_disk <= allowed,
+            "inflating must stop at the announced size, but {most_on_disk} bytes were on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_a_wrong_unpacked_checksum_promotes_nothing() {
+        let served = gzip_stored(b"tiny model bytes");
+        let (temp, manager) = pack_manager(&served, 16, &sha256_hex(b"another model..."));
+        let error = install_pack(&manager, &served)
+            .await
+            .expect_err("inflated bytes with another checksum must be refused");
+        assert!(
+            matches!(error, ModelManagerError::ChecksumMismatch { .. }),
+            "{error}"
+        );
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_corrupt_gzip_promotes_nothing() {
+        let plain = b"tiny model bytes";
+        let valid = gzip_stored(plain);
+        let truncated = valid[..valid.len() / 2].to_vec();
+        let not_gzip = b"this is not a gzip stream at all".to_vec();
+        for served in [truncated, not_gzip] {
+            // The download itself is intact: only the content is not gzip.
+            let (temp, manager) = pack_manager(&served, plain.len(), &sha256_hex(plain));
+            install_pack(&manager, &served)
+                .await
+                .expect_err("corrupt gzip must be refused");
+            assert_eq!(files_in(temp.path()), Vec::<String>::new());
+            assert!(manager.resolve_installed("pack").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ec_1_2_a_wrong_compressed_checksum_is_refused_before_inflating() {
+        let plain = b"tiny model bytes";
+        let announced = gzip_stored(plain);
+        // Not gzip: inflating it first would fail with another error.
+        let served = vec![b'x'; announced.len()];
+        let (temp, manager) = pack_manager(&announced, plain.len(), &sha256_hex(plain));
+        let error = install_pack(&manager, &served)
+            .await
+            .expect_err("downloaded bytes with another checksum must be refused");
+        match error {
+            ModelManagerError::ChecksumMismatch {
+                expected, actual, ..
+            } => {
+                assert_eq!(expected, sha256_hex(&announced));
+                assert_eq!(actual, sha256_hex(&served));
+            }
+            other => panic!("the downloaded bytes must be verified before inflating: {other}"),
+        }
+        assert_eq!(files_in(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fr_1_2_a_pack_is_installed_only_with_its_vad() {
+        let (temp, manager) = pack_vad_whisper_manager();
+        let pack_path = temp.path().join("pack.tzf");
+        let vad_path = temp.path().join("silero_vad.onnx");
+        let pack = |manager: &ModelManager| {
+            manager
+                .list_models()
+                .unwrap()
+                .into_iter()
+                .find(|model| model.id == "pack")
+                .expect("the pack is listed")
+        };
+
+        fs::write(&pack_path, b"pack").unwrap();
+        let alone = pack(&manager);
+        assert!(!alone.installed, "a pack without its VAD is not installed");
+        assert_eq!(alone.path, None);
+        assert!(
+            manager.resolve_installed("pack").is_err(),
+            "a session must not start on a pack whose VAD is missing"
+        );
+
+        fs::write(&vad_path, b"vad").unwrap();
+        let complete = pack(&manager);
+        assert!(complete.installed);
+        assert_eq!(complete.path, Some(pack_path.clone()));
+        assert_eq!(manager.resolve_installed("pack").unwrap(), pack_path);
+        assert_eq!(manager.resolve_installed("vad").unwrap(), vad_path);
+
+        fs::remove_file(&pack_path).unwrap();
+        assert!(!pack(&manager).installed, "the VAD alone is not a pack");
+    }
+
+    #[test]
+    fn list_hides_vad_entries() {
+        let (temp, manager) = pack_vad_whisper_manager();
+        fs::write(temp.path().join("silero_vad.onnx"), b"vad").unwrap();
+        let ids: Vec<String> = manager
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(ids, ["tiny", "pack"], "the VAD is not a model to choose");
+    }
+
+    #[test]
+    fn deleting_a_pack_keeps_the_shared_vad() {
+        let (temp, manager) = pack_vad_whisper_manager();
+        for (name, bytes) in [
+            ("pack.tzf", &b"pack"[..]),
+            ("pack.tzf.part", b"download"),
+            ("silero_vad.onnx", b"vad"),
+        ] {
+            fs::write(temp.path().join(name), bytes).unwrap();
+        }
+        fs::write(
+            temp.path().join(format!("pack.tzf{INFLATE_PART_SUFFIX}")),
+            b"inflating",
+        )
+        .unwrap();
+
+        manager.delete("pack").expect("an installed pack deletes");
+
+        assert_eq!(
+            files_in(temp.path()),
+            ["silero_vad.onnx"],
+            "the pack and its temp files go, the VAD shared by all packs stays"
+        );
+        assert_eq!(
+            fs::read(temp.path().join("silero_vad.onnx")).unwrap(),
+            b"vad"
+        );
+    }
+
+    #[test]
+    fn ec_1_3_cancel_removes_the_part_and_the_inflate_temp_file() {
+        let (temp, manager) = pack_vad_whisper_manager();
+        for (name, bytes) in [
+            ("pack.tzf", &b"pack"[..]),
+            ("pack.tzf.part", b"download"),
+            ("silero_vad.onnx", b"vad"),
+        ] {
+            fs::write(temp.path().join(name), bytes).unwrap();
+        }
+        fs::write(
+            temp.path().join(format!("pack.tzf{INFLATE_PART_SUFFIX}")),
+            b"inflating",
+        )
+        .unwrap();
+
+        manager
+            .remove_partial("pack")
+            .expect("cancelling removes what the download left behind");
+
+        assert_eq!(
+            files_in(temp.path()),
+            ["pack.tzf", "silero_vad.onnx"],
+            "only the two temp files go; verified files stay"
+        );
+        assert_eq!(fs::read(temp.path().join("pack.tzf")).unwrap(), b"pack");
+    }
 }
