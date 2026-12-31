@@ -38,6 +38,10 @@ use tokio::sync::mpsc as async_mpsc;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Audio still recorded after the release (SM-4).
 const RELEASE_TAIL: Duration = Duration::from_millis(super::TAIL_MS as u64);
+/// How often the idle production runtime looks for a pack to load ahead: soon
+/// enough for the first dictation after a download, rare enough to cost
+/// nothing.
+const PREWARM_RECHECK: Duration = Duration::from_secs(5);
 /// Decoder-side ring: ten seconds of 16 kHz audio.
 const CAPTURE_RING_SAMPLES: usize = 160_000;
 
@@ -110,6 +114,9 @@ pub struct SessionLoop<M, C, P: EngineProvider, G> {
     cancel_requested: Option<Arc<AtomicBool>>,
     /// The session a queued cancel request was meant for has already ended.
     cancel_served: bool,
+    /// How often an idle loop lets the provider load models ahead, and when
+    /// it does so next. `None`: never.
+    prewarm: Option<(Duration, Instant)>,
 }
 
 impl<M, C, P, G> SessionLoop<M, C, P, G>
@@ -147,7 +154,31 @@ where
             active: None,
             cancel_requested: None,
             cancel_served: false,
+            prewarm: None,
         })
+    }
+
+    /// From the next idle round on, and then every `recheck`, the provider
+    /// may load ahead what a local session would otherwise load at the key
+    /// press. Checking again picks up a model that was installed, or a
+    /// setting that was changed, while the app runs; it costs a settings read
+    /// and a few file lookups.
+    pub fn enable_prewarm(&mut self, recheck: Duration) {
+        self.prewarm = Some((recheck, Instant::now()));
+    }
+
+    fn prewarm_when_due(&mut self) {
+        let Some((recheck, due)) = self.prewarm else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due {
+            return;
+        }
+        self.prewarm = Some((recheck, now + recheck));
+        if let Ok(settings) = self.current_settings() {
+            self.engines.prewarm(&settings);
+        }
     }
 
     pub fn set_event_sink(&mut self, sink: Arc<dyn SessionEventSink>) {
@@ -257,6 +288,7 @@ where
     /// One round of live work: capture, recognizer upkeep, events.
     pub fn tick(&mut self) {
         let Some(mut current) = self.active.take() else {
+            self.prewarm_when_due();
             return;
         };
         let serviced = self.service(&mut current);
@@ -735,13 +767,17 @@ pub fn spawn_installed_runtime<C: ContextDetector + Send + 'static>(
             |path| WhisperRsDecoder::load(path),
             move || tiny_models.sharing_models(),
         );
-        SessionLoop::new(
+        let mut session = SessionLoop::new(
             super::microphone::CpalMicrophone::new(None, CAPTURE_QUEUE_HEADROOM),
             context,
             engines,
             super::session_pump::local_vad_gate,
             settings,
             injector,
-        )
+        )?;
+        // The first tinyasr load reads and parses about 39 MB; done at the
+        // key press it would cost the opening words of the first dictation.
+        session.enable_prewarm(PREWARM_RECHECK);
+        Ok(session)
     })
 }

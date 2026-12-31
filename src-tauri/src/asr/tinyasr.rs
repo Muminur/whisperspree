@@ -72,6 +72,13 @@ pub trait TinyBackend: Send + 'static {
     fn push(&mut self, pcm: &[f32]) -> Result<Vec<TinyEvent>, Error>;
     fn finish(&mut self) -> Result<Vec<TinyEvent>, Error>;
     fn close(&mut self);
+    /// Loads the models ahead of a session, so that the first `open` finds
+    /// them. Unlike the other calls this runs on a thread of its own, on a
+    /// backend that never serves a session. A backend that keeps nothing
+    /// between sessions has nothing to do.
+    fn warm(&mut self, _files: &TinyFiles, _threads: usize) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// How long the engine waits for the model and how much audio it holds for
@@ -757,6 +764,12 @@ impl TinyBackend for RealBackend {
         if let Some(calls) = &self.calls {
             let _ = calls.send(Call::Close);
         }
+    }
+
+    /// Reads, verifies and parses the files into the shared cache, on the
+    /// calling thread.
+    fn warm(&mut self, files: &TinyFiles, threads: usize) -> Result<(), Error> {
+        load_models(&self.models, files, threads).map(drop)
     }
 }
 

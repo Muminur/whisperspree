@@ -162,6 +162,11 @@ pub trait EngineProvider {
         &mut self,
         settings: &Settings,
     ) -> Result<SelectedEngine<Self::Recognizer>, Error>;
+
+    /// Called while no session runs: load ahead what the next local session
+    /// would otherwise load at the key press, before the microphone opens.
+    /// Must return at once and report nothing; a session reports for itself.
+    fn prewarm(&mut self, _settings: &Settings) {}
 }
 
 /// Recognizer options the user chose. "auto" leaves the language to detection.
@@ -346,6 +351,8 @@ pub struct InstalledEngines<D, S, B> {
     load: LoadDecoder<D>,
     tiny_backend: NewTinyBackend<B>,
     tiny_limits: TinyLimits,
+    /// The pack files a warm-up was last started for, whatever came of it.
+    warmed: Option<TinyFiles>,
 }
 
 impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngines<D, S, B> {
@@ -368,6 +375,7 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
             load: Box::new(load),
             tiny_backend: Box::new(tiny_backend),
             tiny_limits: TinyLimits::default(),
+            warmed: None,
         }
     }
 
@@ -389,22 +397,31 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
     /// session and the other local engine has, that one serves it; a model
     /// that is installed but cannot be loaded is never papered over this way.
     fn installed_local_files(&self, settings: &Settings) -> Result<LocalFiles, Error> {
+        let (files, instead_of) = self.find_local_files(settings)?;
+        if let Some(missing) = instead_of {
+            let configured = LocalKind::configured(settings);
+            tracing::warn!(
+                configured = configured.name(),
+                using = configured.other().name(),
+                reason = %missing,
+                "the configured local engine has no installed model for this session; using the other local engine"
+            );
+        }
+        Ok(files)
+    }
+
+    /// The files of [`Self::installed_local_files`] and, when the other
+    /// local engine stands in, why the configured one could not serve.
+    fn find_local_files(&self, settings: &Settings) -> Result<(LocalFiles, Option<Error>), Error> {
         let configured = LocalKind::configured(settings);
         let missing = match self.local_files(configured, settings) {
             Err(missing @ Error::AsrNoModel(_)) => missing,
-            found => return found,
+            found => return found.map(|files| (files, None)),
         };
-        let other = configured.other();
-        let Ok(files) = self.local_files(other, settings) else {
-            return Err(missing);
-        };
-        tracing::warn!(
-            configured = configured.name(),
-            using = other.name(),
-            reason = %missing,
-            "the configured local engine has no installed model for this session; using the other local engine"
-        );
-        Ok(files)
+        match self.local_files(configured.other(), settings) {
+            Ok(files) => Ok((files, Some(missing))),
+            Err(_) => Err(missing),
+        }
     }
 
     fn cloud_key(&self) -> Result<Option<String>, Error> {
@@ -475,6 +492,39 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
             config,
             mode: EngineMode::Local,
         })
+    }
+
+    /// Loads the tinyasr pack a local session would run on into the cache
+    /// its backends share, on a thread of its own: the first load reads,
+    /// verifies and parses about 39 MB, and nothing is recorded while a
+    /// session start waits for that. Each set of files is tried once.
+    fn prewarm(&mut self, settings: &Settings) {
+        let Ok((LocalFiles::Tiny(pack), _)) = self.find_local_files(settings) else {
+            return;
+        };
+        if self.warmed.as_ref() == Some(&pack.files) {
+            return;
+        }
+        self.warmed = Some(pack.files.clone());
+        let mut backend = (self.tiny_backend)();
+        let threads = tiny_thread_count();
+        let warming = std::thread::Builder::new()
+            .name("whisperspree-tinyasr-warm".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let warmed = backend.warm(&pack.files, threads);
+                let warm_ms = started.elapsed().as_millis() as u64;
+                match warmed {
+                    Ok(()) => tracing::debug!(warm_ms, "tinyasr pack loaded ahead of a session"),
+                    // The session that needs the pack reports the failure.
+                    Err(error) => {
+                        tracing::warn!(code = error.code(), warm_ms, "tinyasr warm-up failed");
+                    }
+                }
+            });
+        if let Err(error) = warming {
+            tracing::warn!(%error, "the tinyasr warm-up thread did not start");
+        }
     }
 }
 

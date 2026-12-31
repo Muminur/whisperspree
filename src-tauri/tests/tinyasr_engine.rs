@@ -2144,3 +2144,55 @@ async fn more_queued_audio_than_the_limit_fails_the_session_instead_of_growing_t
         within("finalize", engine.finalize()).await.unwrap();
     }
 }
+
+/// The warm-up loads through the same checks as a session start.
+#[test]
+fn the_real_backend_warms_through_the_same_checks_as_an_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = RealBackend::default();
+
+    let missing = real_files(&dir, None, None);
+    assert_eq!(backend.warm(&missing, 1).unwrap_err().code(), "ASR-NOMODEL");
+
+    let garbage = real_files(&dir, Some(&noise(4_096)), Some(&noise(64)));
+    let error = backend.warm(&garbage, 1).unwrap_err();
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert!(!error.to_string().contains("checksum"), "{error}");
+
+    let mut replaced = garbage.clone();
+    replaced.vad_sha256 = Some(sha256_hex(b"what was downloaded"));
+    let error = backend.warm(&replaced, 1).unwrap_err();
+    assert_eq!(error.code(), "ASR-LOAD", "{error:?}");
+    assert!(error.to_string().contains("checksum"), "{error}");
+    assert_names_no_path(&error, &replaced);
+
+    // A failed warm-up leaves nothing in the cache a session could be served
+    // from: the backends that share it fail the same way.
+    let (_, opened) = open_real(backend.sharing_models(), &garbage);
+    assert_eq!(opened.unwrap_err().code(), "ASR-LOAD");
+}
+
+/// A backend without a model cache has nothing to warm.
+#[test]
+fn warming_is_optional_for_a_backend() {
+    struct Plain;
+    impl TinyBackend for Plain {
+        fn open(&mut self, _: &TinyFiles, lang: &str, _: usize) -> Result<String, Error> {
+            Ok(lang.to_owned())
+        }
+        fn push(&mut self, _: &[f32]) -> Result<Vec<TinyEvent>, Error> {
+            Ok(Vec::new())
+        }
+        fn finish(&mut self) -> Result<Vec<TinyEvent>, Error> {
+            Ok(Vec::new())
+        }
+        fn close(&mut self) {}
+    }
+    let installed = Installed::new();
+    let mut backend = Plain;
+    backend.warm(&installed.files(), THREADS).unwrap();
+    assert_eq!(backend.open(&installed.files(), "en", 1).unwrap(), "en");
+    assert!(backend.push(&[0.0]).unwrap().is_empty());
+    assert!(backend.finish().unwrap().is_empty());
+    backend.close();
+}
