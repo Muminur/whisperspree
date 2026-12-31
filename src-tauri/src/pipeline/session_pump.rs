@@ -98,6 +98,11 @@ pub struct SessionPump<R, G> {
     utterance: Vec<f32>,
     /// All gated samples since the current recognizer started.
     gated_samples: u64,
+    /// EC-1.1: the pauses inside `utterance`, whose silence the gate dropped:
+    /// (position in gated samples, milliseconds told to the recognizer). A
+    /// pause leaves with the speech before it, so this is bounded like the
+    /// buffer: every entry has speech of its own behind it.
+    pauses: VecDeque<(u64, u32)>,
 }
 
 /// Where a replacement recognizer picks up the utterance.
@@ -128,6 +133,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             started: false,
             utterance: Vec::new(),
             gated_samples: 0,
+            pauses: VecDeque::new(),
         }
     }
 
@@ -204,8 +210,9 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
                 self.in_speech = false;
                 self.pre_speech.clear();
                 self.held_non_speech.clear();
-                self.recognizer
-                    .endpoint_silence(crate::audio::vad::ENDPOINT_SILENCE_MS)?;
+                let silence_ms = crate::audio::vad::ENDPOINT_SILENCE_MS;
+                self.pauses.push_back((self.gated_samples, silence_ms));
+                self.recognizer.endpoint_silence(silence_ms)?;
             }
             VadDecision::Suppress => self.held_non_speech.extend_from_slice(frame),
         }
@@ -276,8 +283,43 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
             );
         }
         self.utterance.drain(..self.utterance.len() - kept);
+        // The pauses move with the audio; one at or before the new start
+        // belongs to speech the successor does not hear.
+        let dropped = self.gated_samples - kept as u64;
+        self.pauses.retain_mut(|(position, _)| {
+            let kept = *position > dropped;
+            *position = position.saturating_sub(dropped);
+            kept
+        });
         self.gated_samples = kept as u64;
         handover
+    }
+
+    /// EC-1.1: lets the current recognizer hear the retained utterance as
+    /// its predecessor did: the speech in order, and between two phrases the
+    /// `endpoint_silence` that stands for the pause the gate dropped. Without
+    /// the pauses a streaming recognizer hears the phrases butted together.
+    pub fn replay_utterance(&mut self) -> Result<(), Error> {
+        let start = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
+        let audio = &self.utterance[start..];
+        let first = self.gated_samples - audio.len() as u64;
+        let mut fed = 0;
+        for &(position, silence_ms) in &self.pauses {
+            // A pause at the very start has no speech before it anymore.
+            let Some(end) = position.checked_sub(first).filter(|end| *end > 0) else {
+                continue;
+            };
+            let end = usize::try_from(end).unwrap_or(usize::MAX).min(audio.len());
+            if end > fed {
+                self.recognizer.feed(&audio[fed..end])?;
+                fed = end;
+            }
+            self.recognizer.endpoint_silence(silence_ms)?;
+        }
+        if fed < audio.len() {
+            self.recognizer.feed(&audio[fed..])?;
+        }
+        Ok(())
     }
 
     /// EC-1.1 seam: replace the recognizer mid-session (cloud drop -> local).
@@ -291,6 +333,10 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionPump<R, G> {
         let excess = self.utterance.len().saturating_sub(MAX_UTTERANCE_SAMPLES);
         if excess > UTTERANCE_TRIM_SAMPLES {
             self.utterance.drain(..excess);
+            let first = self.gated_samples - self.utterance.len() as u64;
+            while self.pauses.front().is_some_and(|(at, _)| *at <= first) {
+                self.pauses.pop_front();
+            }
         }
     }
 

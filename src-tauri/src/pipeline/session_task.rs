@@ -187,7 +187,8 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
     }
 
     /// EC-1.1: replace a retired recognizer. The new one first hears the gated
-    /// audio without a final result; capture and VAD state are kept.
+    /// audio without a final result, with its pauses; capture and VAD state
+    /// are kept.
     pub async fn switch_recognizer(
         &mut self,
         recognizer: R,
@@ -202,8 +203,7 @@ impl<R: SpeechRecognizer, G: FrameGate> SessionTask<R, G> {
             self.started = true;
         }
         self.spawn_forwarder(asr_rx);
-        let utterance = self.pump.utterance_samples().to_vec();
-        self.pump.recognizer_mut().feed(&utterance)
+        self.pump.replay_utterance()
     }
 
     fn spawn_forwarder(&mut self, mut asr_rx: mpsc::Receiver<AsrEvent>) {

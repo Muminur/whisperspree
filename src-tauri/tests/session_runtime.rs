@@ -2386,3 +2386,50 @@ fn fr_1_3_cancel_ends_a_session_that_is_still_finalizing() {
     runtime.cancel_dictation().unwrap();
     assert_eq!(world.injected().len(), 1);
 }
+
+/// EC-1.1 onto tinyasr: the gate dropped the pause between two sentences, so
+/// the replay must give it back to the model as zeros, between the sentences.
+#[test]
+fn ec_1_1_the_replay_onto_tinyasr_contains_the_pause_between_two_sentences() {
+    const ENDPOINT: usize = 700 * 16;
+    let fixture = Fixture::cloud(
+        serde_json::json!({"mode": "cloud"}),
+        &[PACK, VAD],
+        vec![Socket {
+            fails_on_close: true,
+            ..Socket::default()
+        }],
+    );
+    let world = &fixture.world;
+    let mut session = fixture.build();
+    session.start().unwrap();
+    let mut audio = speech("f1_short");
+    audio.extend(speech("silence_2s"));
+    audio.extend(speech("f1_short"));
+    world.speak(&audio);
+    // The stream is lost at the release: everything tinyasr hears is replay.
+    session.stop().unwrap();
+    assert_eq!(world.injected(), ["tiny words"]);
+
+    // Endpoint zeros arrive in slices longer than a frame.
+    let pushes = world.tiny_pushes(0);
+    let is_pause = |push: &TinyPush| push.all_zeros && push.samples > FRAME;
+    let first_pause = pushes.iter().position(is_pause);
+    let first_pause = first_pause.unwrap_or_else(|| panic!("no pause in the replay: {pushes:?}"));
+    let speech_in = |pushes: &[TinyPush]| -> usize {
+        let speech = pushes.iter().filter(|push| !push.all_zeros);
+        speech.map(|push| push.samples).sum()
+    };
+    let pause: usize = pushes[first_pause..]
+        .iter()
+        .take_while(|push| is_pause(push))
+        .map(|push| push.samples)
+        .sum();
+    assert_eq!(pause, ENDPOINT, "one pause of 700 ms: {pushes:?}");
+    let before = speech_in(&pushes[..first_pause]);
+    let after = speech_in(&pushes[first_pause..]);
+    assert!(
+        before > 16_000 && after > 16_000,
+        "a sentence on each side of the pause, got {before} and {after} samples"
+    );
+}

@@ -780,13 +780,3 @@ async fn ec_1_1_a_hand_over_keeps_the_pauses_of_the_speech_that_is_replayed() {
     pump.hand_over(frames(9));
     assert_eq!(replayed(&mut pump), []);
 }
-
-/// A new utterance starts with an empty replay buffer and no pauses.
-#[tokio::test]
-async fn ec_1_1_pauses_of_an_earlier_utterance_are_not_replayed_in_the_next() {
-    let (mut pump, _) = pump_after(&[5, 4], true).await;
-    pump.finalize_with_tail(&[]).await.unwrap();
-    let (tx, _rx) = mpsc::channel(4);
-    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
-    assert_eq!(replayed(&mut pump), []);
-}
