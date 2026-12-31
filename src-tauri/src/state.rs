@@ -109,8 +109,14 @@ pub(crate) trait ModelDownloadService: Send + Sync {
     fn remove_partial(&self, id: &str) -> Result<(), ModelManagerError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A model id that is taken: by a running download, or by the cancel that is
+/// still cleaning up after one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadReservation {
     pub(crate) generation: u64,
     pub(crate) cancelling: bool,
+    /// Every entry whose files the download writes: the model and the
+    /// requirements fetched with it. No other download, cancel or delete may
+    /// touch one of them while this reservation stands.
+    pub(crate) plan: Vec<String>,
 }

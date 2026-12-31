@@ -281,6 +281,10 @@ impl ModelDownloadService for ModelManager {
         self.details(id)
     }
 
+    fn download_plan(&self, id: &str) -> Result<Vec<String>, ModelManagerError> {
+        self.download_plan(id)
+    }
+
     fn download(&self, id: String, mut on_progress: ModelProgressCallback) -> ModelDownloadFuture {
         let manager = self.clone();
         Box::pin(async move { manager.download(&id, &mut on_progress).await })
@@ -516,13 +520,22 @@ impl IpcState {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, ApiError> {
+        // A download that is being cancelled is on its way out: a window must
+        // not wait for it.
+        let downloading: Vec<String> = self
+            .reservations()?
+            .iter()
+            .filter(|(_, reservation)| !reservation.cancelling)
+            .map(|(id, _)| id.clone())
+            .collect();
         let list = || {
             let models = self.model_service.list_models()?;
             models
                 .into_iter()
                 .map(|model| {
                     let details = self.model_service.model_details(&model.id)?;
-                    Ok(ModelInfo::new(model, details))
+                    let downloading = downloading.contains(&model.id);
+                    Ok(ModelInfo::new(model, details, downloading))
                 })
                 .collect::<Result<_, ModelManagerError>>()
         };
@@ -530,7 +543,43 @@ impl IpcState {
     }
 
     fn delete_model(&self, id: &str) -> Result<(), ApiError> {
+        let plan = self.user_download_plan(id)?;
+        // Held across the delete: no download of these entries starts meanwhile.
+        let reservations = self.reservations()?;
+        if overlaps(&reservations, &plan) {
+            // Deleting also clears temp files, which a download is writing.
+            return Err(map_ipc_error(Error::AsrLoad(format!(
+                "model download active: {id}"
+            ))));
+        }
         self.model_service.delete(id).map_err(map_model_error)
+    }
+
+    fn reservations(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, DownloadReservation>>, ApiError> {
+        self.download_reservations.lock().map_err(|_| {
+            map_ipc_error(Error::DbIo(
+                "IPC model download reservation lock failed".to_string(),
+            ))
+        })
+    }
+
+    /// The entries a download of the model `id` writes, `id` included. The
+    /// commands act on models only: a support file (the VAD) comes and stays
+    /// with the packs that require it, and is answered like an unknown id.
+    fn user_download_plan(&self, id: &str) -> Result<Vec<String>, ApiError> {
+        let plan = || {
+            if self.model_service.model_details(id)?.engine == ModelEngine::Vad {
+                return Err(ModelManagerError::UnknownModel(id.to_owned()));
+            }
+            let mut plan = self.model_service.download_plan(id)?;
+            if !plan.iter().any(|entry| entry == id) {
+                plan.push(id.to_owned());
+            }
+            Ok(plan)
+        };
+        plan().map_err(map_model_error)
     }
 
     #[cfg(test)]
@@ -551,12 +600,13 @@ impl IpcState {
         F: FnMut(DownloadProgress) + Send + 'static,
         G: FnOnce(Error) + Send + 'static,
     {
-        let mut reservations = self.download_reservations.lock().map_err(|_| {
-            map_ipc_error(Error::DbIo(
-                "IPC model download reservation lock failed".to_string(),
-            ))
-        })?;
-        if reservations.contains_key(&id) {
+        let mut reservations = self.reservations()?;
+        // Read under the lock, so what is installed cannot change in between.
+        let plan = self.user_download_plan(&id)?;
+        // Two downloads that fetch the same entry (the VAD of two packs) would
+        // unlink each other's temp files and could promote a truncated one, so
+        // every entry of the plan is taken, not only the id that was asked for.
+        if overlaps(&reservations, &plan) {
             return Err(map_ipc_error(Error::AsrLoad(format!(
                 "model download already active: {id}"
             ))));
@@ -569,6 +619,7 @@ impl IpcState {
             DownloadReservation {
                 generation,
                 cancelling: false,
+                plan,
             },
         );
         let mut downloads = match self.downloads.lock() {
@@ -731,11 +782,9 @@ impl IpcState {
 
     async fn cancel_download(&self, id: &str) -> Result<(), ApiError> {
         let generation = {
-            let mut reservations = self.download_reservations.lock().map_err(|_| {
-                map_ipc_error(Error::DbIo(
-                    "IPC model download reservation lock failed".to_string(),
-                ))
-            })?;
+            let mut reservations = self.reservations()?;
+            let plan = self.user_download_plan(id)?;
+            let shared = overlaps(&reservations, &plan);
             match reservations.get_mut(id) {
                 // Another cancel owns this generation's cleanup. Repeating it
                 // here could unlink the `.part` of a download restarted since.
@@ -744,6 +793,9 @@ impl IpcState {
                     reservation.cancelling = true;
                     reservation.generation
                 }
+                // Nothing of this id runs, and the temp files it shares with
+                // a running download are that download's.
+                None if shared => return Ok(()),
                 None => {
                     let generation = self
                         .next_download_generation
@@ -753,6 +805,7 @@ impl IpcState {
                         DownloadReservation {
                             generation,
                             cancelling: true,
+                            plan,
                         },
                     );
                     generation
@@ -880,8 +933,16 @@ fn throttle_progress(
     }
 }
 
+/// Whether a download of `plan` would write a file that a reserved download
+/// is writing.
+fn overlaps(reservations: &HashMap<String, DownloadReservation>, plan: &[String]) -> bool {
+    reservations
+        .values()
+        .any(|reservation| reservation.plan.iter().any(|entry| plan.contains(entry)))
+}
+
 impl ModelInfo {
-    fn new(model: InstalledModel, details: ModelDetails) -> Self {
+    fn new(model: InstalledModel, details: ModelDetails, downloading: bool) -> Self {
         Self {
             id: model.id,
             label: model.label,
@@ -890,6 +951,7 @@ impl ModelInfo {
             path: model.path.map(|path| path.to_string_lossy().into_owned()),
             engine: details.engine,
             languages: details.languages,
+            downloading,
         }
     }
 }
@@ -939,6 +1001,10 @@ pub struct ModelInfo {
     pub engine: ModelEngine,
     /// Language codes a tinyasr pack serves; empty for a Whisper model.
     pub languages: Vec<String>,
+    /// A download of this model is running, started from any window. There
+    /// is no command that lists downloads; a window opened meanwhile learns of
+    /// one here.
+    pub downloading: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2037,6 +2103,7 @@ mod tests {
             DownloadReservation {
                 generation: 99,
                 cancelling: false,
+                plan: vec!["tiny".into()],
             },
         );
 
