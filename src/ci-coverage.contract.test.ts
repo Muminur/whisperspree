@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import workflow from "../.github/workflows/ci.yml?raw";
+import readme from "../README.md?raw";
 import viteConfig from "../vite.config.ts?raw";
 
 interface WorkflowStep {
@@ -71,5 +72,20 @@ describe("T0.5 frontend coverage contract", () => {
     expect(ignore.test("src-tauri/src/main.rs")).toBe(true);
     expect(ignore.test("src-tauri/src/domain.rs")).toBe(false);
     expect(ignore.test("src-tauri/src/zlib.rs")).toBe(false);
+  });
+
+  it("t3_19_coverage_ignores_the_vendored_tinyasr_crate_and_no_other_vendor_directory", () => {
+    const ignore = new RegExp(workflow.match(/--ignore-filename-regex '([^']+)'/)![1]!);
+    expect(ignore.test("src-tauri/vendor/tinyasr/src/model.rs")).toBe(true);
+    expect(ignore.test("vendor/tinyasr/src/session.rs")).toBe(true);
+    // First-party code in a directory that happens to be called vendor counts.
+    expect(ignore.test("src-tauri/src/vendor/pricing.rs")).toBe(false);
+    expect(ignore.test("src-tauri/vendor/other/src/model.rs")).toBe(false);
+    expect(ignore.test("src-tauri/src/vendor/tinyasr_glue.rs")).toBe(false);
+  });
+
+  it("t3_19_the_readme_quotes_the_coverage_command_ci_runs", () => {
+    const pattern = /--ignore-filename-regex '([^']+)'/;
+    expect(readme.match(pattern)?.[1]).toBe(workflow.match(pattern)![1]);
   });
 });
