@@ -526,3 +526,146 @@ fn fr_1_1_cancel_fail_and_retire_return_when_the_recognizer_closes_its_events() 
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// EC-1.1: the recognizer that takes over hears the pauses of the utterance.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    /// Consecutive feeds, joined; the values tell the phrases apart.
+    Audio(Vec<f32>),
+    Silence(u32),
+}
+
+/// Records audio and endpoint silences in the order they arrive.
+#[derive(Clone, Default)]
+struct Ordered {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<Call>>>,
+}
+
+impl Ordered {
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SpeechRecognizer for Ordered {
+    async fn start(&mut self, _: AsrConfig, _: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
+        let mut calls = self.calls.lock().unwrap();
+        match calls.last_mut() {
+            Some(Call::Audio(audio)) => audio.extend_from_slice(samples),
+            _ => calls.push(Call::Audio(samples.to_vec())),
+        }
+        Ok(())
+    }
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        self.calls.lock().unwrap().push(Call::Silence(silence_ms));
+        Ok(())
+    }
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        Ok(FinalTranscript {
+            text: "ok".into(),
+            words: vec![],
+            language: None,
+        })
+    }
+    async fn abort(&mut self) {}
+}
+
+const FRAME: usize = 480;
+
+fn phrase(value: f32, frames: usize) -> Vec<f32> {
+    vec![value; frames * FRAME]
+}
+
+fn spoken(frames: usize) -> Vec<VadDecision> {
+    let mut decisions = vec![VadDecision::SpeechStarted { buffered_frames: 1 }];
+    decisions.extend(std::iter::repeat_n(VadDecision::Feed, frames - 1));
+    decisions
+}
+
+/// Speech A, a 700 ms pause, speech B: the replacement hears feed(A),
+/// endpoint_silence(700), feed(B), not A and B butted together.
+#[tokio::test]
+async fn ec_1_1_a_replacement_hears_the_utterance_with_its_pause() {
+    let mut decisions = spoken(5);
+    decisions.push(VadDecision::Endpoint);
+    decisions.extend(spoken(4));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut task = SessionTask::new(Ordered::default(), Gate(decisions), tx);
+    task.start(AsrConfig::local("small")).await.unwrap();
+    task.push_samples(&phrase(0.1, 5)).unwrap();
+    task.push_samples(&phrase(0.0, 1)).unwrap();
+    task.push_samples(&phrase(0.2, 4)).unwrap();
+
+    task.retire_recognizer().await;
+    let local = Ordered::default();
+    task.switch_recognizer(local.clone(), AsrConfig::local("small"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        local.calls(),
+        [
+            Call::Audio(phrase(0.1, 5)),
+            Call::Silence(700),
+            Call::Audio(phrase(0.2, 4)),
+        ]
+    );
+}
+
+/// The stream is lost during a pause. The pause is replayed once; when the
+/// user speaks on, the live audio follows it without a second silence, and a
+/// later pause arrives once, live.
+#[tokio::test]
+async fn ec_1_1_no_silence_is_replayed_twice_when_live_audio_resumes() {
+    let mut decisions = spoken(5);
+    decisions.push(VadDecision::Endpoint);
+    // After the switch: two quiet frames, speech B, the next endpoint, speech C.
+    decisions.extend([VadDecision::Suppress, VadDecision::Suppress]);
+    decisions.extend(spoken(4));
+    decisions.push(VadDecision::Endpoint);
+    decisions.extend(spoken(3));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut task = SessionTask::new(Ordered::default(), Gate(decisions), tx);
+    task.start(AsrConfig::local("small")).await.unwrap();
+    task.push_samples(&phrase(0.1, 5)).unwrap();
+    task.push_samples(&phrase(0.0, 1)).unwrap();
+
+    task.retire_recognizer().await;
+    let local = Ordered::default();
+    task.switch_recognizer(local.clone(), AsrConfig::local("small"))
+        .await
+        .unwrap();
+    let replay = [Call::Audio(phrase(0.1, 5)), Call::Silence(700)];
+    assert_eq!(local.calls(), replay, "the replay ends with the pause");
+
+    task.push_samples(&phrase(0.0, 2)).unwrap();
+    assert_eq!(local.calls(), replay, "quiet frames add no silence");
+    task.push_samples(&phrase(0.2, 4)).unwrap();
+    task.push_samples(&phrase(0.0, 1)).unwrap();
+    task.push_samples(&phrase(0.3, 3)).unwrap();
+    assert_eq!(
+        local.calls(),
+        [
+            Call::Audio(phrase(0.1, 5)),
+            Call::Silence(700),
+            Call::Audio(phrase(0.2, 4)),
+            Call::Silence(700),
+            Call::Audio(phrase(0.3, 3)),
+        ]
+    );
+
+    // A second hand-over replays every pause once again, each in its place.
+    task.retire_recognizer().await;
+    let second = Ordered::default();
+    task.switch_recognizer(second.clone(), AsrConfig::local("small"))
+        .await
+        .unwrap();
+    assert_eq!(second.calls(), local.calls());
+}

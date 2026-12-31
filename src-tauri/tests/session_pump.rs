@@ -563,3 +563,230 @@ async fn fr_1_1_frames_split_across_polls_reach_the_recognizer_in_order() {
     assert_eq!(fed.lock().unwrap().concat(), audio);
     assert_eq!(pump.utterance_samples(), audio.as_slice());
 }
+
+// ---------------------------------------------------------------------------
+// EC-1.1 replay. The voice gate drops the silence of a pause and tells the
+// recognizer about it with `endpoint_silence`. A recognizer that takes over
+// must hear the retained speech with those pauses where they were: tinyasr
+// loses most of the text when phrases are butted together.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Heard {
+    /// Consecutive feeds, joined.
+    Audio(Vec<f32>),
+    Silence(u32),
+}
+
+/// Records audio and endpoint silences in the order they arrive.
+#[derive(Clone, Default)]
+struct OrderedRecognizer {
+    heard: Arc<Mutex<Vec<Heard>>>,
+}
+
+impl OrderedRecognizer {
+    fn heard(&self) -> Vec<Heard> {
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SpeechRecognizer for OrderedRecognizer {
+    async fn start(&mut self, _cfg: AsrConfig, _tx: mpsc::Sender<AsrEvent>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
+        let mut heard = self.heard.lock().unwrap();
+        match heard.last_mut() {
+            Some(Heard::Audio(audio)) => audio.extend_from_slice(samples),
+            _ => heard.push(Heard::Audio(samples.to_vec())),
+        }
+        Ok(())
+    }
+
+    fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
+        self.heard.lock().unwrap().push(Heard::Silence(silence_ms));
+        Ok(())
+    }
+
+    async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
+        Ok(FinalTranscript {
+            text: String::new(),
+            words: vec![],
+            language: None,
+        })
+    }
+
+    async fn abort(&mut self) {}
+}
+
+/// Gate verdicts for `frames` frames of speech that start an utterance.
+fn spoken(frames: usize) -> Vec<VadDecision> {
+    let mut decisions = vec![VadDecision::SpeechStarted { buffered_frames: 1 }];
+    decisions.extend(std::iter::repeat_n(VadDecision::Feed, frames - 1));
+    decisions
+}
+
+/// A pump that heard `phrases` (frame counts), with one endpoint after each
+/// but the last, or after each when `ends_in_a_pause`. Returns the audio of
+/// each phrase; the frame of every endpoint is silence the gate dropped.
+async fn pump_after(
+    phrases: &[usize],
+    ends_in_a_pause: bool,
+) -> (SessionPump<OrderedRecognizer, ScriptedGate>, Vec<Vec<f32>>) {
+    let mut decisions = Vec::new();
+    for (index, frames) in phrases.iter().enumerate() {
+        decisions.extend(spoken(*frames));
+        if ends_in_a_pause || index + 1 < phrases.len() {
+            decisions.push(VadDecision::Endpoint);
+        }
+    }
+    let audio = numbered_frames(decisions.len());
+    let mut spoken_audio = Vec::new();
+    let mut frame = 0;
+    for frames in phrases {
+        let (from, to) = (
+            frame * VAD_FRAME_SAMPLES,
+            (frame + frames) * VAD_FRAME_SAMPLES,
+        );
+        spoken_audio.push(audio[from..to.min(audio.len())].to_vec());
+        frame += frames + 1;
+    }
+    let mut pump = SessionPump::new(OrderedRecognizer::default(), ScriptedGate { decisions });
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    pump.push_samples(&audio).unwrap();
+    (pump, spoken_audio)
+}
+
+/// What a recognizer that takes over now hears in the replay.
+fn replayed(pump: &mut SessionPump<OrderedRecognizer, ScriptedGate>) -> Vec<Heard> {
+    let successor = OrderedRecognizer::default();
+    *pump.recognizer_mut() = successor.clone();
+    pump.replay_utterance().unwrap();
+    successor.heard()
+}
+
+#[tokio::test]
+async fn ec_1_1_the_replay_puts_each_dropped_pause_back_between_the_phrases() {
+    let (mut pump, phrases) = pump_after(&[5, 4], false).await;
+    let live = pump.recognizer_mut().heard();
+    let expected = [
+        Heard::Audio(phrases[0].clone()),
+        Heard::Silence(ENDPOINT_SILENCE_MS),
+        Heard::Audio(phrases[1].clone()),
+    ];
+    assert_eq!(live, expected, "what the first recognizer heard live");
+    assert_eq!(
+        replayed(&mut pump),
+        expected,
+        "the replay is the live sequence: speech, 700 ms pause, speech"
+    );
+    // The replay consumes nothing: a second hand-over hears the same.
+    assert_eq!(replayed(&mut pump), expected);
+}
+
+#[tokio::test]
+async fn ec_1_1_a_pause_at_the_end_of_the_retained_speech_is_replayed_once() {
+    let (mut pump, phrases) = pump_after(&[5, 4], true).await;
+    assert_eq!(
+        replayed(&mut pump),
+        [
+            Heard::Audio(phrases[0].clone()),
+            Heard::Silence(ENDPOINT_SILENCE_MS),
+            Heard::Audio(phrases[1].clone()),
+            Heard::Silence(ENDPOINT_SILENCE_MS),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ec_1_1_nothing_is_replayed_before_any_speech() {
+    let (mut pump, _) = pump_after(&[], false).await;
+    assert_eq!(replayed(&mut pump), []);
+}
+
+/// 12 s, 24 s and 3 s of speech: the buffer keeps the newest 30 s, which
+/// starts inside the first phrase. The pauses stay where they were.
+#[tokio::test]
+async fn ec_1_1_trimming_the_replay_buffer_keeps_the_pauses_in_place() {
+    let (mut pump, phrases) = pump_after(&[400, 800, 100], false).await;
+    assert_eq!(pump.utterance_samples().len(), 480_000);
+    let kept_of_first = 480_000 - (800 + 100) * VAD_FRAME_SAMPLES;
+    let first = &phrases[0];
+    assert_eq!(
+        replayed(&mut pump),
+        [
+            Heard::Audio(first[first.len() - kept_of_first..].to_vec()),
+            Heard::Silence(ENDPOINT_SILENCE_MS),
+            Heard::Audio(phrases[1].clone()),
+            Heard::Silence(ENDPOINT_SILENCE_MS),
+            Heard::Audio(phrases[2].clone()),
+        ]
+    );
+}
+
+/// A pause that fell out of the buffer with the speech before it is gone,
+/// also when the buffer now starts exactly behind it.
+#[tokio::test]
+async fn ec_1_1_a_pause_before_the_retained_speech_is_not_replayed() {
+    // 3 s, then 36 s: only the newest 30 s of the second phrase is kept.
+    let (mut pump, phrases) = pump_after(&[100, 1_200], false).await;
+    let second = &phrases[1];
+    assert_eq!(
+        replayed(&mut pump),
+        [Heard::Audio(second[second.len() - 480_000..].to_vec())]
+    );
+
+    // 3 s, then exactly 30 s: the buffer starts where the pause was.
+    let (mut pump, phrases) = pump_after(&[100, 1_000], false).await;
+    assert_eq!(replayed(&mut pump), [Heard::Audio(phrases[1].clone())]);
+}
+
+/// The predecessor had finalized part of the utterance: the successor hears
+/// the rest, with the pauses that lie in the rest.
+#[tokio::test]
+async fn ec_1_1_a_hand_over_keeps_the_pauses_of_the_speech_that_is_replayed() {
+    let frames = |count: usize| (count * VAD_FRAME_SAMPLES) as u64;
+
+    // Covered: the first phrase and two frames of the second.
+    let (mut pump, phrases) = pump_after(&[5, 4, 3], false).await;
+    pump.hand_over(frames(7));
+    let expected = [
+        Heard::Audio(phrases[1][2 * VAD_FRAME_SAMPLES..].to_vec()),
+        Heard::Silence(ENDPOINT_SILENCE_MS),
+        Heard::Audio(phrases[2].clone()),
+    ];
+    assert_eq!(replayed(&mut pump), expected);
+    // Positions were moved with the buffer, not left behind.
+    pump.hand_over(0);
+    assert_eq!(replayed(&mut pump), expected);
+
+    // Covered: exactly the first phrase. Its pause is behind the successor.
+    let (mut pump, phrases) = pump_after(&[5, 4, 3], false).await;
+    pump.hand_over(frames(5));
+    assert_eq!(
+        replayed(&mut pump),
+        [
+            Heard::Audio(phrases[1].clone()),
+            Heard::Silence(ENDPOINT_SILENCE_MS),
+            Heard::Audio(phrases[2].clone()),
+        ]
+    );
+
+    // Covered: everything. Nothing is left to replay, no pause either.
+    let (mut pump, _) = pump_after(&[5, 4], true).await;
+    pump.hand_over(frames(9));
+    assert_eq!(replayed(&mut pump), []);
+}
+
+/// A new utterance starts with an empty replay buffer and no pauses.
+#[tokio::test]
+async fn ec_1_1_pauses_of_an_earlier_utterance_are_not_replayed_in_the_next() {
+    let (mut pump, _) = pump_after(&[5, 4], true).await;
+    pump.finalize_with_tail(&[]).await.unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    pump.start(AsrConfig::local("tiny"), tx).await.unwrap();
+    assert_eq!(replayed(&mut pump), []);
+}
