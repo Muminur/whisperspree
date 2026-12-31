@@ -253,7 +253,7 @@ pub fn resolve_tiny_pack(settings: &Settings, models: &ModelManager) -> Result<T
         .models
         .iter()
         .find(|model| model.id == *vad);
-    let vad_sha256 = vad_sha256.and_then(|model| model.unpacked_sha256.clone());
+    let vad_sha256 = vad_sha256.and_then(|model| model.installed_sha256());
     let vad = models
         .resolve_installed(vad)
         .map_err(|error| missing(&error))?;
@@ -262,7 +262,7 @@ pub fn resolve_tiny_pack(settings: &Settings, models: &ModelManager) -> Result<T
         files: TinyFiles {
             asr,
             vad,
-            asr_sha256: pack.unpacked_sha256.clone(),
+            asr_sha256: pack.installed_sha256(),
             vad_sha256,
         },
         language,

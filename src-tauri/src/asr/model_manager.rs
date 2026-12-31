@@ -269,6 +269,16 @@ impl ModelSpec {
             .map_err(|error| ModelManagerError::InvalidManifest(error.to_string()))
     }
 
+    /// SHA-256 the installed file must have: a gzip entry is inflated when
+    /// it is installed, any other is on disk what was downloaded.
+    pub fn installed_sha256(&self) -> Option<String> {
+        if self.gzip {
+            self.unpacked_sha256.clone()
+        } else {
+            Some(self.sha256.clone())
+        }
+    }
+
     pub fn details(&self) -> ModelDetails {
         ModelDetails {
             engine: self.engine,
