@@ -60,6 +60,13 @@ impl<L: SpeechRecognizer, C: SpeechRecognizer> SpeechRecognizer for ActiveEngine
         }
     }
 
+    fn replay_silence_limit_ms(&self) -> Option<u32> {
+        match self {
+            Self::Local(engine) => engine.replay_silence_limit_ms(),
+            Self::Cloud(engine) => engine.replay_silence_limit_ms(),
+        }
+    }
+
     async fn service(&mut self) -> Result<(), Error> {
         match self {
             Self::Local(engine) => engine.service().await,
@@ -116,6 +123,13 @@ impl<W: SpeechRecognizer, T: SpeechRecognizer> SpeechRecognizer for LocalEngine<
         match self {
             Self::Whisper(engine) => engine.endpoint_silence(silence_ms),
             Self::Tiny(engine) => engine.endpoint_silence(silence_ms),
+        }
+    }
+
+    fn replay_silence_limit_ms(&self) -> Option<u32> {
+        match self {
+            Self::Whisper(engine) => engine.replay_silence_limit_ms(),
+            Self::Tiny(engine) => engine.replay_silence_limit_ms(),
         }
     }
 
@@ -319,6 +333,15 @@ impl EffectiveModelPersistence for SettingsModelPersistence {
 
 type LoadDecoder<D> = Box<dyn FnMut(&Path) -> Result<D, Error> + Send>;
 type NewTinyBackend<B> = Box<dyn FnMut() -> B + Send>;
+type Job = Box<dyn FnOnce() + Send>;
+type SpawnWarmUp = Box<dyn FnMut(Job) -> std::io::Result<()> + Send>;
+
+fn spawn_warm_up(warm_up: Job) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("whisperspree-tinyasr-warm".into())
+        .spawn(warm_up)
+        .map(drop)
+}
 
 /// The two local engines, as `asr.localEngine` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +413,7 @@ pub struct InstalledEngines<D, S, B> {
     load: LoadDecoder<D>,
     tiny_backend: NewTinyBackend<B>,
     tiny_limits: TinyLimits,
+    spawn_warm_up: SpawnWarmUp,
     /// The last warm-up that was started.
     warmed: Option<WarmUp>,
 }
@@ -414,6 +438,7 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
             load: Box::new(load),
             tiny_backend: Box::new(tiny_backend),
             tiny_limits: TinyLimits::default(),
+            spawn_warm_up: Box::new(spawn_warm_up),
             warmed: None,
         }
     }
@@ -422,6 +447,15 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> InstalledEngin
     /// them, production keeps [`TinyLimits::default`].
     pub fn set_tiny_limits(&mut self, limits: TinyLimits) {
         self.tiny_limits = limits;
+    }
+
+    /// Another way to run a warm-up than on a thread of its own; tests let it
+    /// fail, as a system that is out of threads does.
+    pub fn set_warm_up_spawner(
+        &mut self,
+        spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + 'static,
+    ) {
+        self.spawn_warm_up = Box::new(spawn);
     }
 
     fn local_files(&self, kind: LocalKind, settings: &Settings) -> Result<LocalFiles, Error> {
@@ -552,7 +586,8 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
     /// verifies and parses about 39 MB, and nothing is recorded while a
     /// session start waits for that. Each set of files is tried once, and a
     /// set that failed once more when its files on disk have changed. A
-    /// recheck that starts nothing logs nothing: it runs every few seconds.
+    /// warm-up whose thread did not start counts as not tried. A recheck that
+    /// has nothing to start logs nothing: it runs every few seconds.
     fn prewarm(&mut self, settings: &Settings) {
         let Some(pack) = self.tiny_pack_to_warm(settings) else {
             return;
@@ -566,30 +601,30 @@ impl<D: LocalDecoder, S: SocketConnector + Clone, B: TinyBackend> EngineProvider
             }
         }
         let failed = Arc::new(AtomicBool::new(false));
-        self.warmed = Some(WarmUp {
+        let warm_up = WarmUp {
             files: pack.files.clone(),
             on_disk,
             failed: Arc::clone(&failed),
-        });
+        };
         let mut backend = (self.tiny_backend)();
         let threads = tiny_thread_count();
-        let warming = std::thread::Builder::new()
-            .name("whisperspree-tinyasr-warm".into())
-            .spawn(move || {
-                let started = std::time::Instant::now();
-                let warmed = backend.warm(&pack.files, threads);
-                let warm_ms = started.elapsed().as_millis() as u64;
-                match warmed {
-                    Ok(()) => tracing::debug!(warm_ms, "tinyasr pack loaded ahead of a session"),
-                    // The session that needs the pack reports the failure.
-                    Err(error) => {
-                        failed.store(true, Ordering::SeqCst);
-                        tracing::warn!(code = error.code(), warm_ms, "tinyasr warm-up failed");
-                    }
+        let warming = (self.spawn_warm_up)(Box::new(move || {
+            let started = std::time::Instant::now();
+            let warmed = backend.warm(&pack.files, threads);
+            let warm_ms = started.elapsed().as_millis() as u64;
+            match warmed {
+                Ok(()) => tracing::debug!(warm_ms, "tinyasr pack loaded ahead of a session"),
+                // The session that needs the pack reports the failure.
+                Err(error) => {
+                    failed.store(true, Ordering::SeqCst);
+                    tracing::warn!(code = error.code(), warm_ms, "tinyasr warm-up failed");
                 }
-            });
-        if let Err(error) = warming {
-            tracing::warn!(%error, "the tinyasr warm-up thread did not start");
+            }
+        }));
+        match warming {
+            Ok(()) => self.warmed = Some(warm_up),
+            // Nothing was tried, so the next recheck tries it.
+            Err(error) => tracing::warn!(%error, "the tinyasr warm-up thread did not start"),
         }
     }
 }

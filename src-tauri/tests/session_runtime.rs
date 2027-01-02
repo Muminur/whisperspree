@@ -2760,6 +2760,45 @@ fn t3_19_a_failed_warm_up_is_tried_again_once_the_files_on_disk_change() {
     assert_eq!(world.log(), Vec::<String>::new(), "nothing is shown");
 }
 
+/// A warm-up whose thread the system refused to start has not been tried:
+/// the next check tries it again, though the files are the same.
+#[test]
+fn t3_19_a_warm_up_whose_thread_does_not_start_is_tried_again_at_the_next_check() {
+    let fixture = Fixture::new(serde_json::json!({"mode": "local"}), &[PACK, VAD]);
+    let world = &fixture.world;
+    let mut engines = fixture.engines();
+    let mut refusals = 2;
+    engines.set_warm_up_spawner(move |warm_up| {
+        if refusals > 0 {
+            refusals -= 1;
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        warm_up();
+        Ok(())
+    });
+    let settings = fixture.settings();
+    for check in 1..=2 {
+        let logged = logged_during(|| engines.prewarm(&settings));
+        assert!(
+            logged.contains("the tinyasr warm-up thread did not start"),
+            "check {check}: {logged}"
+        );
+        assert!(world.tiny_warms().is_empty(), "check {check}");
+    }
+
+    engines.prewarm(&settings);
+    assert_eq!(
+        world.tiny_warms().len(),
+        1,
+        "the third check warms the pack"
+    );
+    assert_eq!(world.tiny_warms()[0].0, pack_files(&fixture));
+    for _ in 0..50 {
+        engines.prewarm(&settings);
+    }
+    assert_eq!(world.tiny_warms().len(), 1, "and no check after it");
+}
+
 /// N7: a pack that is still damaged after it changed costs one more attempt,
 /// not one per recheck.
 #[test]
