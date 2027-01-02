@@ -34,7 +34,9 @@
 //     While a download runs the list is re-read every `recheckMs`: installed
 //     ends it; neither installed nor downloading on two rechecks in a row
 //     means its task ended without a word ("Download failed", no code); so do
-//     `recheckLimitMs` of rechecks that were not answered.
+//     `recheckLimitMs` of rechecks that were not answered. A `list()` that
+//     never settles counts as not answered: none that decides about a download
+//     is waited on longer than that, and what it says later is ignored.
 //   - `download()` is refused while that model is downloading already (another
 //     window): the list then says `downloading`, and the download is adopted.
 //
@@ -1013,6 +1015,155 @@ describe("Models panel and a download that ends without a word (FR-1.2 / T3.19)"
     await waitFor(() => expect(call).toBeGreaterThan(40), { timeout: 5_000 });
     expect(screen.queryByRole("alert")).toBeNull();
     expect(pack).toHaveTextContent("Finishing…");
+  });
+});
+
+describe("Models panel and a list that never answers (FR-1.2 / T3.19)", () => {
+  /** The default `recheckLimitMs`. */
+  const LIMIT_MS = 120_000;
+
+  const loadError = {
+    code: "ASR-LOAD",
+    message: "checksum mismatch",
+    recoverable: true,
+  };
+
+  /** A listing that neither resolves nor rejects. */
+  const never = () => new Promise<ModelInfo[]>(() => {});
+
+  /** Let fake time pass, with everything it sets off. */
+  const pass = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  /** The panel on fake time, once its first listing is in. */
+  async function renderListed(options: { recheckLimitMs?: number } = {}) {
+    vi.useFakeTimers();
+    const rendered = renderModels(ALL, options);
+    await pass(0);
+    const pack = screen.getByRole("listitem", { name: PACK.label });
+    return { ...rendered, pack };
+  }
+
+  it("fr_1_2_a_download_whose_list_never_answers_fails_after_the_limit", async () => {
+    vi.useFakeTimers();
+    const { backend } = renderModels([downloading(PACK), WHISPER_SMALL]);
+    // The first listing is on its way already; no later one is ever answered.
+    backend.list.mockImplementation(never);
+    await pass(0);
+    const pack = screen.getByRole("listitem", { name: PACK.label });
+    expect(pack).toHaveTextContent("Downloading…");
+
+    await pass(LIMIT_MS - 1);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(pack).toHaveTextContent("Downloading…");
+
+    await pass(1);
+    expect(within(pack).getByRole("alert")).toHaveTextContent(/^Download failed$/);
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+    const small = screen.getByRole("listitem", { name: WHISPER_SMALL.label });
+    expect(button(small, `Download ${WHISPER_SMALL.label}`)).toBeEnabled();
+  });
+
+  it("fr_1_2_a_load_error_that_no_listing_confirms_still_fails_with_its_code", async () => {
+    const { backend, emit, progress, pack } = await renderListed();
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await pass(0);
+    await progress(PACK.id, 300, 1000);
+
+    const answer = backend.list.getMockImplementation()!;
+    backend.list.mockImplementation(never);
+    backend.setDownloading(PACK.id, false);
+    await emit("app:error", loadError);
+
+    // The next recheck, and the whole of the wait for its answer.
+    await pass(RECHECK_MS + LIMIT_MS);
+    expect(within(pack).getByRole("alert")).toHaveTextContent(
+      "Download failed (ASR-LOAD)",
+    );
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+
+    // The list answers again, and the retry runs like any download.
+    backend.list.mockImplementation(answer);
+    fireEvent.click(button(pack, `Retry download of ${PACK.label}`));
+    await pass(2 * RECHECK_MS);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "0");
+  });
+
+  it("fr_1_2_a_refused_download_whose_list_never_answers_fails_with_the_refusal", async () => {
+    const { backend, pack } = await renderListed();
+    backend.download.mockRejectedValueOnce(apiError("DB-IO", "lock failed"));
+    backend.list.mockImplementation(never);
+
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await pass(LIMIT_MS);
+    expect(within(pack).getByRole("alert")).toHaveTextContent(
+      "Download failed (DB-IO)",
+    );
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+  });
+
+  it("fr_1_2_a_listing_answered_after_the_limit_changes_nothing", async () => {
+    const { backend, emit, pack } = await renderListed();
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await pass(0);
+
+    const late: Array<(models: ModelInfo[]) => void> = [];
+    backend.list.mockImplementation(
+      () => new Promise<ModelInfo[]>((resolve) => late.push(resolve)),
+    );
+    await emit("app:error", loadError);
+    await pass(RECHECK_MS + LIMIT_MS);
+    expect(within(pack).getByRole("alert")).toBeInTheDocument();
+
+    // The recheck and the confirmation of the error both answer after all,
+    // and both still show the download.
+    expect(late).toHaveLength(2);
+    await act(async () =>
+      late.forEach((answer) => answer([downloading(PACK), WHISPER_SMALL])),
+    );
+    expect(within(pack).getByRole("alert")).toHaveTextContent(
+      "Download failed (ASR-LOAD)",
+    );
+    expect(within(pack).queryByRole("progressbar")).toBeNull();
+    expect(button(pack, `Retry download of ${PACK.label}`)).toBeEnabled();
+  });
+
+  it("fr_1_2_giving_up_on_a_refused_download_leaves_the_next_attempt_alone", async () => {
+    const { backend, pack } = await renderListed({ recheckLimitMs: 1_000 });
+    backend.download.mockRejectedValueOnce(apiError("DB-IO", "lock failed"));
+    backend.list.mockImplementationOnce(never);
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await pass(500);
+
+    // The user does not wait: cancel, and start over while the list answers.
+    fireEvent.click(button(pack, `Cancel download of ${PACK.label}`));
+    await pass(0);
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+
+    // Past the deadline of the first attempt's listing.
+    await pass(1_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(bar(pack, PACK)).toHaveAttribute("aria-valuenow", "0");
+  });
+
+  it("fr_1_2_a_listing_keeps_no_timer_once_answered_or_unmounted", async () => {
+    const { backend, pack, unmount } = await renderListed();
+    fireEvent.click(button(pack, `Download ${PACK.label}`));
+    await pass(20 * RECHECK_MS);
+    // Only the next recheck waits: an answered listing has no deadline left.
+    expect(vi.getTimerCount()).toBe(1);
+
+    backend.list.mockImplementation(never);
+    await pass(RECHECK_MS);
+    // Only the deadline of the listing that is not answered.
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

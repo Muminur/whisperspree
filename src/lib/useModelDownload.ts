@@ -21,6 +21,9 @@
 // While the backend is known to have the download, the list is re-read every
 // `recheckMs`. That is how the end is seen: installed is success; neither
 // installed nor downloading means the task is gone.
+//
+// An IPC call can also never settle. A listing that a download waits for is
+// therefore given up after `recheckLimitMs`, and a later answer is dropped.
 
 import { listen, type Event } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -46,7 +49,8 @@ export interface ModelDownloadOptions {
   recheckMs?: number;
   /**
    * How long rechecks may go unanswered (the list cannot be read) before the
-   * download counts as failed. An answered recheck starts it again.
+   * download counts as failed. An answered recheck starts it again. No single
+   * listing that a download waits for is waited on longer than this.
    */
   recheckLimitMs?: number;
 }
@@ -99,6 +103,9 @@ const INITIAL: DownloadState = { models: null, listError: null, active: null, fa
 /** Rechecks in a row that find the download gone before it counts as ended. */
 const MISSING_RECHECKS = 2;
 
+/** What a listing rejects with when it was waited on for too long. */
+const UNANSWERED = Symbol("list_models unanswered");
+
 /** A download this window did not start, or cannot tell the progress of. */
 const adopted = (id: string): ActiveDownload => ({
   id,
@@ -127,13 +134,35 @@ export function useModelDownload({
   const mounted = useRef(false);
   /** An "ASR-LOAD" error that may belong to the download of `id`. */
   const reported = useRef<{ id: string; code: string } | null>(null);
+  /** The deadlines of the listings still waited for. */
+  const deadlines = useRef(new Set<number>());
+  /** Numbers each `start`, to tell an attempt from a later one. */
+  const attempts = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
+    const pending = deadlines.current;
     return () => {
       mounted.current = false;
+      pending.forEach((deadline) => window.clearTimeout(deadline));
     };
   }, []);
+
+  /** `list`, rejecting with `UNANSWERED` after `recheckLimitMs`. */
+  const listInTime = useCallback(
+    () =>
+      new Promise<ModelInfo[]>((resolve, reject) => {
+        const deadline = window.setTimeout(() => reject(UNANSWERED), recheckLimitMs);
+        deadlines.current.add(deadline);
+        void list()
+          .finally(() => {
+            window.clearTimeout(deadline);
+            deadlines.current.delete(deadline);
+          })
+          .then(resolve, reject);
+      }),
+    [list, recheckLimitMs],
+  );
 
   const update = useCallback((patch: Partial<DownloadState>) => {
     // Answers that arrive after unmount have nowhere to go.
@@ -220,7 +249,7 @@ export function useModelDownload({
       // Whose error it is shows in the list. Until then the code is kept for
       // a recheck that finds the download gone first.
       reported.current = { id, code };
-      void list()
+      void listInTime()
         .then(absorb, () => null)
         .then((models) => {
           // The list cannot be read: the rechecks decide, with this code.
@@ -242,7 +271,7 @@ export function useModelDownload({
       unlisten.forEach((dispose) => dispose());
     };
     // Listener identity is deliberately a dependency: test adapters may change.
-  }, [absorb, eventListener, list, whileActive]);
+  }, [absorb, eventListener, listInTime, whileActive]);
 
   // While the backend has the download, ask it how the download stands. A
   // cancel in flight is left alone: the backend no longer reports a download
@@ -263,15 +292,17 @@ export function useModelDownload({
       whileActive(watchedId, () => ({ active: null, failed: { id: watchedId, code } }));
     };
     const check = () => {
-      void list()
-        // A recheck that fails is tried again, up to the limit.
+      void listInTime()
+        // A recheck that fails is tried again, up to the limit. One that is
+        // never answered has used up the whole limit by itself.
         .then(
           (listed) => listed,
-          () => null,
+          (error: unknown) => (error === UNANSWERED ? UNANSWERED : null),
         )
         .then((listed) => {
           // An answer from before a cancel or a failure says nothing now.
           if (!waiting) return;
+          if (listed === UNANSWERED) return fail();
           if (listed === null) {
             unanswered += 1;
             if (unanswered * recheckMs >= recheckLimitMs) return fail();
@@ -293,12 +324,13 @@ export function useModelDownload({
       waiting = false;
       window.clearTimeout(timer);
     };
-  }, [absorb, list, recheckLimitMs, recheckMs, watchedId, whileActive]);
+  }, [absorb, listInTime, recheckLimitMs, recheckMs, watchedId, whileActive]);
 
   const start = useCallback(
     (id: string) => {
       if (current.current.active) return;
       reported.current = null;
+      const attempt = ++attempts.current;
       update({
         active: { id, percent: 0, finishing: false, cancelError: null, confirmed: false, cancelling: false },
         failed: null,
@@ -308,9 +340,12 @@ export function useModelDownload({
         (error: unknown) => {
           // Refused. The download may run already, started from another
           // window after this one read the list: the list tells.
-          void list()
+          void listInTime()
             .then(speechModels, () => null)
             .then((models) => {
+              // Cancelled and started again meanwhile: this is about the
+              // attempt before.
+              if (attempts.current !== attempt) return;
               const model = models?.find((candidate) => candidate.id === id);
               whileActive(id, () => {
                 if (model?.installed) return { models: models!, active: null };
@@ -321,7 +356,7 @@ export function useModelDownload({
         },
       );
     },
-    [download, list, update, whileActive],
+    [download, listInTime, update, whileActive],
   );
 
   const cancelActive = useCallback(
