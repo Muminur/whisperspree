@@ -13,13 +13,111 @@
 //!   `keyring` path is exercised only by the `#[ignore]` opt-in test below.
 
 use crate::error::Error;
+use serde::{de, Deserialize, Serialize};
 
 /// The two secret-bearing providers (§4.3 / §10). Maps to the exact PRD §12
 /// P-3 keychain account literals via [`Provider::account_name`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Anthropic,
     Deepgram,
+}
+
+/// Deserialize the closed provider domain without allowing serde's default
+/// unknown-variant diagnostic to reflect an attacker-controlled argument back
+/// through Tauri's IPC error response.
+impl<'de> Deserialize<'de> for Provider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        struct ProviderVisitor;
+
+        impl<'de> de::Visitor<'de> for ProviderVisitor {
+            type Value = Provider;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("unsupported provider")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "anthropic" => Ok(Provider::Anthropic),
+                    "deepgram" => Ok(Provider::Deepgram),
+                    _ => Err(E::custom("unsupported provider")),
+                }
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                self.visit_str(&value)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Err(E::custom("unsupported provider"))
+            }
+
+            fn visit_seq<A>(self, _: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                Err(de::Error::custom("unsupported provider"))
+            }
+
+            fn visit_map<A>(self, _: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                Err(de::Error::custom("unsupported provider"))
+            }
+        }
+
+        deserializer.deserialize_any(ProviderVisitor)
+    }
 }
 
 impl Provider {
@@ -65,7 +163,7 @@ impl KeyStore for KeyringStore {
         let entry = keyring::Entry::new(SERVICE, account)
             .map_err(|e| crate::store::db_io("opening keychain entry", e))?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
+            Ok(secret) => Ok(Some(register_loaded(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(crate::store::db_io("reading keychain entry", e)),
         }
@@ -81,16 +179,36 @@ impl KeyStore for KeyringStore {
     }
 }
 
+/// Register a secret read back from the keychain with the P-3 redactor: a key
+/// saved in an earlier run never passes through [`set_api_key`] in this one.
+fn register_loaded(secret: String) -> String {
+    crate::error::register_secret(&secret);
+    secret
+}
+
 /// §9.1 `set_api_key` command logic: resolve `provider` to its account name
-/// and delegate to `ks`. The Tauri `#[tauri::command]` wrapper + registration
-/// is T0.5.
+/// and delegate to `ks`. The secret is trimmed (a pasted newline would end up
+/// inside the auth header); a blank one is `DB-IO` and leaves the stored key
+/// alone. It is registered for redaction first, so a backend error that echoes
+/// it is masked. The Tauri `#[tauri::command]` wrapper + registration is T0.5.
 pub fn set_api_key(ks: &dyn KeyStore, provider: Provider, secret: &str) -> Result<(), Error> {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Err(crate::store::db_io(
+            "set_api_key",
+            "the key is blank; nothing was saved",
+        ));
+    }
+    crate::error::register_secret(secret);
     ks.set(provider.account_name(), secret)
 }
 
-/// §9.1 `has_api_key` command logic.
+/// §9.1 `has_api_key` command logic. A blank stored value counts as absent,
+/// as it does for the engines that use the key.
 pub fn has_api_key(ks: &dyn KeyStore, provider: Provider) -> Result<bool, Error> {
-    Ok(ks.get(provider.account_name())?.is_some())
+    Ok(ks
+        .get(provider.account_name())?
+        .is_some_and(|secret| !secret.trim().is_empty()))
 }
 
 /// §9.1 `delete_api_key` command logic.
@@ -137,6 +255,45 @@ mod tests {
         assert!(!has_api_key(&ks, Provider::Deepgram).unwrap());
         set_api_key(&ks, Provider::Deepgram, "dg-secret").unwrap();
         assert!(has_api_key(&ks, Provider::Deepgram).unwrap());
+    }
+
+    /// AC: §9.1 `set_api_key` — a pasted key is stored without its surrounding
+    /// whitespace, which would otherwise end up inside the auth header.
+    #[test]
+    fn set_api_key_stores_the_trimmed_secret() {
+        let ks = InMemoryKeyStore::new();
+        set_api_key(&ks, Provider::Anthropic, " sk-ant-abc\n").unwrap();
+        assert_eq!(
+            ks.get(Provider::Anthropic.account_name()).unwrap(),
+            Some("sk-ant-abc".to_string())
+        );
+    }
+
+    /// AC: §9.1 `set_api_key` — a blank value is not a key: it is refused
+    /// without touching the one already stored.
+    #[test]
+    fn set_api_key_refuses_a_blank_secret_and_keeps_the_stored_one() {
+        let ks = InMemoryKeyStore::new();
+        set_api_key(&ks, Provider::Deepgram, "dg-secret").unwrap();
+
+        for blank in ["", "  \n\t"] {
+            let err = set_api_key(&ks, Provider::Deepgram, blank).expect_err("blank key");
+            assert_eq!(err.code(), "DB-IO");
+        }
+
+        assert_eq!(
+            ks.get(Provider::Deepgram.account_name()).unwrap(),
+            Some("dg-secret".to_string())
+        );
+    }
+
+    /// AC: §9.1 `has_api_key` — agrees with the engines, which treat a blank
+    /// stored value as no key.
+    #[test]
+    fn has_api_key_is_false_for_a_blank_stored_value() {
+        let ks = InMemoryKeyStore::new();
+        ks.set(Provider::Deepgram.account_name(), "  \n").unwrap();
+        assert!(!has_api_key(&ks, Provider::Deepgram).unwrap());
     }
 
     /// AC: §9.1 `delete_api_key` — removes the secret so a subsequent
@@ -202,7 +359,33 @@ mod tests {
             ks.get(account).expect("keyring get"),
             Some("probe-secret-value".to_string())
         );
+        assert_eq!(crate::error::redact("probe-secret-value"), "[REDACTED]");
         ks.delete(account).expect("keyring delete");
         assert_eq!(ks.get(account).expect("keyring get after delete"), None);
+    }
+
+    /// AC: §12 P-3 — a key saved through the app is redacted even where it
+    /// appears bare, with no `Token`/`sk-ant-` shape around it.
+    #[test]
+    fn a_saved_key_is_redacted_without_a_recognisable_shape() {
+        let ks = InMemoryKeyStore::new();
+        // Built at run time so no key-shaped literal sits in the source. All
+        // tests share the registered secrets, so each needs its own value.
+        let key = "5d41".repeat(10);
+        set_api_key(&ks, Provider::Deepgram, &key).unwrap();
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(&key), "saved key leaked: {out}");
+    }
+
+    /// AC: §12 P-3 — a key saved in an earlier run never passes through
+    /// `set_api_key` in this one; reading it back registers it too.
+    #[test]
+    fn a_key_read_back_from_the_keychain_is_redacted() {
+        let key = "7c21".repeat(10);
+        assert_eq!(register_loaded(key.clone()), key);
+
+        let out = crate::error::redact(&format!("handshake rejected {key}"));
+        assert!(!out.contains(&key), "loaded key leaked: {out}");
     }
 }

@@ -8,6 +8,8 @@
 //! - §4.4 / §12 P-3 — settings.json never carries API keys/secrets.
 //! - §14 / OPEN_QUESTIONS Q8 — write failures map to `DB-IO`; an invalid patch
 //!   is not an error (validate clamps/drops, keeping the prior valid value).
+//!   A bad file on disk never stays fatal: unfit fields read as defaults, and
+//!   unreadable JSON is moved aside after being reported.
 
 use crate::error::Error;
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,8 @@ pub struct Audio {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Asr {
+    /// `tinyasr` or `whisper`: the engine used for local dictation.
+    pub local_engine: String,
     pub local_model: String,
     pub effective_local_model: Option<String>,
     pub cloud_provider: String,
@@ -125,6 +129,7 @@ impl Default for Settings {
                 input_device_id: None,
             },
             asr: Asr {
+                local_engine: "tinyasr".to_string(),
                 local_model: "small".to_string(),
                 effective_local_model: None,
                 cloud_provider: "deepgram".to_string(),
@@ -168,6 +173,7 @@ impl Default for Settings {
 /// Reads/writes `<dir>/settings.json`. `dir` is injected so tests use a
 /// `tempfile` tempdir instead of the real `~/Library/Application Support` path
 /// (that real path only comes from `store::app_data_dir()` at call sites).
+#[derive(Clone)]
 pub struct SettingsStore {
     dir: PathBuf,
 }
@@ -182,43 +188,75 @@ impl SettingsStore {
     }
 
     /// Read the raw persisted value, or the §8.3 default value if the file is
-    /// absent. A parse failure maps to `DB-IO` (Q8-a).
+    /// absent. A file that is not a JSON object maps to `DB-IO` (Q8-a) and is
+    /// moved aside, so the next read starts from the defaults.
     fn read_raw(&self) -> Result<Value, Error> {
-        let path = self.path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| crate::store::db_io("parsing settings.json", e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::to_value(Settings::default())
-                    .map_err(|e| crate::store::db_io("serializing default settings", e))
-            }
-            Err(e) => Err(crate::store::db_io("reading settings.json", e)),
+        let problem = match std::fs::read(self.path()) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value @ Value::Object(_)) => return Ok(value),
+                Ok(_) => "the root is not a JSON object".to_string(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return default_value(),
+            Err(e) => return Err(crate::store::db_io("reading settings.json", e)),
+        };
+        self.set_aside();
+        Err(crate::store::db_io("parsing settings.json", problem))
+    }
+
+    /// Move an unreadable settings.json to `settings.json.corrupt`, keeping
+    /// its content while letting the app recover.
+    fn set_aside(&self) {
+        match std::fs::rename(self.path(), self.dir.join("settings.json.corrupt")) {
+            Ok(()) => tracing::warn!(
+                code = "DB-IO",
+                "unreadable settings.json moved to settings.json.corrupt"
+            ),
+            Err(error) => tracing::warn!(
+                code = "DB-IO",
+                %error,
+                "unreadable settings.json could not be moved aside"
+            ),
         }
     }
 
-    /// §9.1 `get_settings`: read `settings.json`; if absent, the §8.3 defaults
-    /// (without writing them). A parse failure maps to `DB-IO` (Q8-a).
+    /// §9.1 `get_settings`: read `settings.json` over the §8.3 defaults (see
+    /// [`over_defaults`]); if absent, the defaults (without writing them). An
+    /// unreadable file is `DB-IO` once (Q8-a), see [`Self::read_raw`].
     pub fn get(&self) -> Result<Settings, Error> {
         let mut raw = self.read_raw()?;
         validate(&mut raw);
-        serde_json::from_value(raw).map_err(|e| crate::store::db_io("deserializing settings", e))
+        serde_json::from_value(over_defaults(&raw)?)
+            .map_err(|e| crate::store::db_io("deserializing settings", e))
     }
 
-    /// §9.1 `update_settings`: deep-merge `patch` onto the current raw value
+    /// §9.1 `update_settings`: deep-merge `patch` onto the current value
     /// (preserving unknown fields), validate (clamp/reject-by-ignore, Q8-c),
     /// persist atomically, and return the resulting `Settings`. A write
     /// failure maps to `DB-IO` (Q8-a).
     pub fn update(&self, patch: Value) -> Result<Settings, Error> {
-        let mut base = self.read_raw()?;
+        // A failed read moves an unreadable file aside, so reading again
+        // yields the defaults and this save rebuilds it.
+        let mut persisted = self.read_raw().or_else(|_| self.read_raw())?;
+        validate(&mut persisted);
+        let mut base = over_defaults(&persisted)?;
         // Sanitize the patch BEFORE merging: an invalid enum/accelerator field is
         // dropped from the patch itself so the merge treats it as an absent key,
         // which `deep_merge` leaves untouched — this is how the prior valid value
         // in `base` survives (OPEN_QUESTIONS Q8-c "reject-by-ignore").
         let mut patch = patch;
+        // Unknown settings are forward-compatible, but settings.json is never a
+        // secret store (§12 P-3). Strip secret-bearing unknown fields at every
+        // depth before merge so a nested object/array cannot smuggle credentials
+        // to disk while benign future settings remain intact.
+        strip_secret_bearing_fields(&mut patch);
         validate(&mut patch);
         deep_merge(&mut base, &patch);
-        // Defense-in-depth clamp/drop pass over the fully merged value (idempotent
-        // once the patch above is already sanitized).
+        // Defense in depth: sanitize the fully merged value too, including any
+        // legacy unknown field already present on disk, before it is persisted.
+        strip_secret_bearing_fields(&mut base);
+        // Clamp/drop pass over the fully merged value (idempotent once the patch
+        // above is already sanitized).
         validate(&mut base);
         // Prove the round-trip BEFORE writing anything to disk: a type-invalid
         // patch (e.g. a string where a number belongs) passes `validate` (which
@@ -230,6 +268,58 @@ impl SettingsStore {
         atomic_write(&self.dir, &self.path(), &base)?;
         Ok(settings)
     }
+}
+
+fn default_value() -> Result<Value, Error> {
+    serde_json::to_value(Settings::default())
+        .map_err(|e| crate::store::db_io("serializing default settings", e))
+}
+
+/// The persisted fields laid over the §8.3 defaults. A known field whose value
+/// does not fit the schema is left at its default instead of failing the whole
+/// file; unknown fields are kept (§8.3).
+fn over_defaults(persisted: &Value) -> Result<Value, Error> {
+    let mut merged = default_value()?;
+    let (Value::Object(merged_map), Value::Object(persisted_map)) = (&mut merged, persisted) else {
+        return Ok(merged);
+    };
+    for (name, value) in persisted_map {
+        match (merged_map.get_mut(name), value) {
+            // A §8.3 section (one level deep): judge it field by field.
+            (Some(Value::Object(section)), Value::Object(fields)) => {
+                for (field, value) in fields {
+                    if fits(serde_json::json!({ name: { field: value } })) {
+                        section.insert(field.clone(), value.clone());
+                    } else {
+                        warn_unfit(&format!("{name}.{field}"));
+                    }
+                }
+            }
+            (Some(Value::Object(_)), _) => warn_unfit(name),
+            _ => {
+                if fits(serde_json::json!({ name: value })) {
+                    merged_map.insert(name.clone(), value.clone());
+                } else {
+                    warn_unfit(name);
+                }
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Whether `probe` deserializes as [`Settings`]; unknown fields always do.
+fn fits(probe: Value) -> bool {
+    Settings::deserialize(probe).is_ok()
+}
+
+/// Only schema field names reach here, never values.
+fn warn_unfit(field: &str) {
+    tracing::warn!(
+        code = "DB-IO",
+        field,
+        "settings.json value does not fit; using the default"
+    );
 }
 
 /// Write `value` to `path` atomically: serialize pretty → open a uniquely
@@ -321,6 +411,137 @@ fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// Remove keys and string values that are recognizably secret-bearing from a
+/// user-supplied settings patch. Objects and arrays are walked recursively so
+/// safe siblings of an offending nested field remain available to future app
+/// versions.
+fn strip_secret_bearing_fields(value: &mut Value) {
+    strip_secrets(value, false);
+}
+
+/// `under_provider` is set below a provider-named field, where a bare `key`
+/// is that provider's API key.
+fn strip_secrets(value: &mut Value, under_provider: bool) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|key, child| {
+                let provider_key =
+                    under_provider && matches!(normalize_key(key).as_str(), "key" | "keys");
+                if provider_key || is_secret_bearing_key(key) || contains_secret_value(child) {
+                    return false;
+                }
+                strip_secrets(child, under_provider || names_provider(&normalize_key(key)));
+                true
+            });
+        }
+        Value::Array(values) => {
+            values.retain(|child| !contains_secret_value(child));
+            values
+                .iter_mut()
+                .for_each(|child| strip_secrets(child, under_provider));
+        }
+        _ => {}
+    }
+}
+
+/// A field name reduced to lowercase ASCII letters and digits.
+fn normalize_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether a [`normalize_key`]ed name mentions one of the §4.3 key providers.
+fn names_provider(normalized: &str) -> bool {
+    ["anthropic", "deepgram"]
+        .iter()
+        .any(|provider| normalized.contains(provider))
+}
+
+/// Match complete credential terms after normalizing conventional camelCase
+/// and snake_case spellings. This intentionally does not reject unrelated
+/// names such as `tokenizerModel`, `secretaryMode`, or `passwordlessMode`.
+fn is_secret_bearing_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    // `deepgramKey`, `anthropic_keys`: a provider's key is its API key.
+    if names_provider(&normalized) && (normalized.ends_with("key") || normalized.ends_with("keys"))
+    {
+        return true;
+    }
+
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = key.chars().collect();
+    let mut current = String::new();
+    for (index, character) in chars.iter().copied().enumerate() {
+        let separator = !character.is_ascii_alphanumeric();
+        let previous = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        let next = chars.get(index + 1).copied();
+        let camel_boundary = character.is_ascii_uppercase()
+            && previous.is_some_and(|p| p.is_ascii_lowercase())
+            || character.is_ascii_uppercase()
+                && previous.is_some_and(|p| p.is_ascii_uppercase())
+                && next.is_some_and(|n| n.is_ascii_lowercase());
+        if separator || camel_boundary {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            if !separator {
+                current.push(character.to_ascii_lowercase());
+            }
+        } else {
+            current.push(character.to_ascii_lowercase());
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    if matches!(
+        normalized.as_str(),
+        "apikey"
+            | "anthropicapikey"
+            | "deepgramapikey"
+            | "apicredential"
+            | "apicredentials"
+            | "accesstoken"
+            | "authtoken"
+            | "bearertoken"
+            | "clientsecret"
+            | "credential"
+            | "credentials"
+            | "password"
+            | "privatekey"
+            | "secret"
+            | "token"
+            | "authorization"
+            | "authorizationheader"
+            | "authheader"
+    ) {
+        return true;
+    }
+
+    tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "token" | "secret" | "password" | "credential" | "credentials" | "authorization"
+        )
+    }) || tokens
+        .windows(2)
+        .any(|pair| matches!(pair, [first, second] if (first == "api" && second == "key") || (first == "pass" && second == "word")))
+}
+
+/// Reuse the one P-3 redaction predicate at the persistence boundary. A changed
+/// result means this string contains a saved API key or a credential shape
+/// [`crate::error::redact`] knows; ordinary text such as "token usage" remains
+/// untouched.
+fn contains_secret_value(value: &Value) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    crate::error::redact(text) != *text
+}
+
 /// Clamp/reject-by-ignore pass applied to the merged raw value before persist
 /// (OPEN_QUESTIONS Q8-c): out-of-range numerics are clamped to their floor;
 /// malformed enums/accelerators are dropped, leaving the prior (already-merged)
@@ -335,6 +556,10 @@ fn validate(v: &mut Value) {
     };
 
     reject_enum_field(obj, "mode", &["auto", "local", "cloud"]);
+
+    if let Some(asr) = obj.get_mut("asr").and_then(|a| a.as_object_mut()) {
+        reject_enum_field(asr, "localEngine", &["tinyasr", "whisper"]);
+    }
 
     if let Some(hotkey) = obj.get_mut("hotkey").and_then(|h| h.as_object_mut()) {
         reject_enum_field(hotkey, "mode", &["push_to_talk", "toggle"]);
@@ -414,8 +639,9 @@ mod tests {
             "hotkey": { "mode": "push_to_talk", "pushToTalkKey": "AltRight",
                         "toggleCombo": "Ctrl+Alt+Space", "escCancels": true },
             "audio": { "inputDeviceId": null },
-            "asr": { "localModel": "small", "effectiveLocalModel": null,
-                     "cloudProvider": "deepgram", "language": "auto" },
+            "asr": { "localEngine": "tinyasr", "localModel": "small",
+                     "effectiveLocalModel": null, "cloudProvider": "deepgram",
+                     "language": "auto" },
             "postprocess": { "enabled": true, "personaId": "clean",
                              "llmProvider": "anthropic",
                              "modelFast": "claude-haiku-4-5",
@@ -624,6 +850,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn secret_key_compounds_are_removed_but_benign_words_remain() {
+        let mut value = serde_json::json!({
+            "refreshToken": "private",
+            "dbPassword": "private",
+            "serviceCredential": "private",
+            "customSecret": "private",
+            "backupApiKey": "private",
+            "myAuthorization": "private",
+            "tokenizerModel": "safe",
+            "secretaryMode": "safe",
+            "passwordlessMode": true,
+            "toKen_value": "safe"
+        });
+        strip_secret_bearing_fields(&mut value);
+        assert!(value.get("refreshToken").is_none());
+        assert!(value.get("dbPassword").is_none());
+        assert!(value.get("serviceCredential").is_none());
+        assert!(value.get("customSecret").is_none());
+        assert!(value.get("backupApiKey").is_none());
+        assert!(value.get("myAuthorization").is_none());
+        assert_eq!(value["tokenizerModel"], "safe");
+        assert_eq!(value["secretaryMode"], "safe");
+        assert_eq!(value["passwordlessMode"], true);
+        assert_eq!(value["toKen_value"], "safe");
+    }
+
+    #[test]
+    fn update_scrubs_array_secrets_and_preexisting_unknowns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        store.update(serde_json::json!({})).expect("seed defaults");
+        let path = tmp.path().join("settings.json");
+        let mut raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["legacy"] = serde_json::json!({
+            "refreshToken": "opaque-legacy-secret",
+            "safe": true,
+            "values": ["Token legacy-array-secret", "retain me"]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+        store
+            .update(serde_json::json!({ "mode": "local" }))
+            .expect("sanitized update");
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["legacy"].get("refreshToken").is_none());
+        assert_eq!(after["legacy"]["safe"], true);
+        assert_eq!(after["legacy"]["values"], serde_json::json!(["retain me"]));
+    }
+
     /// AC: §12 P-3 / §4.4 — `settings.json` never carries an API key/secret field.
     #[test]
     fn p3_api_key_absent_from_settings_json() {
@@ -790,5 +1067,276 @@ mod tests {
             .get()
             .expect("a subsequent get() on a fresh store must still succeed — not bricked");
         assert_eq!(settings.postprocess.timeout_ms, 4242);
+    }
+
+    /// AC: §12 P-3 — provider key fields are credentials whatever their value
+    /// looks like, including a bare `key` under a provider-named parent.
+    #[test]
+    fn update_never_persists_provider_key_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        let value = "0a1b".repeat(10);
+
+        store
+            .update(serde_json::json!({
+                "asr": { "deepgramKey": value, "language": "en" },
+                "providers": {
+                    "deepgram": { "key": value, "region": "eu" },
+                    "anthropic": [{ "key": value }],
+                    "anthropic_key": value,
+                    "deepgramkey": value
+                },
+                "sorting": { "key": "name" }
+            }))
+            .expect("secret-bearing fields are dropped, not rejected");
+
+        let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
+        assert!(!text.contains(&value), "provider key persisted: {text}");
+        let on_disk: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(on_disk["asr"]["language"], "en");
+        assert_eq!(on_disk["providers"]["deepgram"]["region"], "eu");
+        assert_eq!(on_disk["sorting"]["key"], "name");
+        assert_eq!(on_disk["hotkey"]["pushToTalkKey"], "AltRight");
+    }
+
+    /// AC: §12 P-3 — a saved API key is never written to settings.json, even
+    /// under a field name that says nothing about credentials.
+    #[test]
+    fn update_never_persists_a_registered_secret() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        let value = "a3f1".repeat(10);
+        crate::error::register_secret(&value);
+
+        store
+            .update(serde_json::json!({ "asr": { "note": value } }))
+            .expect("secret-bearing values are dropped, not rejected");
+
+        let text = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
+        assert!(
+            !text.contains(&value),
+            "registered secret persisted: {text}"
+        );
+    }
+
+    /// AC: §8.3 — a value that no longer fits the schema (hand edit, another
+    /// app version) costs only its own field: it reads as the default, the
+    /// rest of the file is honoured, and settings can still be saved.
+    #[test]
+    fn mistyped_fields_fall_back_to_their_defaults() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let on_disk = serde_json::json!({
+            "version": "two",
+            "mode": "cloud",
+            "hotkey": null,
+            "audio": { "inputDeviceId": 5 },
+            "postprocess": { "timeoutMs": "abc", "enabled": "yes", "personaId": "formal" },
+            "history": { "retentionDays": 5_000_000_000_u64 },
+            "injection": { "typeThresholdChars": 12.5 },
+            "hud": [],
+            "futureFlag": { "keep": true }
+        });
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let mut expected = Settings {
+            mode: "cloud".to_string(),
+            ..Settings::default()
+        };
+        expected.postprocess.persona_id = "formal".to_string();
+        assert_eq!(store.get().expect("get must not fail"), expected);
+
+        store
+            .update(serde_json::json!({ "hud": { "showPartials": false } }))
+            .expect("settings must stay writable");
+        expected.hud.show_partials = false;
+        assert_eq!(store.get().expect("get after update"), expected);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["futureFlag"]["keep"], true);
+    }
+
+    /// AC: §14 `DB-IO` / Q8-a — an unreadable file is reported once, then
+    /// moved aside so the app recovers instead of failing forever.
+    #[test]
+    fn an_unparseable_file_is_set_aside_after_being_reported() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("settings.json"), b"{not valid").unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        assert_eq!(store.get().expect_err("reported").code(), "DB-IO");
+
+        assert_eq!(store.get().expect("then defaults"), Settings::default());
+        assert_eq!(
+            std::fs::read(tmp.path().join("settings.json.corrupt")).unwrap(),
+            b"{not valid"
+        );
+    }
+
+    /// Saving over an unreadable file succeeds and keeps what was there.
+    #[test]
+    fn update_rebuilds_an_unreadable_file() {
+        for broken in [&b"{not valid"[..], b"\xff\xfe", b"[1, 2]"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(tmp.path().join("settings.json"), broken).unwrap();
+            let store = SettingsStore::new(tmp.path().to_path_buf());
+
+            let updated = store
+                .update(serde_json::json!({ "mode": "local" }))
+                .expect("update must recover");
+
+            assert_eq!(updated.mode, "local");
+            assert_eq!(store.get().expect("get").mode, "local");
+            assert_eq!(
+                std::fs::read(tmp.path().join("settings.json.corrupt")).unwrap(),
+                broken
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // `asr.localEngine` (T3.19): "tinyasr" | "whisper", default "tinyasr".
+    // Read through the wire JSON so the tests name the field the frontend
+    // sees.
+    // -----------------------------------------------------------------------
+
+    fn local_engine(settings: &Settings) -> Value {
+        serde_json::to_value(settings).expect("serialize Settings")["asr"]["localEngine"].clone()
+    }
+
+    fn on_disk(dir: &std::path::Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap()
+    }
+
+    /// Decision 3: tinyasr is the default local engine; the whisper tier and
+    /// the other defaults stay as they were.
+    #[test]
+    fn the_default_local_engine_is_tinyasr() {
+        let defaults = Settings::default();
+        assert_eq!(local_engine(&defaults), "tinyasr");
+        assert_eq!(defaults.mode, "auto");
+        assert_eq!(defaults.asr.local_model, "small");
+        assert_eq!(defaults.asr.language, "auto");
+        assert_eq!(defaults.version, 1);
+    }
+
+    /// Decision 3: a file written before the field existed reads as tinyasr,
+    /// with no version bump and without being rewritten by the read.
+    #[test]
+    fn existing_settings_without_local_engine_read_as_tinyasr() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let mut stored = prd_8_3_json();
+        stored["asr"]
+            .as_object_mut()
+            .unwrap()
+            .remove("localEngine")
+            .expect("the §8.3 literal names localEngine");
+        stored["asr"]["localModel"] = serde_json::json!("medium");
+        stored["mode"] = serde_json::json!("local");
+        let bytes = serde_json::to_string_pretty(&stored).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let settings = store.get().expect("an older settings.json still loads");
+        assert_eq!(local_engine(&settings), "tinyasr");
+        assert_eq!(settings.version, 1, "no settings version bump");
+        assert_eq!(settings.asr.local_model, "medium");
+        assert_eq!(settings.mode, "local");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            bytes,
+            "reading must not rewrite the file"
+        );
+
+        let saved = store
+            .update(serde_json::json!({ "hud": { "showPartials": false } }))
+            .expect("an older settings.json stays writable");
+        assert_eq!(local_engine(&saved), "tinyasr");
+        let after = on_disk(tmp.path());
+        assert_eq!(after["version"], 1);
+        assert_eq!(after["asr"]["localEngine"], "tinyasr");
+        assert_eq!(after["asr"]["localModel"], "medium");
+    }
+
+    /// Whisper stays selectable: the choice is returned, persisted and read
+    /// back by a fresh store.
+    #[test]
+    fn local_engine_whisper_round_trips() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+
+        let updated = store
+            .update(serde_json::json!({ "asr": { "localEngine": "whisper" } }))
+            .expect("update");
+        assert_eq!(local_engine(&updated), "whisper");
+        assert_eq!(
+            updated.asr.local_model, "small",
+            "sibling fields are untouched"
+        );
+        assert_eq!(on_disk(tmp.path())["asr"]["localEngine"], "whisper");
+
+        let fresh = SettingsStore::new(tmp.path().to_path_buf());
+        assert_eq!(local_engine(&fresh.get().expect("get")), "whisper");
+
+        let back = fresh
+            .update(serde_json::json!({ "asr": { "localEngine": "tinyasr" } }))
+            .expect("update");
+        assert_eq!(local_engine(&back), "tinyasr");
+    }
+
+    /// Q8-c reject-by-ignore, exactly as for `mode` and `hotkey.mode`: an
+    /// unknown or wrong-type value in a patch is dropped and the previous
+    /// value survives; one already on disk reads as the default.
+    #[test]
+    fn an_unknown_local_engine_is_rejected_or_ignored() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SettingsStore::new(tmp.path().to_path_buf());
+        store
+            .update(serde_json::json!({ "asr": { "localEngine": "whisper" } }))
+            .expect("seed a non-default engine");
+
+        for invalid in [
+            serde_json::json!("vosk"),
+            serde_json::json!("Whisper"),
+            serde_json::json!(""),
+            serde_json::json!(7),
+            Value::Null,
+        ] {
+            let after = store
+                .update(serde_json::json!({
+                    "asr": { "localEngine": invalid, "language": "es" }
+                }))
+                .expect("an invalid enum patch must not error, only be ignored");
+            assert_eq!(
+                local_engine(&after),
+                "whisper",
+                "{invalid} must be dropped, keeping the previous engine"
+            );
+            assert_eq!(after.asr.language, "es", "valid siblings still apply");
+            assert_eq!(on_disk(tmp.path())["asr"]["localEngine"], "whisper");
+        }
+
+        // A hand-edited file: the bad value costs only its own field.
+        let mut stored = on_disk(tmp.path());
+        stored["asr"]["localEngine"] = serde_json::json!("vosk");
+        std::fs::write(tmp.path().join("settings.json"), stored.to_string()).unwrap();
+        let read = store.get().expect("get must not fail");
+        assert_eq!(local_engine(&read), "tinyasr");
+        assert_eq!(read.asr.language, "es");
+    }
+
+    /// The pure pass itself, next to `validate_clamps_timeout_ms`.
+    #[test]
+    fn validate_drops_an_unknown_local_engine_and_keeps_known_ones() {
+        let mut invalid = serde_json::json!({ "asr": { "localEngine": "vosk", "language": "en" } });
+        validate(&mut invalid);
+        assert_eq!(invalid, serde_json::json!({ "asr": { "language": "en" } }));
+
+        for engine in ["tinyasr", "whisper"] {
+            let mut valid = serde_json::json!({ "asr": { "localEngine": engine } });
+            validate(&mut valid);
+            assert_eq!(valid["asr"]["localEngine"], engine);
+        }
     }
 }
