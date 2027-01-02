@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use whisperspree_lib::{
     asr::{
+        engines::{ActiveEngine, LocalEngine},
+        local_whisper::{DecodedWindow, LocalDecoder, LocalWhisperEngine},
         tinyasr::{TinyAsrEngine, TinyBackend, TinyEvent, TinyFiles, TinyLimits},
         AsrConfig, AsrEvent, FinalTranscript, SpeechRecognizer,
     },
@@ -585,6 +587,7 @@ enum Heard {
 #[derive(Clone, Default)]
 struct OrderedRecognizer {
     heard: Arc<Mutex<Vec<Heard>>>,
+    replay_silence_limit_ms: Option<u32>,
 }
 
 impl OrderedRecognizer {
@@ -611,6 +614,10 @@ impl SpeechRecognizer for OrderedRecognizer {
     fn endpoint_silence(&mut self, silence_ms: u32) -> Result<(), Error> {
         self.heard.lock().unwrap().push(Heard::Silence(silence_ms));
         Ok(())
+    }
+
+    fn replay_silence_limit_ms(&self) -> Option<u32> {
+        self.replay_silence_limit_ms
     }
 
     async fn finalize(&mut self) -> Result<FinalTranscript, Error> {
@@ -665,7 +672,18 @@ async fn pump_after(
 
 /// What a recognizer that takes over now hears in the replay.
 fn replayed(pump: &mut SessionPump<OrderedRecognizer, ScriptedGate>) -> Vec<Heard> {
-    let successor = OrderedRecognizer::default();
+    replayed_within(pump, None)
+}
+
+/// The same for a recognizer that limits the silence of a replay.
+fn replayed_within(
+    pump: &mut SessionPump<OrderedRecognizer, ScriptedGate>,
+    replay_silence_limit_ms: Option<u32>,
+) -> Vec<Heard> {
+    let successor = OrderedRecognizer {
+        replay_silence_limit_ms,
+        ..OrderedRecognizer::default()
+    };
     *pump.recognizer_mut() = successor.clone();
     pump.replay_utterance().unwrap();
     successor.heard()
@@ -805,7 +823,7 @@ async fn ec_1_1_the_pauses_of_many_short_phrases_are_replayed_shorter_but_all_of
         "live: 42 s of pauses"
     );
 
-    let heard = replayed(&mut pump);
+    let heard = replayed_within(&mut pump, Some(15_000));
     assert_eq!(heard.len(), 120, "60 phrases, a pause behind each");
     for (index, pair) in heard.chunks(2).enumerate() {
         assert_eq!(pair[0], Heard::Audio(phrases[index].clone()), "{index}");
@@ -816,7 +834,7 @@ async fn ec_1_1_the_pauses_of_many_short_phrases_are_replayed_shorter_but_all_of
 
     // Up to 21 pauses fit as they are (21 x 700 ms is less than 15 s).
     let (mut pump, _) = pump_after(&[16; 21], true).await;
-    let heard = replayed(&mut pump);
+    let heard = replayed_within(&mut pump, Some(15_000));
     let pauses: Vec<u32> = heard.iter().map(silence_of).filter(|ms| *ms > 0).collect();
     assert_eq!(pauses, [ENDPOINT_SILENCE_MS; 21]);
 }
@@ -952,4 +970,96 @@ async fn ec_1_1_a_replay_with_sixty_pauses_does_not_fail_tinyasr_as_too_slow() {
     assert_eq!(pauses, [250 * 16; 60], "sixty pauses of 250 ms");
     let phrases: Vec<usize> = runs.iter().filter(|run| !run.0).map(|run| run.1).collect();
     assert_eq!(phrases[..59], [16 * VAD_FRAME_SAMPLES; 59]);
+}
+
+/// Only a recognizer that names a limit gets shorter pauses; any other one
+/// hears each pause as the live recognizer did, however many there are.
+#[tokio::test]
+async fn ec_1_1_without_a_limit_of_the_recognizer_every_pause_is_replayed_at_full_length() {
+    let (mut pump, _) = pump_after(&SHORT_PHRASES, true).await;
+    let live = pump.recognizer_mut().heard();
+    let heard = replayed(&mut pump);
+    let pauses: Vec<u32> = heard.iter().map(silence_of).filter(|ms| *ms > 0).collect();
+    assert_eq!(pauses, [ENDPOINT_SILENCE_MS; 60]);
+    assert_eq!(heard, live, "the replay is the live sequence");
+}
+
+/// Records how many samples each window handed to the Whisper model has.
+#[derive(Clone, Default)]
+struct WindowRecorder(Arc<Mutex<Vec<usize>>>);
+
+impl LocalDecoder for WindowRecorder {
+    fn decode(&mut self, samples: &[f32], _: &str) -> Result<DecodedWindow, Error> {
+        self.0.lock().unwrap().push(samples.len());
+        Ok(DecodedWindow {
+            text: "words".into(),
+            tokens: vec![],
+            language: None,
+            language_confidence: None,
+        })
+    }
+}
+
+/// The engines a session runs on, as the provider builds them.
+type SessionEngine =
+    ActiveEngine<LocalEngine<LocalWhisperEngine<WindowRecorder>, TinyAsrEngine>, TinyAsrEngine>;
+
+/// The pump asks the engine the provider built, which has to pass the
+/// question on: the default answer would bring tinyasr the full pauses.
+#[tokio::test]
+async fn ec_1_1_only_tinyasr_limits_the_silence_of_a_replay() {
+    let tiny = || tiny_engine(StalledModel::default(), TinyLimits::default());
+    let whisper = LocalWhisperEngine::new(WindowRecorder::default());
+    let engines: [(SessionEngine, Option<u32>); 3] = [
+        (ActiveEngine::Local(LocalEngine::Tiny(tiny())), Some(15_000)),
+        (ActiveEngine::Local(LocalEngine::Whisper(whisper)), None),
+        // The cloud side is asked as well; tinyasr stands in for it here.
+        (ActiveEngine::Cloud(tiny()), Some(15_000)),
+    ];
+    for (index, (engine, limit)) in engines.iter().enumerate() {
+        assert_eq!(engine.replay_silence_limit_ms(), *limit, "engine {index}");
+    }
+}
+
+/// Whisper ends a window at a pause of 700 ms and ignores a shorter one: it
+/// then cuts every 4 s, in the middle of a word.
+#[tokio::test]
+async fn ec_1_1_a_replay_with_many_pauses_is_cut_by_whisper_between_phrases_only() {
+    // Forty phrases of 720 ms, long enough for a window of their own.
+    const PHRASE_FRAMES: usize = 24;
+    let mut decisions = Vec::new();
+    for _ in 0..40 {
+        decisions.extend(spoken(PHRASE_FRAMES));
+        decisions.push(VadDecision::Endpoint);
+    }
+    let audio = vec![0.5_f32; decisions.len() * VAD_FRAME_SAMPLES];
+    let whisper = |decoder: &WindowRecorder| -> SessionEngine {
+        let engine = LocalWhisperEngine::new(decoder.clone());
+        ActiveEngine::Local(LocalEngine::Whisper(engine))
+    };
+    let live = whisper(&WindowRecorder::default());
+    let mut pump = SessionPump::new(live, ScriptedGate { decisions });
+    let (tx, _live_events) = mpsc::channel(64);
+    pump.start(AsrConfig::local("small"), tx).await.unwrap();
+    pump.push_samples(&audio).unwrap();
+
+    let decoder = WindowRecorder::default();
+    let mut successor = whisper(&decoder);
+    let (tx, _events) = mpsc::channel(64);
+    successor
+        .start(AsrConfig::local("small"), tx)
+        .await
+        .unwrap();
+    *pump.recognizer_mut() = successor;
+    pump.replay_utterance().unwrap();
+    pump.finalize_with_tail(&[]).await.unwrap();
+
+    let windows = decoder.0.lock().unwrap().clone();
+    let phrase = PHRASE_FRAMES * VAD_FRAME_SAMPLES;
+    assert!(windows.len() > 1, "the replay is cut: {windows:?}");
+    assert!(
+        windows.iter().all(|samples| samples % phrase == 0),
+        "a window ends inside a phrase of {phrase} samples: {windows:?}"
+    );
+    assert_eq!(windows.iter().sum::<usize>(), 40 * phrase);
 }

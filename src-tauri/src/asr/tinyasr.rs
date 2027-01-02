@@ -24,6 +24,10 @@ const SAMPLES_PER_MS: usize = 16;
 /// 320 ms, the model's streaming chunk. A longer `feed` (EC-1.1 replays up to
 /// 30 s at once) is cut into slices so an abort is noticed between them.
 const MAX_SLICE_SAMPLES: usize = 320 * SAMPLES_PER_MS;
+/// With the 30 s of speech an EC-1.1 replay holds at most, a replay is then
+/// at most 45 s of audio. That leaves room in [`TinyLimits::max_queued_audio`]
+/// for what is said while the model catches up.
+const MAX_REPLAY_SILENCE_MS: u32 = 15_000;
 /// One language per session; "auto" is English in this version.
 const DEFAULT_LANGUAGE: &str = "en";
 
@@ -304,6 +308,12 @@ impl SpeechRecognizer for TinyAsrEngine {
             samples,
             queued,
         })
+    }
+
+    /// Every pause is that much audio for the model to work through, and a
+    /// replay queues all of them at once.
+    fn replay_silence_limit_ms(&self) -> Option<u32> {
+        Some(MAX_REPLAY_SILENCE_MS)
     }
 
     /// Waits for the model to work through what is queued, but not for good:

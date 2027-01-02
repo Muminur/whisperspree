@@ -77,6 +77,12 @@ pub trait SpeechRecognizer: Send {
     fn endpoint_silence(&mut self, _silence_ms: u32) -> Result<(), Error> {
         Ok(())
     }
+    /// The silence, in milliseconds, all pauses of one EC-1.1 replay may stand
+    /// for together. By default there is no limit: every pause is replayed at
+    /// full length, which an engine that cuts its windows at pauses needs.
+    fn replay_silence_limit_ms(&self) -> Option<u32> {
+        None
+    }
     /// Service completed live decode work without waiting for finalization.
     /// Streaming engines may use this to reap a window and schedule its
     /// successor while capture continues; the default is a no-op.
