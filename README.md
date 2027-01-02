@@ -7,11 +7,13 @@
 A macOS menu-bar app for system-wide push-to-talk dictation: hold a key, speak, release, and the text goes into the app you are using.
 
 [![CI](https://github.com/Muminur/whisperspree/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Muminur/whisperspree/actions/workflows/ci.yml)
+[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-555555)](#versions)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555555?logo=apple&logoColor=white)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-stable-B7410E?logo=rust&logoColor=white)
+![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-B7410E?logo=rust&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-20232A?logo=react&logoColor=61DAFB)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![Node.js 20](https://img.shields.io/badge/Node.js-20-339933?logo=nodedotjs&logoColor=white)
 
 > [!WARNING]
 > **v0.1.0 is in development and not ready for daily use.** There is no release or installer. The foundations and runtime slices are in the code, end-to-end dictation is still being stabilised, and a hardening pass is in progress.
@@ -25,7 +27,7 @@ Where it stands today:
 - No dictation history is recorded, and there is no screen for API keys.
 - Validation on real hardware is still open (see Q15 in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md)).
 
-**Contents:** [How it works](#how-it-works) · [Features](#features) · [Tech stack](#tech-stack) · [Project structure](#project-structure) · [Getting started](#getting-started) · [Development](#development) · [Privacy and security](#privacy-and-security) · [Contributing](#contributing)
+**Contents:** [How it works](#how-it-works) · [Features](#features) · [Speech engines](#speech-engines) · [Tech stack](#tech-stack) · [Versions](#versions) · [Project structure](#project-structure) · [Getting started](#getting-started) · [Development](#development) · [Privacy and security](#privacy-and-security) · [Contributing](#contributing)
 
 ## How it works
 
@@ -138,6 +140,8 @@ stateDiagram-v2
 
 These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`](src-tauri/src/pipeline/session.rs). `Reset` is also accepted from the other non-idle states. In `session:state` events the names are lower snake case, for example `post_processing`.
 
+`Finalizing` to `Cancelled` is not a row of the transition table in that file. While the recognizer finishes, the HUD has been told `finalizing`, but the table is still in `Listening` and takes `Escape` from there.
+
 ## Features
 
 | State | Meaning |
@@ -159,7 +163,7 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | Local speech-to-text (tinyasr) | In progress | The default local engine. Needs its language pack (English, Spanish, Italian, Portuguese). Run with the real model on Windows x86_64 only so far |
 | Local speech-to-text (whisper.cpp) | In progress | Optional local engine, chosen in Settings. Needs a Whisper model |
 | Cloud speech-to-text (Deepgram) | In progress | Needs a key in the Keychain |
-| Cloud-to-local fallback when the stream drops | In progress | Continues on the configured local engine, tinyasr by default, or on the other local engine when only that one has an installed model |
+| Cloud-to-local fallback when the stream drops | In progress | After one reconnect attempt, continues on the configured local engine, tinyasr by default, or on the other local engine when only that one has an installed model |
 | Model download, checksum, cancel and delete | Implemented | From the Settings window and onboarding. Compressed downloads are verified before and after unpacking |
 | HUD overlay: state, level meter, engine badge | In progress | Shows live partial text from Deepgram and tinyasr; Whisper sends none |
 | Settings window | In progress | Engine mode, local engine, language, and the speech-models panel |
@@ -168,7 +172,7 @@ These are the `SessionState` and `SessionEvent` names in [`pipeline/session.rs`]
 | Per-app writing styles | In progress | Rule matching written, not called |
 | Dictation history | Planned | SQLite store and retention code exist; nothing is recorded and the window is a placeholder |
 | Dictionary, snippets, custom prompts | Planned | Tables and store code; their commands return `TODO` |
-| Language selection | In progress | Language selector in Settings (`asr.language`), passed to every engine. It lists only `auto` and the tinyasr pack's languages; tinyasr takes one language per session and treats `auto` as English |
+| Language selection | In progress | Language selector in Settings (`asr.language`), passed to every engine. It lists `auto`, the tinyasr pack's languages and, if `settings.json` holds another value, that one; tinyasr takes one language per session and treats `auto` as English |
 | Translation | Planned | Settings keys exist; dictation does not use them |
 | Packaged releases | Planned | None published |
 
@@ -194,6 +198,84 @@ Limits of the tinyasr engine as it stands:
 - **A model that stops answering ends the dictation.** When you release the key, tinyasr gets 5 seconds plus twice the audio it has not processed yet; after that, or with more than 60 seconds of audio waiting, the dictation ends with `ASR-SLOW` instead of hanging.
 - **Where it has run.** Dictation itself runs only on macOS. As of 2026-12-31 the tinyasr engine has been run with the real model only on Windows x86_64, through the opt-in test below; a run on macOS and Apple silicon has not been done yet.
 
+#### How an engine is chosen
+
+The choice is made again at every key press, from the settings, the stored key and the installed models.
+
+```mermaid
+flowchart TD
+    KEY["Key press"] --> MODE{"mode?"}
+    MODE -->|"auto or cloud"| DGKEY{"Deepgram key stored?"}
+    DGKEY -->|"yes"| CLOUD["Deepgram (cloud)"]
+    DGKEY -->|"no, mode is cloud"| NOKEY["Fails: NET-STREAM"]
+    DGKEY -->|"no, mode is auto"| LOCAL
+    MODE -->|"local"| LOCAL
+    LOCAL["Local session: the engine named by<br/>asr.localEngine (default tinyasr)"] --> HAS{"Model for<br/>this session?"}
+    HAS -->|"yes"| MAIN["Use that engine"]
+    HAS -->|"no"| OTHER{"Other engine<br/>has one?"}
+    OTHER -->|"yes"| SWAP["Use the other engine<br/>and log a warning"]
+    OTHER -->|"no"| NONE["Fails: ASR-NOMODEL,<br/>nothing is recorded"]
+```
+
+In `local` mode the Keychain is not read. Which model counts "for this session" is described under [Choosing the local engine and language](#choosing-the-local-engine-and-language). A model that is installed but cannot be loaded is an error (`ASR-LOAD`); the other engine is not tried then.
+
+#### When the cloud stream drops
+
+The Deepgram client reconnects once on its own. If the stream is lost again, the same utterance carries on with a local engine, and the text the cloud had already finalized is kept.
+
+```mermaid
+sequenceDiagram
+    participant S as Session
+    participant C as Deepgram
+    participant L as Local engine
+    participant H as HUD
+
+    S->>C: Speech frames
+    C-->>S: Final text for the first part
+    Note over S,C: The stream fails
+    C->>C: Reconnect once, resend up to 10 s
+    C--xS: Lost for good (NET-STREAM)
+    alt A local engine can serve the session
+        S->>L: Load it, chosen as above
+        S->>C: Retire it, keep its final text
+        S->>L: Replay the rest of the speech, pauses included
+        S-->>H: app:error and engine badge "local"
+        S->>L: Live audio
+    else No local model
+        S-->>H: error, then idle
+        Note over S,H: Nothing is inserted
+    end
+```
+
+The replay holds at most the last 30 seconds of speech. The pauses are replayed with it, and tinyasr is given at most 15 seconds of silence for all of them together. The same takeover happens when the loss only shows after you release the key; if the local engine cannot finish the utterance either, the session ends with the cloud error.
+
+#### Inside the tinyasr engine
+
+The app hands audio to threads of the engine's own, and the vendored library runs a streaming pass and a full-context pass over it.
+
+```mermaid
+flowchart TD
+    subgraph APP["App adapter: asr/tinyasr.rs"]
+        IN["Speech from the pipeline,<br/>pauses as silence"] --> Q["Queue to the engine's own threads<br/>(at most 60 s of audio)"]
+        Q --> SES["One library session over<br/>the verified, cached models"]
+    end
+    SES --> LIB
+    subgraph LIB["Vendored library: vendor/tinyasr"]
+        FR["40 ms frames"] --> STR["Streaming pass,<br/>chunk by chunk"]
+        FR --> VAD["Silero VAD:<br/>speech or silence"]
+        VAD --> RE["Re-decode of the open<br/>sentence with full context"]
+        VAD --> EOT["End-of-turn check<br/>in a silence"]
+        STR --> PART["Partial: words not final yet"]
+        RE --> PART
+        RE --> COM["Commit: final words"]
+        EOT --> COM
+    end
+    PART --> HUD["transcript:partial"]
+    COM --> SEG["transcript:segment, and the<br/>final transcript at release"]
+```
+
+The open sentence is decoded again at pauses and as new audio arrives, less often on a slow machine. Its words become final when the end-of-turn check says the speaker has finished, when the next sentence is under way, at a pause inside a very long sentence, and at release. The library runs on up to four CPU threads. It also contains language identification and paragraph formatting; the app loads neither.
+
 ## Tech stack
 
 | Area | Technology |
@@ -210,6 +292,61 @@ Limits of the tinyasr engine as it stands:
 | Tests | cargo test, cargo-llvm-cov, Vitest, Testing Library, Playwright |
 
 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) records why individual dependencies and CI actions were added, and which model files the app downloads at run time.
+
+## Versions
+
+The app is at version **0.1.0**, the same in [`package.json`](package.json), [`src-tauri/Cargo.toml`](src-tauri/Cargo.toml) and [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json). No release has been published.
+
+### Platform and toolchain
+
+| Item | Version | Set in |
+|---|---|---|
+| macOS | 13.0 or later | `src-tauri/tauri.conf.json` |
+| Rust | 1.85 or later; CI uses the current stable release | `src-tauri/Cargo.toml`, `.github/workflows/ci.yml` |
+| Rust edition | 2021 for the app, 2024 for the vendored tinyasr crate | `src-tauri/Cargo.toml`, `src-tauri/vendor/tinyasr/Cargo.toml` |
+| Node.js | 20 | `.github/workflows/ci.yml` |
+| pnpm | 10.34.0 | `package.json`, `.github/workflows/ci.yml` |
+| CI runner | `macos-15` | `.github/workflows/ci.yml`, `.github/workflows/pr-policy.yml` |
+
+The repository has no `rust-toolchain` file.
+
+### Main dependencies
+
+These are the versions the lock files resolve to.
+
+| Rust core ([`Cargo.lock`](src-tauri/Cargo.lock)) | Version |
+|---|---|
+| Tauri | 2.11.5 |
+| Tauri plugins: single-instance, autostart, opener, global-shortcut | 2.4.3, 2.5.1, 2.5.4, 2.3.2 |
+| Tokio | 1.53.1 |
+| cpal, rubato, webrtc-vad | 0.15.3, 0.15.0, 0.4.0 |
+| whisper-rs (with whisper-rs-sys) | 0.16.0 (0.15.0) |
+| tinyasr (vendored) | 0.1.0, pinned by commit (below) |
+| reqwest, tokio-tungstenite, rustls | 0.12.28, 0.24.0, 0.23.43 |
+| rusqlite (with libsqlite3-sys) | 0.31.0 (0.28.0) |
+| keyring | 3.6.3 |
+
+| Interface and tooling ([`pnpm-lock.yaml`](pnpm-lock.yaml)) | Version |
+|---|---|
+| React, React DOM | 18.3.1 |
+| TypeScript | 5.6.3 |
+| Vite | 5.4.21 |
+| Tailwind CSS | 4.3.3 |
+| Tauri API, Tauri CLI | 2.11.1, 2.11.4 |
+| Vitest and its V8 coverage provider | 3.2.7 |
+| Testing Library for React | 16.3.2 |
+| Playwright | 1.62.1 |
+
+### Speech model and service pins
+
+| What | Pinned to | Set in |
+|---|---|---|
+| tinyasr library | Commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84`, library API version 10 | [`VENDORED.md`](src-tauri/vendor/tinyasr/VENDORED.md) |
+| tinyasr model files (`TelegramMessenger/TinyASR`) | Revision `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`: the `en-es-it-pt` pack and `silero_vad.onnx`, each with its SHA-256 | [`model_manifest.json`](src-tauri/resources/model_manifest.json) |
+| Whisper model files (`ggerganov/whisper.cpp`, `main` branch) | A SHA-256 each for `tiny`, `base`, `small`, `medium` and `large-v3-turbo` | [`model_manifest.json`](src-tauri/resources/model_manifest.json) |
+| Deepgram | Model `nova-2` | [`asr/deepgram.rs`](src-tauri/src/asr/deepgram.rs) |
+
+The tinyasr library and model revisions are updated together, because a model file from another revision may not load.
 
 ## Project structure
 
@@ -237,7 +374,7 @@ whisperspree/
 │   ├── resources/              model manifest (tinyasr pack, Whisper models)
 │   └── vendor/tinyasr/         vendored tinyasr source, unmodified
 ├── src/                        React and TypeScript windows
-│   ├── windows/                hud, settings, history, onboarding
+│   ├── windows/                hud, settings, history, onboarding, shared parts
 │   └── lib/                    typed IPC client and browser mock
 ├── e2e/                        Playwright tests against the mock
 ├── fixtures/                   audio and transcripts for speech tests
@@ -309,6 +446,28 @@ Deleting the pack keeps the voice-activity model.
 
 An installed pack is loaded into memory a few seconds after launch (about 60 MB), so that the first dictation does not wait for it. This happens whenever tinyasr is the engine a local session would use, also in `auto` and `cloud` mode, because the local engine takes over when the cloud stream is lost. The pack stays in memory until the app quits, also after it is deleted in Settings or the local engine is switched to Whisper.
 
+#### From download to dictation
+
+tinyasr and Whisper files are fetched the same way, and only after you press a download button.
+
+```mermaid
+flowchart TD
+    BTN["Download button: every file to be<br/>written is reserved"] --> GET["Fetch over HTTPS into a .part file"]
+    GET --> SUM["Check the SHA-256 of the download"]
+    SUM -->|"gzip file"| UNPACK["Unpack, then check<br/>size and SHA-256 again"]
+    SUM -->|"other file"| DONE["Rename into place: installed"]
+    UNPACK --> DONE
+    GET -.->|"cancel"| STOP["Temp files removed"]
+    GET -.->|"error or 30 s of silence"| FAIL["Temp files removed,<br/>ASR-LOAD reported"]
+    SUM -.->|"mismatch"| FAIL
+    UNPACK -.->|"mismatch"| FAIL
+    DONE --> LOAD["Load into memory<br/>(tinyasr files are hashed again)"]
+    LOAD --> OK["Ready for dictation"]
+    LOAD -.->|"mismatch or unreadable"| REFUSE["Refused: ASR-LOAD"]
+```
+
+A tinyasr pack brings the voice-activity file with it if that is missing, and the files are fetched one after another, each through these steps. A cancel at any point before the rename removes the temporary files. A server that sends clearly more than the expected size also fails the download.
+
 #### Choosing the local engine and language
 
 The Settings window has three selectors. Each is saved to `settings.json` when you change it.
@@ -319,12 +478,12 @@ The Settings window has three selectors. Each is saved to `settings.json` when y
 | Local engine | `asr.localEngine` | `tinyasr`, `whisper` | `tinyasr` |
 | Language | `asr.language` | `auto`, and the languages of the listed tinyasr packs (today English, Spanish, Italian, Portuguese) | `auto` |
 
-The Language selector offers only those languages. To dictate in another language with Whisper or Deepgram, set `asr.language` in `settings.json`.
+The Language selector offers those, plus the value already in `settings.json` if it is a different one. To dictate in another language with Whisper or Deepgram, set `asr.language` in `settings.json`.
 
 How a local session picks its model:
 
-- **tinyasr** uses the installed pack that lists the session's language. Region tags are dropped (`en-US` is `en`) and `auto` is English. If the Language selector names a language whose pack is not installed, Settings shows a note with a download button, or says that no pack exists for it; the note also says what dictation does meanwhile (the two points below).
-- **Whisper** uses the model named by `asr.localModel` in `settings.json` (default `small`). There is no selector for it yet.
+- **tinyasr** uses the installed pack that lists the session's language. Region tags are dropped (`en-US` is `en`) and `auto` is English. With tinyasr as the local engine, if the Language selector names a language whose pack is not installed, Settings shows a note with a download button, or says that no pack exists for it; the note also says what dictation does meanwhile (the two points below).
+- **Whisper** uses the model named by `asr.localModel` in `settings.json` (default `small`). There is no selector for it yet. If decoding takes more than 1.5 times as long as the audio twice in a row, Whisper reports `ASR-SLOW`. If a smaller model down to `base` is installed, the next one is saved as `asr.effectiveLocalModel` and used in its place for as long as that key is set.
 - If the configured local engine has nothing installed that can serve the session and the other local engine has, the other one is used and a warning is written to the log. A tinyasr pack is never used for a language it does not list.
 - If neither local engine can serve the session, dictation fails with `ASR-NOMODEL`. The model is loaded before the microphone opens, so nothing is recorded in that case.
 
@@ -334,7 +493,26 @@ A Whisper model file you copy into the models folder by hand is not checked by t
 
 ### The CI gate
 
-[`ci.yml`](.github/workflows/ci.yml) runs on pull requests and on pushes to `main` and `v*` tags, using `macos-15` and Node 20. To run the same checks locally:
+[`ci.yml`](.github/workflows/ci.yml) runs on pull requests and on pushes to `main` and `v*` tags, using `macos-15` and Node 20. The diagram shows its jobs and the separate [pull request policy](.github/workflows/pr-policy.yml) workflow.
+
+```mermaid
+flowchart TD
+    EV["Pull request, push to main, or v* tag"] --> GATE
+    subgraph GATE["ci.yml: gate job on macos-15 with Node 20"]
+        direction TB
+        G1["Commit metadata and secret checks (not on pull requests)"] --> G2["Repository policy regression tests"]
+        G2 --> G3["pnpm, Node, Rust stable and cargo-llvm-cov, then pnpm install"]
+        G3 --> G4["Frontend: typecheck, tests, coverage of at least 85%"]
+        G4 --> G5["Rust: fmt, clippy with -D warnings, tests, line coverage of at least 85%"]
+        G5 --> G6["Hygiene checks"]
+        G6 --> G7["Playwright end-to-end tests"]
+    end
+    GATE -->|"v* tags only"| BUILD["build job: pnpm tauri build (.dmg)"]
+    EV --> SMOKE["live-smoke job: only reports<br/>whether a Deepgram secret is set"]
+    PR["Pull request opened or updated"] --> POLICY["pr-policy.yml: secret scan and commit<br/>metadata check, run from the base commit"]
+```
+
+The frontend threshold applies to lines, branches, functions and statements. The Rust line coverage leaves out the OS glue files and the vendored tinyasr crate; the exact pattern is in the command below. To run the same checks locally:
 
 ```bash
 rustup component add rustfmt clippy llvm-tools-preview
@@ -381,7 +559,7 @@ These are ignored by default.
 ```bash
 # Accuracy on the fixtures with a real Whisper model
 WHISPERSPREE_TEST_MODEL=/path/to/ggml-tiny.bin \
-  cargo test --manifest-path src-tauri/Cargo.toml asr_golden -- --ignored
+  cargo test --manifest-path src-tauri/Cargo.toml --test asr_golden -- --ignored
 
 # Accuracy and live partials on the fixtures with the real tinyasr pack
 WHISPERSPREE_TEST_TINYASR=/path/to/en-es-it-pt.tzf \
@@ -425,7 +603,7 @@ flowchart TD
 
 To keep audio on your Mac, set the mode to `local`; `auto` uses the cloud whenever a Deepgram key is stored. Both local engines, tinyasr and Whisper, run entirely on the Mac.
 
-If the cloud stream drops during a dictation, the session continues on the configured local engine (tinyasr by default) when a model for it is installed, or on the other local engine when only that one has an installed model; from that point the audio stays on the Mac. With no local model installed the dictation ends with an error.
+If the cloud stream drops during a dictation, it is reopened once. If it is lost again, the session [continues on the configured local engine](#when-the-cloud-stream-drops) (tinyasr by default) when a model for it is installed, or on the other local engine when only that one has an installed model; from that point the audio stays on the Mac. With no local model installed the dictation ends with an error.
 
 Model files are fetched only when you press a download button in Settings or onboarding. No model ships with the app, and starting the app or dictating never starts a download.
 
